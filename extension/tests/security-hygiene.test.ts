@@ -48,13 +48,14 @@ describe("security hygiene: H5 XSS, H9 namesOnly CSP, popup focus wall", () => {
 
   it("all static HTML files have zero inline scripts or inline event handlers", () => {
     const htmlFiles = readdirSync(join(extRoot, "static")).filter((f) => f.endsWith(".html"));
+    const allowedScriptLine = /^\s*<script\s+type="module"\s+src="[a-z0-9-]+\.js"><\/script>\s*$/;
     for (const file of htmlFiles) {
       const html = readFileSync(join(extRoot, "static", file), "utf-8");
-      // Every <script> tag must have a src attribute and empty body.
-      const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-      for (const m of scripts) {
-        expect(m[1], `${file} script missing src`).toMatch(/\bsrc=/);
-        expect(m[2]?.trim(), `${file} has inline script body`).toBe("");
+      const lines = html.split(/\r?\n/);
+      for (const line of lines) {
+        if (line.toLowerCase().includes("<script")) {
+          expect(line, `${file} must only load external module scripts on one line`).toMatch(allowedScriptLine);
+        }
       }
       expect(/\son[a-z]+\s*=/i.test(html), `${file} has inline event handler`).toBe(false);
     }
