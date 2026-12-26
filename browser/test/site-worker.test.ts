@@ -565,8 +565,11 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(githubSlug("Title <code>v1</code> & <span>v2</span>")).toBe("title-v1--v2");
 
     const cleaned = renderMermaidClean(
-      (src: string) =>
-        renderMermaidSVG(src).replace(">", "><sty<style>a{}</style>le>b{}</style>"),
+      (src: string) => {
+        const raw = renderMermaidSVG(src);
+        const openEnd = raw.indexOf(">");
+        return `${raw.slice(0, openEnd + 1)}<sty<style>a{}</style>le>b{}</style>${raw.slice(openEnd + 1)}`;
+      },
       "flowchart LR\n  A --> B",
       0,
     );
