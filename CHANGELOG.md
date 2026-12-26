@@ -9,6 +9,21 @@ break the public surface; this file names each break and how to migrate.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-26
+
+Introduces the portable **Game Pack v1** (`tabletopcv-pack.json`) format, CLI (`pack build` /
+`pack verify`), and Python/TypeScript parity validators; upgrades Layer-2 `BoardGraph` with
+`Hyb_Pow3` continuous quality-weighted temporal pooling, ambiguity-gated priors, and a `0.06`
+combined prior boost ceiling (`5–8×` fewer static-glare wrong-locks across 3 games); adds
+stateless `recognizeImage()` and `CardAppearanceScanner` / binary-parser hardening in
+`@tabletopcv/core`; and launches the <https://tabletop.cv> showcase site, hosted `/demo/` &
+`/inspect/`, adaptive dark mode, and `/packs/` directory page.
+
+**Changes that may need action:** `tabletopcv --version` now prints `tabletopcv 0.22.0` (updated
+CLI `prog` from `cardvision`; both console scripts remain installed). `BoardGraph`'s default
+`max_total_prior_boost` / `maxTotalPriorBoost` tightened from `0.08` to `0.06` and now accounts
+for upstream `allowlistMode="boost"` deltas.
+
 ### Added
 
 - **Portable Game Pack v1 standard (`tabletopcv-pack.json`), CLI, and Python/TS parity validators (`cardvision/pack/`, `browser/src/pack.ts`, `docs/pack-spec.md`):**
@@ -21,7 +36,7 @@ break the public surface; this file names each break and how to migrate.
   - Replaced `max()` consensus locking with continuous `q^3` (`Hyb_Pow3`, `pool_quality_power=3.0`) quality-weighted top-20 cosine pooling, auto-computed `32×32` crop quality (`glare_frac`, Laplacian `sharpness`, `p90 - p10` `haze_contrast`), and clean-frame fast-lock gating (`fast_lock_max_glare=0.03`, `fast_lock_min_sharpness=0.55`, `fast_lock_min_haze=0.35`) — delivering `5–8×` fewer static-glare wrong-locks across 3 games (`n=180` glare tracks: Riftbound OOB faces `20.0% → 1.7%` [12× drop, overall `50.6% → 25.0%`], One Piece `40.0% → 2.2%` [18× drop, `0.0%` OOB], Yu-Gi-Oh! 14.6k `42.2% → 5.6%` [7.6× drop]).
   - Added ambiguity-gated soft priors (`prior_ambiguity_gated=True`, `min_raw_sim_for_lock=0.54`) and opt-in narrow-tag auto-archetype priors (`set_archetype_catalog` / `setArchetypeCatalog` / `ArchetypeCatalogOptions`) that ignore broad tags (`> 2%` of bank) and seed only from clean unboosted locks.
 - **`https://tabletop.cv/packs/` Game Packs directory page (`site/public/packs/`, `site/build.mjs`):**
-  - Added `/packs/` in the same Palette #1 Warm Paper + Dark Mode design system introducing `tabletopcv-pack.json` v1, the 1-command `tabletopcv pack build` / `pack verify` workflow, the synthetic **Toy Game** starter pack, and an open call for founding community TCG pack maintainers (`support@tabletop.cv` / GitHub).
+  - Added `/packs/` in the same Palette #1 Warm Paper + Dark Mode design system introducing `tabletopcv-pack.json` v1, the 1-command `tabletopcv pack build` / `pack verify` workflow, the synthetic **Toy Game** starter pack, and an open call for founding community TCG pack maintainers (via GitHub or the support address).
 - **Site polish, adaptive dark mode, and opt-in community showcase scaffolding (`site/`):**
   - Alternated subtle Holo Violet + Rose radial washes and solid raised surfaces across `/` sections, removed the divider line directly under the hero stage, top-aligned proof ledger rows without row underlines, switched the site contact address to the support address, and added a data-driven opt-in community projects slot (`COMMUNITY_PROJECTS`) with a quiet invite line.
   - Added CSP-safe light/dark mode (`color-scheme: light dark`, synchronous `/theme-init.js`, and header Sun/Moon toggle synced via `localStorage` and cross-tab `storage` events with zero inline `<script>` tags).
@@ -2611,7 +2626,8 @@ Initial public release.
 - The browser runtime, the labeling tool and a hosted demo.
 - Apache-2.0 code and weights, CC BY 4.0 labels.
 
-[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/ryangswe/tabletopcv/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/ryangswe/tabletopcv/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.18.1...v0.19.0
