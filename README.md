@@ -29,16 +29,19 @@ fully supported aliases.)*
 
 - **`yolox_s_quad_v3_960x544-int8w.onnx`** (9.1 MB) & **`yolox_nano_quad_v3_640x384-fp16w.onnx`** (1.9 MB) — 4-corner quad card & hand detectors with Polygon NMS and projective homography rectification.
 - **`universal_dinov2_s_spatial.onnx`** (22.3 MB) — DINOv2-Small dual-output recognizer (`int8w`) producing a global embedding plus `16×16` spatial patch tokens for single-pass occlusion & glare verification (`spatial.bin` v2, zero OpenCV).
-- **`@tabletopcv/core`** — standalone browser / Web Worker / Node.js SDK (`loadRelease`, `loadSpatial`, `hoverAt`, `CardAppearanceScanner`, `scanVideo`, `FrameEvidenceV1`, plus `@tabletopcv/core/experimental` `BoardGraph` persistent tabletop tracker).
+- **`@tabletopcv/core`** — standalone browser / Web Worker / Node.js SDK (`loadRelease`, `loadSpatial`, `analyzeFrame`, `recognizeImage`, `hoverAt`, `CardAppearanceScanner`, `scanVideo`, `FrameEvidenceV1`, Game Pack v1 validators, plus `@tabletopcv/core/experimental` `BoardGraph` persistent tabletop tracker).
+- **Portable Game Pack v1 (`tabletopcv-pack.json`) & Chrome Extension (`extension/`):** build and verify zero-weights game packs with `tabletopcv pack build` / `pack verify` ([docs/pack-spec.md](docs/pack-spec.md), <https://tabletop.cv/packs/>) and load them into the built-in zero-bundled-IP Chrome extension ([extension/](extension/)).
 
 **It reads cards. It cannot draw them.** This is recognition, not image generation.
 
-**Try it with nothing to install:** <https://tabletop.cv>. Hover the toy game's example table,
-drop a screenshot or video of a match, or pick **Your game (files on this computer)** to load a
-release folder you built with `tabletopcv try`. Everything runs locally in your browser.
+**Try it with nothing to install:** <https://tabletop.cv> ([live demo](https://tabletop.cv/demo/),
+[docs](https://tabletop.cv/docs/), [Game Packs](https://tabletop.cv/packs/)). Hover the toy
+game's example table, drop a screenshot or video of a match, or pick **Your game (files on this
+computer)** to load a release folder you built with `tabletopcv try`. Everything runs locally
+in your browser.
 
-- **New here?** [docs/start-here.md](docs/start-here.md) picks the right page for you.
-- **Have a card list and images?** [docs/your-game.md](docs/your-game.md): three lines to card names on your video.
+- **New here?** Read the docs at <https://tabletop.cv/docs/> or [docs/start-here.md](docs/start-here.md).
+- **Have a card list and images?** [docs/your-game.md](docs/your-game.md): three lines to card names and a portable Game Pack on your video.
 - **Building a web app, OBS overlay, or VOD tool?** See [Starter recipes](#starter-recipes) and [docs/stability.md](docs/stability.md).
 - **Prefer to watch?** [Six walkthrough videos](https://www.youtube.com/playlist?list=PLMxsDo8Cxri0) follow the steps on the toy game.
 
@@ -122,13 +125,16 @@ means, building a bank, naming the cards, and the demo page in a browser.
 
 ## Documentation
 
+Browse online at **<https://tabletop.cv/docs/>**, or read directly in the repository:
+
 | I want to… | Read |
 | --- | --- |
 | Start here: pick the page for me | [docs/start-here.md](docs/start-here.md) |
 | Run the toy quickstart, step by step | [docs/quickstart.md](docs/quickstart.md) |
 | Get names on my own game's video, from my card list and images | [docs/your-game.md](docs/your-game.md) |
+| Build or verify a portable Game Pack v1 (`tabletopcv-pack.json`) | [docs/pack-spec.md](docs/pack-spec.md) ([directory](https://tabletop.cv/packs/)) |
+| Use or build a browser extension for my game (`extension/` Mode A or custom) | [docs/extension.md](docs/extension.md), [extension/README.md](extension/README.md) |
 | Download and verify the universal `v0.20.0` weights | [docs/release-files.md](docs/release-files.md) |
-| Make a browser extension for my game | [docs/extension.md](docs/extension.md) |
 | Train the models for my game | [docs/train.md](docs/train.md) |
 | Measure, with numbers I can state | [docs/measure.md](docs/measure.md) |
 

@@ -1,21 +1,53 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Extension: your own browser extension
+# Extension: browser extensions for your game
 
-When the report of `cardvision try` and the demo page name your cards on your video
-([Your game](your-game.md), or [Train](train.md), step 8), a browser extension brings the same hover to videos on YouTube and
-Twitch. **Each viewer installs your extension from a browser's store; it is not a stream-side
-overlay.** A streamer who wants viewers to hover cards asks them to install it.
+When `tabletopcv try` and the demo page name your cards on your video
+([Your game](your-game.md), or [Train](train.md), step 8), you have two paths to bring live
+card hovers to YouTube and Twitch. **Each viewer installs an extension from a browser's store;
+it is not a stream-side overlay.**
+
+## Option 1: Built-in TabletopCV Chrome Extension (`extension/`, Mode A BYO-Pack)
+
+Starting in `v0.22.0`, this repository includes a zero-bundled-publisher-IP Manifest V3 Chrome
+extension under [`extension/`](../extension/README.md). Instead of shipping a separate
+extension per TCG, the extension bundles only the shared Apache-2.0 universal `v0.20.0` models
+(capability-routed to `yolox_s` on WebGPU and `yolox_nano` on CPU WebAssembly) plus a synthetic
+20-card Toy Game starter pack.
+
+Viewers load any community or local game via a portable **`tabletopcv-pack.json` v1** manifest
+([pack-spec.md](pack-spec.md), <https://tabletop.cv/packs/>):
+
+1. Build a local or hosted pack from your `tabletopcv try` output:
+   ```bash
+   tabletopcv pack build --release "$GAME/cardvision-try" --out "$GAME/my-game-pack"
+   tabletopcv pack verify "$GAME/my-game-pack"
+   ```
+2. Open the extension's full-tab **Pack Manager**, choose **Load local folder** or **Add pack
+   by HTTPS URL** (verified against SHA-256 hashes, byte caps, CORS `*`, and an origin consent
+   card before saving to IndexedDB), and enable your game.
+3. Hover cards on YouTube or Twitch. Tooltips are strictly `namesOnly` and `textContent`-only —
+   zero publisher artwork is bundled or downloaded, and permissions stay minimal (`storage`
+   only, scoped strictly to YouTube and Twitch).
+
+See [extension/README.md](../extension/README.md) to build and load the extension locally.
+
+## Option 2: Build a dedicated standalone extension
+
+If you want a standalone single-game extension with custom branding, custom model weights, or
+optional card artwork hosted on your own CDN, build on TabletopCV's shared extension session
+kit below.
 
 **Video:** [Make it yours: your own browser extension](https://www.youtube.com/watch?v=tRTTq4P3sRU).
 
 The browser runtime answers one question: with the pointer here, over this picture, which
 card would be shown? It loads your release, analyzes frames and applies the accept and hover
-rules. An extension adds everything around that: finding the video on a website and the
-pointer over it, capturing the frame under the pointer, a tooltip beside the card, a settings
-file and its on/off switch, the permissions for the sites it runs on, and a package for a
-browser's store. This repository has the two halves of a session for an extension
-([below](#the-sessions-two-halves)), not the extension around them.
+rules. A standalone extension adds everything around that: finding the video on a website and
+the pointer over it, capturing the frame under the pointer, a tooltip beside the card, a
+settings file and its on/off switch, the permissions for the sites it runs on, and a package
+for a browser's store. This repository provides both the built-in BYO-Pack extension
+(`extension/`) and the reusable two-halves session kit ([below](#the-sessions-two-halves)) for
+custom extensions.
 
 A working example does: the One Piece example extension, Kenbunshoku
 (<https://github.com/ryangswe/kenbunshoku>), an Apache-2.0 Chrome extension built on this

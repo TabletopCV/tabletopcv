@@ -2,24 +2,26 @@
 
 # The commands
 
-`cardvision` with no arguments lists them in these five groups, and `cardvision --help` ends with
-the same list; each command has its own `--help`.
+`tabletopcv` with no arguments lists every subcommand in these five groups, and
+`tabletopcv --help` ends with the same list (`cardvision` remains an identical CLI alias);
+each command has its own `--help`.
 
 ### Start here
 
 | Command | What it does |
 | --- | --- |
-| `cardvision next` | Look at your game folder and say what is done and the next step: the command to paste, with your real paths, and the page to read. It only looks: it writes nothing and needs no network. [Below](#cardvision-next). |
-| `cardvision try` | Steps 1 to 6 of [your-game.md](your-game.md) in one command: import your card list, check the images, build a bank and a release folder, run the released models on your video, and write `report.html` with what came out and what to do next. [Below](#cardvision-try). |
-| `cardvision import-catalog` | Write a catalog from a card list you already have: a spreadsheet saved as CSV or TSV, or a JSON list. Reports duplicate ids, names under several ids, the identity rule it suggests and the cards without art. With `--download`, downloads the images the list links to. |
-| `cardvision check-catalog` | Load a catalog as every other command does, and print its card count, how many cards have no art, its identity rule and its game. A bad catalog exits 1 with the loader's message (the card id and position). With `--art DIR`, also look at the image of every card, as `check-bank-art` does with no bank. |
-| `cardvision check-bank-art` | With no bank, look at the image of every card of a catalog and list the cards whose image is missing or needs a look. With `--bank`, report which rows of the bank were embedded from the images now in your folder, and which were not. Either way it lists the images that deserve a second look: not a picture, a placeholder, or one file under different cards. |
-| `cardvision build-bank` | Build the bank and its identity groups from card images, or extend an existing bank (`--base`): rows whose image changed are embedded again in place, new cards are added. Supports `--contract` (`full128`, `dinov2_224`) and `--dedupe-canonical` (`--dedupe-sim`) to merge identical-artwork reprints sharing an identity. |
-| `cardvision infer` | Detect and name the cards in images or video, with the models from a release document (`--release`) or from separate files. Can also write annotated frames, crops, a contact sheet, a pre-fill file for the labeling tool, Vision Debug Inspector traces (`--inspect-out`), or opt-in Layer-2 tabletop tracks (`--board-graph`, `--bidirectional`, `--board-decklist`, `--board-zone-priors`). The pre-fill file is written under a temporary name and put in place only when the run finishes, so a failed run leaves none (an earlier one stays). A video that stops reading well short of the frame count and duration it reports prints one note on standard error and still processes the frames it read (a damaged file does this, and so does a healthy one cut without re-encoding or with audio longer than its video). |
-| `cardvision build-release` | Pin models (2-class AABB or 4-corner `13 + C` quad detectors), bank, identity groups, catalog and settings in one release document. |
-| `cardvision verify-release` | Check a release document and every file it pins. |
-| `cardvision convert-release` | Write a release with smaller files and the same values: the bank as `bank.bin`, the catalog as compact JSON, and optional weight compression (`--weights fp16w` or `--weights int8w`, WebGPU/WASM-safe per-channel int8 weight compression). The new release has a new id. [Below](#cardvision-convert-release). |
-| `cardvision fetch-weights` | Download this repository's released weights (default: the four universal zero-shot files of `v0.20.0`, ~33.4 MB; pass `--release v0.1.0` for the legacy eight-file Riftbound bundle) into a folder and check each against its pinned SHA-256 and `SHA256SUMS`. `--list` shows the files and addresses without a request; `--overwrite` replaces a file that differs. An empty DIR, or one inside the repository, is refused. See [release-files.md](release-files.md). |
+| `tabletopcv next` | Look at your game folder and say what is done and the next step: the command to paste, with your real paths, and the page to read. It only looks: it writes nothing and needs no network. [Below](#cardvision-next). |
+| `tabletopcv try` | Steps 1 to 6 of [your-game.md](your-game.md) in one command: import your card list, check the images, build a bank, spatial index, release folder, and local `tabletopcv-pack.json`, run the released models on your video, and write `report.html` with what came out and what to do next. [Below](#cardvision-try). |
+| `tabletopcv pack` | Build (`pack build`) and verify (`pack verify`) portable `tabletopcv-pack.json` v1 bundles (catalog, bank, optional spatial index, zero `.onnx` weights) for local folder import or static HTTPS hosting. [Experimental](stability.md#experimental). [Below](#tabletopcv-pack). |
+| `tabletopcv import-catalog` | Write a catalog from a card list you already have: a spreadsheet saved as CSV or TSV, or a JSON list. Reports duplicate ids, names under several ids, the identity rule it suggests and the cards without art. With `--download`, downloads the images the list links to. |
+| `tabletopcv check-catalog` | Load a catalog as every other command does, and print its card count, how many cards have no art, its identity rule and its game. A bad catalog exits 1 with the loader's message (the card id and position). With `--art DIR`, also look at the image of every card, as `check-bank-art` does with no bank. |
+| `tabletopcv check-bank-art` | With no bank, look at the image of every card of a catalog and list the cards whose image is missing or needs a look. With `--bank`, report which rows of the bank were embedded from the images now in your folder, and which were not. Either way it lists the images that deserve a second look: not a picture, a placeholder, or one file under different cards. |
+| `tabletopcv build-bank` | Build the bank and its identity groups from card images, or extend an existing bank (`--base`): rows whose image changed are embedded again in place, new cards are added. Supports `--contract` (`full128`, `dinov2_224`) and `--dedupe-canonical` (`--dedupe-sim`) to merge identical-artwork reprints sharing an identity. |
+| `tabletopcv infer` | Detect and name the cards in images or video, with the models from a release document (`--release`) or from separate files. Can also write annotated frames, crops, a contact sheet, a pre-fill file for the labeling tool, Vision Debug Inspector traces (`--inspect-out`), or opt-in Layer-2 tabletop tracks (`--board-graph`, `--bidirectional`, `--board-decklist`, `--board-zone-priors`). The pre-fill file is written under a temporary name and put in place only when the run finishes, so a failed run leaves none (an earlier one stays). A video that stops reading well short of the frame count and duration it reports prints one note on standard error and still processes the frames it read (a damaged file does this, and so does a healthy one cut without re-encoding or with audio longer than its video). |
+| `tabletopcv build-release` | Pin models (2-class AABB or 4-corner `13 + C` quad detectors), bank, identity groups, catalog and settings in one release document. |
+| `tabletopcv verify-release` | Check a release document and every file it pins. |
+| `tabletopcv convert-release` | Write a release with smaller files and the same values: the bank as `bank.bin`, the catalog as compact JSON, and optional weight compression (`--weights fp16w` or `--weights int8w`, WebGPU/WASM-safe per-channel int8 weight compression). The new release has a new id. [Below](#cardvision-convert-release). |
+| `tabletopcv fetch-weights` | Download this repository's released weights (default: the four universal zero-shot files of `v0.20.0`, ~33.4 MB; pass `--release v0.1.0` for the legacy eight-file Riftbound bundle) into a folder and check each against its pinned SHA-256 and `SHA256SUMS`. `--list` shows the files and addresses without a request; `--overwrite` replaces a file that differs. An empty DIR, or one inside the repository, is refused. See [release-files.md](release-files.md). |
 
 ### Train
 
@@ -261,6 +263,35 @@ in UTF-8 with or without a byte-order mark. One card a row.
 **Download only images you are allowed to.** Some publishers' sites forbid automated
 downloading in their terms. Prefer the source's own bulk download, or a folder of images you
 already have (`--images`), and leave out `--download` when in doubt.
+
+## `tabletopcv pack`
+
+```bash
+tabletopcv pack build --release "$WORK/cardvision-try" --out "$WORK/my-game-pack"
+tabletopcv pack build --release "$WORK/cardvision-try" --out "$WORK/my-game-pack-hosted" \
+    --base-url https://cdn.example.com/packs/my-game/
+tabletopcv pack verify "$WORK/my-game-pack"
+tabletopcv pack verify https://cdn.example.com/packs/my-game/tabletopcv-pack.json
+```
+
+Builds and validates portable **Game Pack v1** bundles (`tabletopcv-pack.json`,
+[pack-spec.md](pack-spec.md)) for the built-in TabletopCV Chrome extension (`extension/`) and
+`@tabletopcv/core`:
+
+- **`tabletopcv pack build`** converts a `tabletopcv try` or `release/` folder into a flat
+  pack containing `tabletopcv-pack.json`, `catalog.json`, `bank.bin`, and optional
+  `spatial.bin` (never copying `.onnx` model weights). Omit `--base-url` for a local folder
+  pack, or pass an HTTPS `--base-url` for a hosted pack ready for Hugging Face, GitHub
+  Releases, or object storage. Supports `--pack-id`, `--display-name`, `--short-name`,
+  `--version`, `--card-format` (`standard` or `japanese`), `--language`, `--model-profile`,
+  `--twitch-category`, `--youtube-pattern`, `--homepage`, `--license`, `--spatial`,
+  `--overwrite`, and `--json`.
+- **`tabletopcv pack verify`** validates a local pack folder or live HTTPS manifest URL against
+  the Draft 2020-12 schema and runtime security rules: HTTPS-only redirects, `Access-Control-Allow-Origin: *`,
+  stream-counted decoded byte caps (`manifest <= 256 KiB`, `catalog <= 15 MiB`,
+  `bank <= 50 MiB`, `spatial <= 40 MiB`), SHA-256 hashes, binary headers, and zero `.onnx`
+  assets. Supports `--model-profile`, `--expected-pack-id`, `--allow-opt-in-art`,
+  `--manifest-only`, `--no-cors-check`, and `--json`.
 
 ## `cardvision convert-release`
 

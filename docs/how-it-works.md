@@ -10,90 +10,107 @@ from your card list to numbers you can state, is in [Start here](start-here.md).
 frame
   │  brought to a width between 720 and 1920 px
   ▼
-detector ──────────► boxes: card face or card back, with a score
-  │  faces only; boxes under 24 px are dropped
+4-corner quad detector (yolox_s_quad_v3 / yolox_nano_quad_v3)
+  │  face quads, card backs, and hand boxes (Polygon NMS)
+  │  faces only; crops under 24 px are dropped
   ▼
-crop ──► recognizer ──► a 128-value vector
-                          │  compared with every row of the bank
-                          ▼
-                     best match and its margin
-                          │  accept rule (tau, delta), with a rotation retry
-                          ▼
-                     a name, or nothing
-                          │  hover rule: which box is under the pointer
-                          ▼
-                     what is shown
+projective homography warp (224x224) ──► dual-output DINOv2-S recognizer (int8w)
+                                            │  384-d global vector + 16x16 spatial patch tokens
+                                            ▼
+                                       bank.bin + optional spatial.bin v2 (zero OpenCV)
+                                            │  best match, margin, and hand-visibility masking
+                                            ▼
+                                       accept rule (tau, delta), with rotation retry
+                                            │  hover rule + optional BoardGraph board memory
+                                            ▼
+                                       a card name, or nothing
 ```
 
-Two models do the work. The **detector** finds cards and knows nothing about which card is
-which. The **recognizer** turns a crop into a vector and knows nothing about any list of
-cards. The list of cards is the **bank**: one vector per card, computed from card images. To
-add a card you add a row to the bank. No model is retrained.
+Two shared universal models do the work. The **detector** finds 4-corner card faces, card
+backs, and hands and knows nothing about which card is which. The **recognizer** turns each
+projectively rectified crop into a global `384-d` embedding plus `16×16` spatial patch tokens
+and knows nothing about any list of cards. A game's list of cards lives in a **bank**
+(`bank.bin`) and optional **spatial index** (`spatial.bin` v2), computed once from clean card
+images and packaged as a release or a portable **`tabletopcv-pack.json` v1** Game Pack
+([pack-spec.md](pack-spec.md)). To add a card or support a new TCG you update the bank — no
+model is retrained.
 
 Two rules decide what is said. The **accept rule** decides whether a match is trusted enough
-to name a card. The **hover rule** decides which box a pointer is on. Saying nothing is a
-normal result: the design treats a wrong name as worse than a missing one.
+to name a card. The **hover rule** decides which card a pointer is on, while optional
+**`BoardGraph`** temporal tracking holds card identities across hand passes and overlapping
+stacks. Saying nothing is a normal result: the design treats a wrong name as worse than a
+missing one.
+
+> **Legacy `v0.1.0` path:** Historical modules and releases from `v0.1.0` (axis-aligned
+> 2-class `YOLOX-Nano` + `128×128` MobileNetV3-Small `128-d` vectors + 16-view banks +
+> optional OpenCV ORB geometric stage) remain supported for backward compatibility and are
+> noted in each section below.
 
 ## At a glance
 
 ```mermaid
 flowchart TD
-    FR["Video frame"] --> DET["Detector:<br/>face and back boxes"]
-    DET --> SUP1["Suppression:<br/>overlap 0.45, any class"]
+    FR["Video frame"] --> DET["4-corner quad detector:<br/>face quads, backs, and hands"]
+    DET --> SUP1["Polygon NMS:<br/>overlap 0.45 + hand boxes"]
     SUP1 -- "back" --> BACK["Reported,<br/>never named"]
-    SUP1 -- "face" --> CROP["Crop the box"]
-    CROP --> REC["Recognizer:<br/>a 128-value vector"]
-    REC --> BANK["Bank: best match<br/>and its margin"]
+    SUP1 -- "face" --> WARP["Projective homography warp<br/>(dinov2_224)"]
+    WARP --> REC["Dual-output DINOv2-S (int8w):<br/>384-d global + 16x16 spatial tokens"]
+    REC --> BANK["bank.bin: best match<br/>and identity margin"]
+    BANK -.-> SPAT["spatial.bin v2 (zero OpenCV):<br/>occlusion-aware patch verification"]
+    SPAT -.-> ACC
     BANK --> ACC{"Accept rule:<br/>tau and delta"}
     ACC -- "Upright look<br/>not accepted" --> ROT["Rotation retry:<br/>three quarter turns"]
     ROT --> REC
-    BANK -.-> GEO["Optional geometric stage:<br/>re-checks the top candidates"]
-    GEO -.-> ACC
     ACC --> SUP2["Suppression among boxes<br/>that reach tau: overlap 0.3"]
-    SUP2 --> HOV["Hover rule: the smallest<br/>kept box under the pointer"]
+    SUP2 --> HOV["Hover rule: smallest kept<br/>quad under the pointer"]
     HOV -- "Accepted" --> NAME["Its name"]
     HOV -- "Not accepted" --> NONE["Nothing"]
-    SUP2 -.-> TRK["Browser runtime:<br/>tracker, for outlines"]
+    SUP2 -.-> BG["Optional BoardGraph:<br/>Hyb_Pow3 pooling & hand memory"]
 ```
 
-**How to read it.** Two models do the work and two rules decide what is said. A dashed line
-is optional or belongs to one runtime.
+**How to read it.** Two universal models do the work and two rules decide what is said. A
+dashed line is optional or belongs to multi-frame tracking.
 
 1. **The frame** is brought to a width between 720 and 1920 pixels.
-2. **The detector** (YOLOX-Nano) finds boxes of two classes: **face**, a card lying face up,
-   and **back**, a card lying face down. Overlapping boxes are thinned by greedy suppression
-   at an overlap (IoU) of 0.45, whatever their class. A back is reported and never named.
-   Boxes under 24 pixels are dropped.
-3. **The crop.** Each face box is cut out of the frame and pooled to a 128 × 128 grid.
-4. **The recognizer** turns the crop into a 128-value vector. It knows nothing about any list
-   of cards.
-5. **The bank** holds one vector per card, computed from card images: the mean of the
-   recognizer's vectors for 16 views of the image (the image itself and 15 copies damaged as
-   video damages a card). The crop's vector is compared with every row: the **score** is the
-   highest similarity, and the **margin** is the score minus the best similarity among rows of
-   a different identity. To add a card you add a row to the bank; no model is retrained.
-6. **The accept rule.** A look is accepted when its score is at least `tau` and its margin is
-   at least `delta`. An accepted look names its card; otherwise the result is nothing.
-   Saying nothing is a normal result: a wrong name is treated as worse than a missing one.
-7. **The rotation retry.** The upright look is tried, and when it is accepted the turned
-   looks are never computed. Otherwise the three quarter turns are computed and all four
-   compete. A release may add the **tilted retry** for a crop still not accepted: the card's
-   tilt is estimated from the crop's edges and three straightened rectangles get one look
-   each. It is off unless the release turns it on.
-8. **The optional geometric stage** is off unless you ask for it. It matches keypoints of the
-   crop with those of the recognizer's top candidates, fuses the result with the cosine, and
-   sends the fused scores through the same accept rule.
-9. **The second suppression.** The face boxes whose look reaches `tau` take part in the hover
-   rule. They are visited by score, highest first, and a box is kept unless it overlaps a kept
-   box by an IoU of 0.3 or more. This is the `accepted-nms` selection a release names.
-10. **The hover rule** decides which box the pointer is on: among the kept boxes, the topmost
-    one that contains the point, with the smallest box on top. It shows that box's name if
-    its look is accepted, and nothing otherwise. A kept box that fails the margin still takes
-    the pointer, so a doubtful card on top hides the card beneath it.
-11. **The tracker** is in the browser runtime only. It follows the kept boxes from frame to
-    frame and names a track from the mean of its last five vectors, for steady outlines. A
-    tooltip answers from the current frame and never waits for it. The Python tools analyze
-    each frame on its own.
+2. **The detector** (`yolox_s_quad_v3_960x544-int8w.onnx` on WebGPU/Python or
+   `yolox_nano_quad_v3_640x384-fp16w.onnx` on CPU WebAssembly) predicts 4-corner card
+   quadrilaterals for **face** and **back**, plus **hand** boxes for occlusion masking.
+   Overlapping proposals are thinned by Polygon NMS (`0.45` overlap). A back is reported and
+   never named; crops under 24 pixels are dropped.
+3. **The crop.** Each face quad is straightened by pure projective homography (`warp_quad_rgb`)
+   and prepared under the `dinov2_224` preprocessing contract (`224×224` RGB). *(Legacy
+   `v0.1.0` releases cut an axis-aligned box and pool to `128×128` via `full128`.)*
+4. **The recognizer** (`universal_dinov2_s_spatial.onnx`, `int8w`) runs a single forward pass
+   returning a unit-length `384-d` global vector plus `16×16` L2-normalized spatial patch
+   tokens. It knows nothing about any list of cards. *(Legacy `v0.1.0` uses MobileNetV3-Small
+   emitting a `128-d` vector.)*
+5. **The bank and spatial index.** `bank.bin` holds one embedding per card computed from clean
+   card art (1-view for universal DINOv2-S; 16-view for legacy MobileNetV3). The optional
+   multi-scale **`spatial.bin` v2** index stores `16×16` patch descriptors for zero-OpenCV
+   re-ranking and occlusion masking whenever a hand overlaps the card. To add a card you
+   append a row to the bank (or ship an updated `tabletopcv-pack.json` v1 pack); no model is
+   retrained.
+6. **The accept rule.** A look is accepted when its score is at least `tau` and its margin over
+   the best different identity is at least `delta` (with optional `minRawScore` out-of-bank
+   floor). Saying nothing is a normal result: a wrong name is treated as worse than a missing
+   one.
+7. **The rotation retry.** The upright look is tried first; when it is accepted, turned looks
+   are skipped. Otherwise the three quarter turns are evaluated and compete. *(Legacy
+   axis-aligned releases may also enable the tilted retry below.)*
+8. **Optional verification stages.** Universal `v0.20`–`v0.22` releases use **`spatial.bin` v2**
+   from the recognizer's own `16×16` patch tokens (zero OpenCV). Legacy `v0.1.0` releases can
+   still enable the optional OpenCV ORB **geometric stage** (section 10).
+9. **The second suppression.** Face detections reaching `tau` are visited highest-score first
+   and thinned at an overlap of `0.3` (`accepted-nms`).
+10. **The hover rule** picks the topmost (smallest) kept detection under the pointer and shows
+    its name if accepted, or nothing if it failed margin (so a doubtful card on top hides the
+    card beneath it).
+11. **Persistent board tracking (`BoardGraph`).** In multi-frame pipelines (Python
+    `tabletopcv infer --board-graph` and `@tabletopcv/core/experimental` `BoardGraph`),
+    continuous `q^3` (`Hyb_Pow3`) quality-weighted top-K cosine pooling, ambiguity-gated soft
+    priors (capped at `0.06` combined boost), and hand-overlap memory hold card identities
+    through hand passes and overlapping stacks. Single-frame hover tooltips answer from the
+    current frame and never block on temporal tracking.
 
 Each step has a section of its own below, which names its module.
 
@@ -175,87 +192,101 @@ from one frame to the next.
 
 ## 2. The detector
 
-Modules: `cardvision/detect/letterbox.py`, `decode.py`, `detector.py`.
+Modules: `cardvision/detect/letterbox.py`, `decode.py`, `quad.py`, `detector.py` (browser:
+`browser/src/detector/quad.ts`, `decode.ts`).
 
-The detector is YOLOX-Nano with two classes: **face** (a card lying face up) and **back** (a
-card lying face down). The classes are about cards in general, not about any game's cards.
+The shipped universal `v0.20`–`v0.22` stack ships two **4-corner quad YOLOX** detectors:
 
-**Input.** The frame is resized to fit a 640 × 384 canvas without changing its shape, placed
-in the top-left corner, and the rest is filled with gray (value 114). Channels are in
-blue-green-red order and values stay on the 0–255 scale. These are the conventions of the
-YOLOX family and must be repeated exactly. The resize is Pillow's bilinear filter; another
-library's bilinear resize gives slightly different boxes.
+- **`yolox_s_quad_v3_960x544-int8w.onnx`** (9.1 MB, `960×544` canvas) — primary detector for
+  Python and WebGPU browsers.
+- **`yolox_nano_quad_v3_640x384-fp16w.onnx`** (1.9 MB, `640×384` canvas) — lightweight
+  fallback for CPU WebAssembly and low-end devices.
 
-**Output.** One row per anchor (5,040 rows for this input): center, size, objectness, and a
-score per class. Turning rows into boxes happens outside the model:
+Each anchor row carries `13 + C` outputs: box center/size, 4 exact card corners (`8` offsets),
+objectness, and scores for three general classes — **face**, **back**, and **hand** (used for
+occlusion masking in `SpatialStage` and `BoardGraph`). Overlapping card detections are thinned
+by pure-NumPy/TypeScript **Polygon NMS** (`nms.polygon: true`) rather than axis-aligned IoU,
+so tightly rotated or fanned cards do not suppress each other.
+
+**Legacy `v0.1.0` detector:** Earlier `v0.1.0` releases use an axis-aligned 2-class YOLOX-Nano
+(`640×384` canvas, 5,040 anchors, **face** and **back** only):
+
+**Input.** The frame is resized to fit the detector canvas (`960×544` or `640×384`) without
+changing its shape, placed in the top-left corner, and padded with gray (value 114). Channels
+stay in blue-green-red order on the 0–255 scale, matching YOLOX conventions.
+
+**Output.** Turning rows into boxes happens outside the model:
 
 1. a row's score is its objectness times its best class score;
-2. rows scoring under **0.3** are dropped;
-3. overlapping boxes are thinned by greedy non-maximum suppression at an overlap (IoU) of
-   **0.45**, ignoring the class;
-4. at most **80** boxes are kept;
-5. the boxes are scaled back to frame pixels.
-
-**How the released detector was trained.** It is a fine-tune of 500 steps, 16 training
-images per step, with SGD and Nesterov momentum. The learning rate warms up over 30 steps to
-0.001, then falls along a cosine to a twentieth of that. In the closing phase, the last 10 %
-of the steps, the images come without mosaic and an L1 term is added to the box loss. An
-average of the weights is kept during training (an exponential moving average, decay 0.9998).
-**The released weights are those averaged weights at the last step. No checkpoint was
-selected.** The [model card](model-card.md) says what the training images were, and
-`games/riftbound/train-detector.toml` is the recipe.
+2. rows scoring under the score threshold (`0.3` default; optional per-class `handThreshold`
+   for hands) are dropped;
+3. overlapping card detections are thinned by Polygon NMS (quad detectors) or greedy IoU NMS
+   at `0.45`, ignoring face vs. back class;
+4. at most **80** card boxes (plus bounded hand proposals) are kept;
+5. coordinates are scaled back to frame pixels.
 
 **What happens to a box.**
 
 - A box whose crop would be under **24 pixels** on either side, in the analyzed frame, is
   dropped. So little of a card cannot be compared.
 - A **back** is reported and never named. No crop is cut for it.
+- A **hand** is passed to `SpatialStage` and `BoardGraph` to compute per-card visibility masks
+  so fingers covering a card never corrupt its identity.
 - A **face** goes to the recognizer.
 
 ## 3. The crop
 
-Modules: `cardvision/recognize/crops.py`, `cardvision/core/preprocess.py`.
+Modules: `cardvision/recognize/crops.py`, `cardvision/detect/quad.py`,
+`cardvision/core/preprocess.py`.
 
-The box is cut out of the analyzed frame. Its four edges are clipped to the frame and then cut
-down to whole pixels (truncated, not rounded). No margin is added. The recognizer's training
-crops and the bank were made this way, and rounding instead shifts some crops by a pixel. The
-cut is made from the box as the detector decoded it. `cardvision infer` rounds a box to three
-decimals only when it prints or writes it.
+For the universal 4-corner quad stack (`dinov2_224` contract), each face quadrilateral is
+straightened directly from the analyzed frame by **pure projective homography**
+(`warp_quad_rgb`, browser `warpQuadRgba`) into an upright `224×224` RGB crop normalized with
+ImageNet channel statistics. Because the four exact corners are warped directly, arbitrary
+tabletop angles and perspective skew are removed before the recognizer runs — without needing
+an axis-aligned tilted retry.
 
-The crop is then prepared for the recognizer by the contract called `full128`:
-
-1. the whole crop is pooled to a 128 × 128 grid. Each cell is the mean of the pixels that fall
-   in it. No library resizer is used, so the rule can be written identically in any language.
-   The shape of the card is not preserved: a landscape card and a portrait card both fill the
-   square;
-2. where the crop is smaller than the grid, a cell that received no pixel copies the nearest
-   row or column that did;
-3. values are scaled to the range −1 to 1 and laid out channel first.
+**Legacy `v0.1.0` (`full128` contract):** Axis-aligned releases cut the integer-truncated box
+out of the analyzed frame with no margin and pool it onto a `128×128` grid (each cell is the
+mean of pixels that fall in it; empty cells copy the nearest populated row/column), scaled to
+`−1..1` channel-first.
 
 Treat `preprocess.py` as a contract. A change to its arithmetic changes every vector and
 makes every published bank useless.
 
 ## 4. The recognizer
 
-Modules: `cardvision/recognize/recognizer.py`, `cardvision/train_recognizer/model.py`.
+Modules: `cardvision/recognize/recognizer.py`, `cardvision/spatial/`,
+`cardvision/train_recognizer/model.py`.
 
-The recognizer is an image encoder: the convolutional features of MobileNetV3-Small, a global
-average pool, a projection to 128 values, batch normalization, and a scaling to unit length.
-A crop in, a 128-value unit vector out.
+The shipped universal `v0.20`–`v0.22` recognizer (`universal_dinov2_s_spatial.onnx`, 22.3 MB,
+`int8w`) is a fine-tuned **DINOv2-Small** dual-output encoder:
 
-Its training pulls a crop of a card in video towards that card's clean image and away from
-the clean images of other cards. That is what lets the bank be built from card images alone,
-including for cards that were not in the training. How well that holds is a measured
-question: see the [model card](model-card.md).
+- **Global output:** a unit-length **`384-d`** embedding vector for fast cosine search against
+  `bank.bin`.
+- **Spatial output:** a **`16×16` grid of L2-normalized patch tokens** emitted in the same
+  forward pass, feeding **`spatial.bin` v2** (`SpatialStage` / `LazyRangeSpatialIndex`, zero
+  OpenCV) for single-pass local verification and hand-occlusion visibility masking.
+
+Training pulls gameplay crops toward clean card art and away from hard negatives across
+multiple TCGs, allowing **zero-shot transfer** to unseen card games from clean 1-view card
+images alone (see [model-card.md](model-card.md) and the README benchmark table).
+
+**Legacy `v0.1.0` recognizer:** Earlier releases use a MobileNetV3-Small encoder projecting
+`full128` crops to a unit `128-d` vector (single output, no spatial tokens).
 
 ## 5. The bank
 
 Modules: `cardvision/bank/build.py`, `views.py`, `refresh.py`, `art.py`,
-`cardvision/core/bank.py`.
+`cardvision/core/bank.py`, `cardvision/core/bank_binary.py`, `cardvision/spatial/index.py`.
 
-The bank holds one row per card: a 128-value vector, stored as half-precision floats in a JSON
-file. It is **computed from card images**: `cardvision build-bank` takes the catalog, a
-folder of card images and the recognizer.
+The bank holds one row per card (`384-d` float16 for universal DINOv2-S, or `128-d` for legacy
+MobileNetV3), stored as compact binary **`bank.bin`** (`CVBANK\0\x01`) or JSON. It is
+**computed from card images** with `tabletopcv build-bank` (or automatically by `tabletopcv try`).
+For universal DINOv2-S (`--contract dinov2_224`), a **1-view clean card art** bank paired with
+a multi-scale **`spatial.bin` v2** index (`tabletopcv build-spatial --preset dinov2`) is the
+default. For legacy MobileNetV3 (`full128`), each row averages **16 damaged views** seeded by
+the card id and view number.
 
 Each row also records which image it was computed from, as `artV`: the first 16 lower-case
 hexadecimal digits of the SHA-256 of the bytes of the image file (of the bytes fetched, when
@@ -264,17 +295,10 @@ the images come from a URL). A row looks like
 `artV`. It is there so that a row made from an earlier image of a card can be found. A bank
 written before the field existed has none, and loads as before.
 
-The same bank can also be written as `bank.bin`, a binary file that holds the same half-precision
-bytes without the base64 text (`cardvision convert-release`; module
-`cardvision/core/bank_binary.py`). Every reader takes either form, and both give the same rows,
-bit for bit. [release-files.md](release-files.md#the-binary-bank-bankbin) has its layout.
-
-A row is not the vector of the clean image alone. A clean image is larger, sharper and more
-exactly cropped than a card in video. So each row is the mean over **16 views** of the image:
-the image itself and 15 copies put through the kind of damage video does (edges moved by up to
-4 %, downscaling, a change of tone, blur, JPEG compression). Every amount is drawn from a
-generator seeded by the card id and the view number, so a card's row depends on that card
-alone.
+Both `bank.bin` and JSON banks give the exact same rows bit for bit
+([release-files.md](release-files.md#the-binary-bank-bankbin)). Canonical artwork deduplication
+(`build-bank --dedupe-canonical`) can optionally collapse identical-art reprints that share an
+identity.
 
 **Adding cards.** A published bank is extended, never rebuilt: `build-bank --base old.json`
 keeps the old rows in their order and appends the new cards. The reason is that results
@@ -484,13 +508,21 @@ picture on screen, and still be shown.
 
 ## 10. An optional geometric stage
 
-Modules: `cardvision/geometric/` (`config.py`, `features.py`, `index.py`, `stage.py`,
-`commands.py`).
+Modules: `cardvision/spatial/` (`spatial.bin` v2, zero OpenCV — default for universal
+`v0.20`–`v0.22` models) and `cardvision/geometric/` (`config.py`, `features.py`, `index.py`,
+`stage.py`, `commands.py` — legacy OpenCV ORB stage for `v0.1.0` MobileNet releases).
 
-**It is off unless you ask for it.** Nothing above depends on it, and a release does not name
-it. Without `--geometric` every command gives
-exactly the output it gave before the stage existed. It needs OpenCV, from the `geometric`
-extra (`python -m pip install -e ".[geometric]"`), which is imported only when the stage runs.
+**On the universal `v0.20`–`v0.22` stack**, `spatial.bin` v2 (`tabletopcv build-spatial`)
+replaces OpenCV keypoint extraction by reusing the `16×16` patch tokens already emitted by
+`universal_dinov2_s_spatial.onnx`, applying hand-visibility masking (`computeHandVisibilityMask`)
+so occluded patches are excluded before re-ranking. No OpenCV.js bundle is required in the
+browser.
+
+**Legacy OpenCV geometric stage (`cardvision/geometric/`):** **It is off unless you ask for
+it.** Nothing above depends on it, and a release does not name it. Without `--geometric` every
+command gives exactly the output it gave before the stage existed. It needs OpenCV, from the
+`geometric` extra (`python -m pip install -e ".[geometric]"`), which is imported only when the
+stage runs.
 
 **What it does.** The recognizer compares one vector of the crop with one vector per card.
 Two cards whose pictures are alike in color and layout can end up close in that comparison
@@ -790,11 +822,18 @@ cannot be used, and any reason at all means it must not be. There is no partial 
 fallback to another file. When a release passes, the command also prints how many bank rows
 record their source image. A release does not require that they do.
 
+**Portable Game Packs (`tabletopcv-pack.json` v1):** When a game runs on the shared universal
+`v0.20` models, you do not need to distribute `.onnx` weights inside every game bundle.
+`tabletopcv pack build` packages only your `catalog.json`, `bank.bin`, and optional
+`spatial.bin` into a flat, SHA-256-verified `tabletopcv-pack.json` v1 manifest
+([pack-spec.md](pack-spec.md)) ready for `tabletopcv pack verify`, `@tabletopcv/core`, and the
+built-in Chrome extension (`extension/`).
+
 ## Where the files come from
 
 ```mermaid
 flowchart LR
-    subgraph TRAIN["Training: optional, the released models exist"]
+    subgraph TRAIN["Optional fine-tuning (universal v0.20 weights ship ready)"]
         LAB["Labeled frames<br/>label manifest"]
         GEN["Generated scenes<br/>make-composites"]
         TD["train-detector"]
@@ -803,63 +842,65 @@ flowchart LR
         GEN --> TD
         LAB --> TR
         GEN --> TR
-        TD -- "last.pth" --> EXD["export detector"]
-        TR -- "best.pt" --> EXR["export recognizer"]
+        TD --> EXD["export detector"]
+        TR --> EXR["export recognizer"]
     end
     CAT["catalog.json"] --> BB["build-bank"]
     ART["Card images"] --> BB
     ART --> TR
-    EXD --> DET["detector.onnx"]
-    EXR --> RECO["recognizer.onnx"]
+    EXD --> DET["quad detector .onnx"]
+    EXR --> RECO["DINOv2-S spatial .onnx"]
     RECO --> BB
-    BB --> BANK["Bank, and its<br/>identity groups"]
+    BB --> BANK["bank.bin +<br/>identity groups"]
+    BANK --> BS["build-spatial"]
+    ART --> BS
+    BS --> SPAT["spatial.bin v2"]
     ACC["accept.json"] --> BR["build-release"]
     DET --> BR
     RECO --> BR
     BANK --> BR
     CAT --> BR
-    BR --> REL["release.json:<br/>every file by SHA-256"]
+    BR --> REL["release.json:<br/>pinned by SHA-256"]
     REL --> VR["verify-release"]
-    REL --> INF["cardvision infer"]
-    REL --> WEB["browser/ package"]
-    ART -.-> BF["build-features"]
-    BF -.-> IDX["Descriptor index"]
-    IDX -.-> PF["pack-features"]
-    PF -.-> WEB
+    REL --> INF["tabletopcv infer<br/>(+ --board-graph)"]
+    REL --> WEB["@tabletopcv/core"]
+    REL --> PK["pack build"]
+    SPAT --> PK
+    PK --> PACK["tabletopcv-pack.json v1"]
+    PACK --> EXT["Chrome extension (extension/)"]
+    ART -.-> BF["Legacy: build-features<br/>& pack-features (ORB)"]
+    BF -.-> WEB
 ```
 
-**How to read it.** Each box with a command's name is a `cardvision` subcommand, and a dashed
-line is the optional geometric stage.
+**How to read it.** Each box with a command's name is a `tabletopcv` / `cardvision`
+subcommand; dashed arrows mark the legacy OpenCV geometric path.
 
-- **Training** is optional: the released models work as they are. Both trainers read labeled
-  frames of real footage (a label manifest) and generated scenes from `make-composites`, and
-  the recognizer also trains on the catalog's card images. A trainer writes a PyTorch
-  checkpoint; `cardvision export` turns it into an ONNX file (`detector.onnx`,
-  `recognizer.onnx` by default, with a copy whose weights are half-precision).
-- **The bank** is built from the catalog, the card images and the recognizer, and needs no
-  training data ([the bank](#5-the-bank)). `build-bank` also writes the identity groups.
-- **The release.** `build-release` pins the detector, the recognizer, the bank, its identity
-  groups, the catalog and the accept rule into `release.json`, each file by its SHA-256 and
-  size. `verify-release` checks it, and both runtimes load it: `cardvision infer --release`
-  in Python and the TypeScript package in `browser/`.
-- **The geometric stage** is not in a release. Its descriptor index comes from
-  `build-features`, is pinned in the stage's own settings file, and is repacked by
-  `pack-features` for the browser runtime, which loads it after the release.
+- **Training** is optional: the universal `v0.20.0` models work zero-shot across TCGs. When
+  you do fine-tune, trainers read labeled frames (a label manifest) and generated scenes from
+  `make-composites`, and `cardvision export` writes ONNX files.
+- **The bank and spatial index** are built from the catalog, clean card images, and the
+  recognizer (`build-bank` + `build-spatial`), needing zero gameplay labels.
+- **The release and Game Pack.** `build-release` pins models, bank, identity groups, catalog,
+  and accept rule into `release.json` (`verify-release` checks every hash). `tabletopcv pack
+  build` packages the data-only files (`catalog.json`, `bank.bin`, optional `spatial.bin`) into
+  a portable `tabletopcv-pack.json` v1 pack for the Chrome extension (`extension/`) and
+  `@tabletopcv/core`.
+- **Legacy geometric stage** (`build-features` / `pack-features`) remains available for `v0.1.0`
+  MobileNet releases.
 
 ## Where it runs
 
 The tools here run the models in Python with ONNX Runtime on the CPU. They are the reference:
-`cardvision infer` prints, for each frame, every box with its class, score, name and the
-numbers behind the decision.
+`cardvision infer` prints, for each frame, every box with its class, score, name, and the
+numbers behind the decision, and `cardvision infer --board-graph` adds Layer-2 persistent
+tabletop tracks (`cardvision/infer/board_graph.py`) with `Hyb_Pow3` quality-weighted temporal
+pooling and ambiguity-gated soft priors.
 
-The RiftSight product runs the same models in a web browser. The `runtime` block of a release
-document records what that runtime was measured on. Results in Python and in a browser can
-differ in the last bits of a score, and a score that sits exactly on a threshold can then
-fall on the other side.
-
-**The browser runtime is in `browser/`.** It is a TypeScript package that loads the same
-release document and repeats the steps above on ONNX Runtime Web: WebGPU where the browser
-has it, WebAssembly otherwise. It adds what only a player needs:
+**The browser runtime is in `browser/` (published on npm as `@tabletopcv/core`).** It loads
+the same release or Game Pack v1 manifest on ONNX Runtime Web (WebGPU with automatic CPU
+WebAssembly fallback) and powers <https://tabletop.cv/demo/>, the built-in BYO-Pack Chrome
+extension (`extension/`), and products such as RiftSight, Kenbunshoku, and DuelSight. It adds
+what interactive players and broadcast tools need:
 
 - **When a frame is analyzed.** Only around pointer activity: at a fast cadence for ten seconds
   after the pointer last moved over the picture (every 2 s while it rests where the newest look

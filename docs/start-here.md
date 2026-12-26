@@ -2,21 +2,24 @@
 
 # Start here
 
-This toolkit finds trading cards in a video frame and names them, so that a viewer can rest
-the pointer on a card and read it. Built for Riftbound, it can be pointed at your own game.
-Pick the line that fits you.
+TabletopCV finds trading cards in a video frame and names them using shared universal
+zero-shot models (`v0.20.0`), so viewers can hover cards on YouTube and Twitch or build
+local overlays and VOD tools for any TCG without training from scratch. Pick the line that
+fits you.
 
 ## Where to go
 
-1. **Just curious?** Open the [hosted demo](https://tabletop.cv):
-   nothing to install. Hover the toy game's example table, drop a screenshot or a video of a
-   One Piece Card Game match, or pick **Your game** and choose a release folder on your
-   computer. The models run in your browser.
+1. **Just curious?** Open the [hosted demo](https://tabletop.cv/demo/) or browse
+   [Game Packs](https://tabletop.cv/packs/): nothing to install. Hover the toy game's example
+   table, drop a screenshot or a video of a One Piece Card Game match, or pick **Your game**
+   and choose a release folder on your computer. The models run in your browser.
 2. **You have a list of your game's cards, such as a spreadsheet, and their images?** Put them
    and a video in `my-game` in your Downloads folder (`cards.csv`, `images/`, `video.mp4`);
-   then three lines, after the two folders, take you to card names and a report
-   ([Your game](your-game.md) has the details and the steps behind them). Run them from the
-   repository's folder, once the [quickstart](quickstart.md)'s steps 0 and 1 have installed it:
+   then three lines, after the two folders, take you to card names, a report, and a ready-to-import
+   `tabletopcv-pack.json` v1 pack ([Your game](your-game.md) has the details and the steps
+   behind them). Run them from the repository's folder, once the [quickstart](quickstart.md)'s
+   steps 0 and 1 have installed it (`tabletopcv` is the primary command name; `cardvision`
+   remains an identical alias):
 
    ```
    . .venv/bin/activate
@@ -30,17 +33,20 @@ Pick the line that fits you.
    A list with another name goes inside the quotes as it is: `"$GAME/My Cards.csv"`. If its
    image column names a folder (`HD/x.jpg`), keep that folder inside `images/`
    (`images/HD/x.jpg`). The [quickstart](quickstart.md) shows the tools on a toy game.
-   Lost between steps? `cardvision next "$GAME"` says where you are and what to do next, with
+   Lost between steps? `tabletopcv next "$GAME"` says where you are and what to do next, with
    the command to paste.
-3. **Names show on your video?** Make a browser extension that viewers install to hover cards
-   on YouTube and Twitch: [Extension](extension.md).
+3. **Names show on your video?** Package your game as a portable
+   [Game Pack v1](pack-spec.md) (`tabletopcv pack build`) for the built-in TabletopCV Chrome
+   extension (`extension/`), or build your own standalone browser extension:
+   [Extension](extension.md).
 4. **They don't, or too few?** Train both models for your game: [Train](train.md). Be ready for
    a GPU (a rented one will do), some labeling and about a weekend.
 5. **You want numbers you can publish?** Calibrate, then score held-out recordings once:
    [Measure](measure.md).
 
-A coding agent follows the same path in [AGENTS.md](../AGENTS.md). Building on the tools or
-the browser runtime? [Stability](stability.md) says what is kept stable.
+A coding agent follows the same path in [AGENTS.md](../AGENTS.md). Building a web app, OBS
+overlay, or VOD tool on `@tabletopcv/core`? [Stability](stability.md) says what is kept
+stable.
 
 ## What you do
 
@@ -84,8 +90,9 @@ flowchart TD
    session) of 10 to 15 frames, train both models, check them on frames you do not train on,
    and repeat while it helps. Then pin a release: one document that fixes the models, bank,
    catalog and accept rule together.
-4. **Extension.** The example extension, Kenbunshoku, is copied, given your release and
-   built.
+4. **Extension.** Load your `tabletopcv-pack.json` v1 pack directly into the built-in
+   TabletopCV Chrome extension (`extension/`), or build a dedicated extension for your game
+   ([Extension](extension.md)).
 5. **Tier 2: Measure** (once per decision). Label a separate test set from recordings never
    used for training or development. Settle the accept rule (`tau`, `delta`) on other
    recordings before you score. Then score the test set once, and report those figures.

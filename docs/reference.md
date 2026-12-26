@@ -2,7 +2,8 @@
 
 # Reference: every page
 
-New here? [Start here](start-here.md) picks the page for you. This is the full list.
+New here? [Start here](start-here.md) picks the page for you. Browse these docs online at
+<https://tabletop.cv/docs/> and starter Game Packs at <https://tabletop.cv/packs/>.
 
 ## Use
 
@@ -11,9 +12,12 @@ New here? [Start here](start-here.md) picks the page for you. This is the full l
 | See the whole process, and pick where to go | [start-here.md](start-here.md) |
 | Run the pipeline on a toy game, step by step, and the browser runtime | [quickstart.md](quickstart.md) |
 | Point it at another card game, in tiers: try, train, measure, and an extension | [adapt-your-game.md](adapt-your-game.md): [your-game.md](your-game.md), [train.md](train.md), [measure.md](measure.md), [extension.md](extension.md) |
+| Build or verify a portable Game Pack v1 (`tabletopcv-pack.json`) | [pack-spec.md](pack-spec.md) |
+| Build or load the built-in Chrome Mode A BYO-Pack extension | [extension/README.md](../extension/README.md), [extension.md](extension.md) |
+| Check what CLI commands and `@tabletopcv/core` SDK exports are kept stable | [stability.md](stability.md), [browser/CORE_README.md](../browser/CORE_README.md) |
 | Have a coding agent run those tiers as steps it can run and check, with the rules it must follow here | [AGENTS.md](../AGENTS.md), which points it to the [playbooks](../playbooks/) |
 | Get the released weights, bank and catalog, and check them | [release-files.md](release-files.md) |
-| Look up a command of `cardvision` or of the labeling tool, and run the tests | [commands.md](commands.md) |
+| Look up a command of `tabletopcv` / `cardvision` or of the labeling tool, and run the tests | [commands.md](commands.md) |
 | Run the browser runtime, its demo and scoring pages, and its API, and see where it and the Python package differ | [browser/README.md](../browser/README.md) |
 | See the files that describe a game | [games/riftbound/README.md](../games/riftbound/README.md), [games/_template/README.md](../games/_template/README.md) |
 
@@ -21,9 +25,10 @@ New here? [Start here](start-here.md) picks the page for you. This is the full l
 
 | I want to… | Read |
 | --- | --- |
-| Understand the detector, recognizer, bank, accept rule, rotation retry, hover rule, and the catalog file a game supplies | [how-it-works.md](how-it-works.md) |
+| Understand the 4-corner quad detector, dual-output DINOv2-S recognizer, `spatial.bin` v2, `BoardGraph`, accept rule, hover rule, and catalogs | [how-it-works.md](how-it-works.md) |
 | See, as diagrams, how the browser extension decides when to look, when a picture may be taken, and which card it shows and keeps under the pointer | [hover-map.md](hover-map.md) |
-| Know exactly how hovers behave, rule by rule, each with the test that checks it | [hover-spec.md](hover-spec.md) |
+| Know exactly how hovers behave, rule by rule, each with the test that checks it | [hover-spec.md](hover-spec.md), [hover-coverage.md](hover-coverage.md) |
+| Wire the two-frame extension session, remote releases, self-hosted CDN, card languages, refresh gates, or store uploads | [extension-session.md](extension-session.md), [remote-releases.md](remote-releases.md), [cdn.md](cdn.md), [languages.md](languages.md), [refresh-rule-template.md](refresh-rule-template.md), [store-uploads.md](store-uploads.md) |
 | Know what this repository holds, and what it does not | [whats-included.md](whats-included.md) |
 | Find answers on AI use, the pretrained starting points, commercial use, the private test set, card art, rebuilding the weights and other games | [faq.md](faq.md) |
 

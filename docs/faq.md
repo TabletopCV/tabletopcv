@@ -15,9 +15,15 @@ The models themselves recognize cards. They do not generate images.
 
 ## Were the models trained on ImageNet or COCO?
 
-Not by us. The recognizer starts from torchvision's MobileNetV3-Small weights, which
-torchvision's authors trained on ImageNet-1k. The detector starts from Megvii's YOLOX-Nano
-weights, which were trained on COCO.
+Not by us.
+
+- **Universal `v0.20.0` models (default):** The universal recognizer starts from Meta's
+  **DINOv2-Small** weights (Apache-2.0, self-supervised on LVD-142M). The 4-corner quad
+  detectors (`yolox_s_quad_v3` and `yolox_nano_quad_v3`) start from Megvii's **YOLOX**
+  weights (Apache-2.0, pretrained on COCO).
+- **Legacy `v0.1.0` models:** The original Riftbound recognizer started from torchvision's
+  MobileNetV3-Small weights (ImageNet-1k), and the original detector from Megvii's
+  YOLOX-Nano (COCO).
 
 torchvision's code is BSD-3-Clause, and its documentation says pretrained weights may carry
 terms from the dataset they were trained on. ImageNet's images are offered for non-commercial
@@ -82,14 +88,17 @@ kinds of figure apart and says what each is worth.
 
 ## Why is there no card art in the repository?
 
-Because it is not ours. The card art belongs to Riot Games.
+Because it is not ours. Card art belongs to each game's publisher (Riot Games, The Pokémon
+Company, Bandai, Konami, Wizards of the Coast, and others).
 
 The tools take a folder of card images that you are entitled to use, and the repository
-contains none: no card art, no video frames, no images from any game. The catalog holds
-card ids and names, and a file name per card, never a link to an image.
+contains none: no card art, no video frames, no images from any game. Game Pack v1 manifests
+(`tabletopcv-pack.json`) and the built-in Chrome extension (`extension/`) default strictly to
+`namesOnly` so no copyrighted artwork is bundled or fetched.
 
-This does not hide how the method works. The bank is computed from card images, and the
-recognizer's training pulls crops towards clean card images. The docs say so plainly.
+This does not hide how the method works. The bank and optional `spatial.bin` v2 index are
+computed from clean card images, and the recognizer's training pulls crops toward clean card
+images. The docs say so plainly.
 
 ## Can I rebuild your exact weights?
 
@@ -122,45 +131,41 @@ The [model card](model-card.md#3-public-only-recipe) has the figures by source.
 
 ## Does it work on my game?
 
-Measured on one other game, the One Piece Card Game, on a small held-out set (25 frames from
-13 videos in 9 recording groups, so the intervals are wide):
+**Yes — out of the box for many TCGs with the universal `v0.20.0` weights.** On clean 1-view
+card art banks with zero real gameplay video labels during training, the single universal
+DINOv2-Small + 4-corner quad YOLOX stack was measured across four games:
 
-- the released weights as they stand, with a bank built from that game's card images, named
-  93/296 = 31.4 % (23.7–42.5) of readable card faces right, with 11/104 = 10.6 % (4.2–28.0)
-  of the names shown wrong;
-- both models trained with the adapt guide on 23 labeled frames and generated scenes named
-  221/297 = 74.4 % (50.3–83.8) right, with 9/230 = 3.9 % (1.6–11.8) of the names shown wrong;
-- the optional geometric stage on top of those raised it to 249/297 = 83.8 % (62.5–91.8),
-  with 7/256 = 2.7 % (0.6–10.3) wrong.
+- **Pokémon (unseen 4th TCG, 21,413-card bank, 0% trained):** `68.1%` real-footage Top-1,
+  `61.8%` Rec@<=1% wrong-lock across 335 positive frames (27 clips), `21/27` (`77.8%`) clip
+  locks, `0` wrong locks, and `0` cross-game false positives — matching or outperforming a
+  Pokémon-only oracle across sleeves, toploaders, slabs, glare, and fingers.
+- **Riftbound (1,534 cards):** `96.4%` AABB / `89.2%` OBB Top-1 (`94.1%` / `85.3%` Rec@<=1% WL).
+- **One Piece (5,324 cards):** `97.8%` AABB / `93.3%` OBB Top-1 (`97.2%` / `92.2%` Rec@<=1% WL).
+- **Yu-Gi-Oh! (14,639 cards):** `78.4%` OBB Top-1 (`70.7%` Rec@<=1% WL).
 
-Physical play was well below digital: on it, the 23-frame trained models named 68/124 =
-54.8 % (41.0–67.1) right, with 7/75 = 9.3 % (3.2–18.8) of the names shown wrong. One digital
-recording group holds 135 of the 297 readable faces, so the overall figures lean on it. Wrong
-of shown is the share of counted tooltips that are wrong under that evaluation's
-target-sampling protocol. These figures are for that game and that protocol. The figures, the
-caveats and the comparisons written down before scoring are in
+Run Tier 0 (`tabletopcv try`, [your-game.md](your-game.md)) on a folder of your card images
+and a match video first — no GPU required. When it names your cards, `tabletopcv pack build`
+packages a portable `tabletopcv-pack.json` v1 pack ([pack-spec.md](pack-spec.md)) for the
+built-in Chrome extension (`extension/`). If your game has unusual frames or extreme capture
+angles and falls short zero-shot, both models can be fine-tuned with the published trainers
+([train.md](train.md)).
+
+**Historical `v0.1.0` single-game baseline (One Piece Card Game):** Before the universal
+`v0.20.0` models existed, we measured adapting the original `v0.1.0` Riftbound-only weights on
+a small held-out One Piece set (25 frames from 13 videos in 9 recording groups):
+
+- the legacy `v0.1.0` Riftbound weights as they stand named 93/296 = 31.4 % (23.7–42.5) of
+  readable card faces right, with 11/104 = 10.6 % (4.2–28.0) of the names shown wrong;
+- both models fine-tuned with the adapt guide on 23 labeled frames and generated scenes named
+  221/297 = 74.4 % (50.3–83.8) right, with 9/230 = 3.9 % (1.6–11.8) wrong;
+- adding the legacy OpenCV geometric stage raised it to 249/297 = 83.8 % (62.5–91.8), with
+  7/256 = 2.7 % (0.6–10.3) wrong.
+
+Full details and caveats for that study live in
 [adapt-your-game.md](adapt-your-game.md#measured-on-another-game-the-one-piece-card-game);
-the example's models and labels are in their own repositories: the
-[models](https://huggingface.co/ryangdev/kenbunshoku-onepiece) and the
-[labels](https://huggingface.co/datasets/ryangdev/kenbunshoku-onepiece-labels) on
-Hugging Face.
+its models and labels live on Hugging Face
+([models](https://huggingface.co/ryangdev/kenbunshoku-onepiece),
+[labels](https://huggingface.co/datasets/ryangdev/kenbunshoku-onepiece-labels)).
 
-What can be said from how it is built:
-
-- **The detector** has two classes, card face and card back. They are about cards in
-  general, not about Riftbound's cards. Whether it finds your game's cards as it stands is
-  the open question.
-- **The recognizer** needs no retraining to learn a new list of cards. You build a bank from
-  your card images. Whether its vectors separate your game's cards well enough is the other
-  open question.
-- **If either falls short,** both can be fine-tuned with the published trainers on generated
-  scenes of your cards and a small number of labeled frames.
-
-[adapt-your-game.md](adapt-your-game.md) has the steps in three tiers, and the
-[playbooks](../playbooks/) have the same steps for a coding agent, which starts at
-[AGENTS.md](../AGENTS.md). Try tier 0
-([your-game.md](your-game.md)) before anything else: it takes your card list and images and
-tells you quickly whether the released models see your cards at all.
-
-Other games' catalogs, banks and weights are not kept in this repository. They live with
-their authors and are linked from the README's "Built with this" list.
+Other games' catalogs, banks, and Game Packs live with their authors and are linked from
+[tabletop.cv/packs](https://tabletop.cv/packs/) and the README's "Built with this" list.
