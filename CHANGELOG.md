@@ -12,12 +12,13 @@ break the public surface; this file names each break and how to migrate.
 ## [0.22.0] - 2026-12-26
 
 Introduces the portable **Game Pack v1** (`tabletopcv-pack.json`) format, CLI (`pack build` /
-`pack verify`), and Python/TypeScript parity validators; upgrades Layer-2 `BoardGraph` with
-`Hyb_Pow3` continuous quality-weighted temporal pooling, ambiguity-gated priors, and a `0.06`
-combined prior boost ceiling (`5–8×` fewer static-glare wrong-locks across 3 games); adds
-stateless `recognizeImage()` and `CardAppearanceScanner` / binary-parser hardening in
-`@tabletopcv/core`; and launches the <https://tabletop.cv> showcase site, hosted `/demo/` &
-`/inspect/`, adaptive dark mode, and `/packs/` directory page.
+`pack verify`), and Python/TypeScript parity validators; ships the zero-bundled-IP **TabletopCV
+Chrome Extension (Mode A v0.1)** (`extension/`) on the pinned universal `v0.20.0` weights;
+upgrades Layer-2 `BoardGraph` with `Hyb_Pow3` continuous quality-weighted temporal pooling,
+ambiguity-gated priors, and a `0.06` combined prior boost ceiling (`5–8×` fewer static-glare
+wrong-locks across 3 games); adds stateless `recognizeImage()` and `CardAppearanceScanner` /
+binary-parser hardening in `@tabletopcv/core`; and launches the <https://tabletop.cv> showcase
+site, hosted `/demo/` & `/inspect/`, adaptive dark mode, and `/packs/` directory page.
 
 **Changes that may need action:** `tabletopcv --version` now prints `tabletopcv 0.22.0` (updated
 CLI `prog` from `cardvision`; both console scripts remain installed). `BoardGraph`'s default
@@ -26,6 +27,9 @@ for upstream `allowlistMode="boost"` deltas.
 
 ### Added
 
+- **TabletopCV Chrome Extension (Mode A v0.1 BYO-pack, `extension/`, `.github/workflows/extension.yml`):**
+  - Added the zero-bundled-publisher-IP MV3 Chrome extension (`extension/manifest.template.json`: `permissions: ["storage"]` only, `host_permissions` scoped to `youtube.com` and `twitch.tv`, `externally_connectable` pinned to `https://tabletop.cv/*`), capability-routing pinned universal `v0.20.0` weights (`yolox_s` on WebGPU, `yolox_nano` on CPU WASM / GPU-loss fallback) inside a hidden extension-origin `compute.html` iframe via nonce-bound `MessagePort` `ImageBitmap` transfers.
+  - Added an ephemeral zero-API Web Worker pack parser (`parse-worker.ts`, 15 s watchdog) backed by `@tabletopcv/core` Pack v1 validators, a full-tab Pack Manager (`manager.html`) supporting local folder import and verified HTTPS pack URLs with origin consent cards and atomic IndexedDB storage (`db.ts`), strict `namesOnly` / `textContent`-only hover UI (`view.html`, `popup.html`, `toy-table.html`), build-time `@resvg/resvg-wasm` icon rasterization, and path-filtered CI (`extension/README.md`, `docs/cws-reviewer-notes.md`).
 - **Portable Game Pack v1 standard (`tabletopcv-pack.json`), CLI, and Python/TS parity validators (`cardvision/pack/`, `browser/src/pack.ts`, `docs/pack-spec.md`):**
   - Added the flat, self-contained `tabletopcv-pack.json` v1 specification (`docs/pack-spec.md`) and Draft 2020-12 JSON Schema (`cardvision/pack/pack_schema.json`) with multi-model `banks[]` keyed by `modelProfile`, bounded `acceptTau`/`acceptDelta`, `art: { mode: "namesOnly" }`, plain-substring `streamMatchers` (no RegEx), strict local-vs-HTTPS mode separation, and zero `.onnx` assets.
   - Added `tabletopcv pack build` (local or `--base-url` hosted packs without copying `.onnx` weights) and `tabletopcv pack verify` (local folder or live HTTPS URL checking HTTPS-only redirects, `Access-Control-Allow-Origin: *`, streaming decoded byte caps [`manifest <= 256 KiB`, `catalog <= 15 MiB`, `bank <= 50 MiB`, `spatial <= 40 MiB`], SHA-256 hashes, and binary headers), and updated `tabletopcv try` to emit a verified local `release/tabletopcv-pack.json`.
