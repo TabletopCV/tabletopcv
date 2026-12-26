@@ -153,6 +153,9 @@ describe("tabletop.cv Cloudflare Worker", () => {
     const assets = makeMemoryAssets({
       "/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/packs/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
+      "/docs/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
+      "/docs/start-here/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
+      "/docs/search-index.json": { body: "[]", contentType: "application/json" },
       "/demo/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/inspect/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/fonts/inter-latin-wght-normal.woff2": { body: "woff", contentType: "font/woff2" },
@@ -176,6 +179,15 @@ describe("tabletop.cv Cloudflare Worker", () => {
     const packsRes = await handleRequest(new Request("https://tabletop.cv/packs/"), { ASSETS: assets }, ctx);
     expect(packsRes.headers.get("Content-Security-Policy")).toBe(rootCsp);
     expect(packsRes.headers.get("X-Frame-Options")).toBe("DENY");
+
+    for (const docsRoute of ["/docs/", "/docs/start-here/"]) {
+      const docsRes = await handleRequest(new Request(`https://tabletop.cv${docsRoute}`), { ASSETS: assets }, ctx);
+      expect(docsRes.headers.get("Content-Security-Policy")).toBe(rootCsp);
+      expect(docsRes.headers.get("X-Frame-Options")).toBe("DENY");
+    }
+
+    const searchIndexRes = await handleRequest(new Request("https://tabletop.cv/docs/search-index.json"), { ASSETS: assets }, ctx);
+    expect(searchIndexRes.headers.get("Cache-Control")).toBe("public, max-age=300");
 
     const demoCsp = (await handleRequest(new Request("https://tabletop.cv/demo/"), { ASSETS: assets }, ctx)).headers.get("Content-Security-Policy") ?? "";
     expect(demoCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
@@ -217,8 +229,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).not.toContain("—");
     expect(html).not.toContain("#documentation");
     expect(html).not.toContain('class="meta"');
-    expect(html).toContain("Play 0:35 reel");
+    expect(html).toContain("Play 0:36 reel");
     expect(html).not.toContain("0:54");
+    expect(html).not.toContain("0:35");
 
     // Zero banned AI-slop hype words, ML jargon, or retired lime green.
     const lower = html.toLowerCase();
@@ -238,6 +251,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).toContain('name="twitter:card" content="summary_large_image"');
     expect(html).toContain('href="/demo/"');
     expect(html).toContain('href="/packs/"');
+    expect(html).toContain('href="/docs/"');
     expect(html).toContain('href="/inspect/"');
     expect(html).toContain('href="/notices.txt"');
     const supportEmail = "support@tabletop.cv";
@@ -262,6 +276,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain('<script src="/theme-init.js"></script>');
     expect(packsHtml).toContain('id="theme-toggle"');
     expect(packsHtml).toContain('href="/packs/" aria-current="page"');
+    expect(packsHtml).toContain('href="/docs/"');
     expect(packsHtml).toContain("tabletopcv-pack.json");
     expect(packsHtml).toContain("tabletopcv pack build");
     expect(packsHtml).toContain("tabletopcv pack verify");
@@ -327,11 +342,22 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const built = (await buildSite({ toy, out })) as {
       files: Array<{ rel: string; bytes: number; full: string }>;
       chunkManifest: Record<string, { totalBytes: number; sha256: string; parts: string[] }>;
+      docs: {
+        pages: string[];
+        sidebarCount: number;
+        searchIndexCount: number;
+        mermaidCount: number;
+        internalLinksChecked: number;
+      };
     };
 
     expect(built.files.every((f) => f.bytes < CLOUDFLARE_MAX_ASSET_BYTES)).toBe(true);
     expect(existsSync(join(out, "index.html"))).toBe(true);
     expect(existsSync(join(out, "packs", "index.html"))).toBe(true);
+    expect(existsSync(join(out, "docs", "index.html"))).toBe(true);
+    expect(existsSync(join(out, "docs", "search-index.json"))).toBe(true);
+    expect(existsSync(join(out, "docs.css"))).toBe(true);
+    expect(existsSync(join(out, "docs.js"))).toBe(true);
     expect(existsSync(join(out, "brand.css"))).toBe(true);
     expect(existsSync(join(out, "theme-init.js"))).toBe(true);
     expect(existsSync(join(out, "demo", "index.html"))).toBe(true);
@@ -366,15 +392,60 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(gamesList.map((g) => g.id)).toEqual(["one-piece", "local", "toy"]);
     expect(demoHtml).toContain("tcv-header--dark");
     expect(demoHtml).toContain("<title>Live demo | TabletopCV</title>");
+    expect(demoHtml).toContain('href="/docs/"');
     expect(demoHtml).toContain("font-src 'self'");
     expect(demoHtml).not.toContain("#documentation");
     expect(demoHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
 
     const inspectHtml = readFileSync(join(out, "inspect", "index.html"), "utf-8");
     expect(inspectHtml).toContain("<title>Vision Debug Inspector | TabletopCV</title>");
+    expect(inspectHtml).toContain('href="/docs/"');
     expect(inspectHtml).toContain("Runs 100% in your browser. Nothing is uploaded.");
     expect(inspectHtml).not.toContain("#documentation");
     expect(inspectHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
+
+    // Verify native /docs/ compilation: 30 curated sidebar pages, valid search index, internal link
+    // verification, zero internal cws-reviewer-notes exposure, and all 17 Mermaid diagrams rendered
+    // to CSP-pure inline SVG with zero <style> tags, zero inline style= attrs, and zero duplicate IDs.
+    expect(built.docs.sidebarCount).toBe(30);
+    expect(built.docs.searchIndexCount).toBe(30);
+    expect(built.docs.mermaidCount).toBe(17);
+    expect(built.docs.internalLinksChecked).toBeGreaterThan(100);
+    expect(existsSync(join(out, "docs", "cws-reviewer-notes", "index.html"))).toBe(false);
+
+    const searchIndex = JSON.parse(readFileSync(join(out, "docs", "search-index.json"), "utf-8")) as Array<{
+      slug: string;
+      url: string;
+      title: string;
+      section: string;
+      summary: string;
+      headings: Array<{ id: string; text: string }>;
+      text: string;
+    }>;
+    expect(searchIndex.length).toBe(30);
+    expect(searchIndex.some((e) => e.slug === "cws-reviewer-notes" || e.slug === "overview")).toBe(false);
+    expect(searchIndex.some((e) => e.slug === "pack-spec" && e.url === "/docs/pack-spec/")).toBe(true);
+    expect(searchIndex.every((e) => e.title.length > 0 && e.section.length > 0 && e.text.length > 20)).toBe(true);
+
+    const docsHtmlFiles = built.files.filter((f) => f.rel.startsWith("docs/") && f.rel.endsWith(".html"));
+    expect(docsHtmlFiles.length).toBe(32); // /docs/index.html + 30 sidebar pages + unlisted /docs/overview/
+    let totalRenderedMermaid = 0;
+    for (const file of docsHtmlFiles) {
+      const docHtml = readFileSync(file.full, "utf-8");
+      expect(docHtml, `${file.rel} must not contain <style>`).not.toMatch(/<style[\s>]/i);
+      expect(docHtml, `${file.rel} must not contain inline style=`).not.toMatch(/\sstyle="/i);
+      expect(docHtml, `${file.rel} must not contain onclick=`).not.toMatch(/\sonclick="/i);
+      expect(docHtml, `${file.rel} must not fetch Google Fonts`).not.toContain("fonts.googleapis.com");
+      expect(docHtml, `${file.rel} must not leave raw mermaid blocks`).not.toContain("language-mermaid");
+      const title = docHtml.match(/<title>(.*?)<\/title>/)?.[1] ?? "";
+      expect(title, `${file.rel} title must not contain em dash`).not.toContain("—");
+      expect(docHtml, `${file.rel} header must highlight /docs/`).toContain('<a href="/docs/" aria-current="page">Docs</a>');
+      totalRenderedMermaid += (docHtml.match(/class="mmd-svg"/g) ?? []).length;
+
+      const ids = Array.from(docHtml.matchAll(/\sid="([^"]+)"/g), (m) => m[1]!);
+      expect(new Set(ids).size, `${file.rel} has duplicate HTML IDs`).toBe(ids.length);
+    }
+    expect(totalRenderedMermaid).toBe(17);
 
     // Verify chunked JSEP WASM reassembles byte-for-byte identically to onnxruntime-web's real file.
     const ortDist = dirname(createRequire(join(browserRoot, "package.json")).resolve("onnxruntime-web"));

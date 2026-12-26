@@ -106,6 +106,8 @@ function withSecurityHeaders(response: Response, pathname: string): Response {
     headers.set("Cache-Control", "public, max-age=31536000, immutable");
   } else if (pathname === "/media/manifest.json") {
     headers.set("Cache-Control", "public, max-age=60");
+  } else if (pathname === "/docs/search-index.json") {
+    headers.set("Cache-Control", "public, max-age=300");
   } else if (
     pathname.startsWith("/lib/") ||
     pathname.startsWith("/demo/lib/") ||

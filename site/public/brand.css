@@ -224,22 +224,22 @@
 @media (max-width: 560px) {
   .tcv-header-inner {
     width: calc(100% - 28px);
-    gap: 8px 10px;
+    gap: 8px 8px;
   }
   .tcv-header--dark .tcv-header-inner {
     padding-inline: 14px;
   }
   .tcv-brand {
-    gap: 7px;
-    font-size: 1.125rem;
+    gap: 6px;
+    font-size: 1.0625rem;
   }
   .tcv-brand svg {
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
   }
   .tcv-nav {
     flex-wrap: nowrap;
-    gap: 10px;
+    gap: 8px;
     font-size: 0.8125rem;
   }
   .tcv-nav a {

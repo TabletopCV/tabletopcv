@@ -2,7 +2,7 @@
 // TabletopCV landing page interactions:
 //  1. Color-scheme toggle (system default + explicit light/dark override synced across tabs).
 //  2. Interactive tabletop hero stage (both deploy-time real frames from /media/manifest.json
-//     and open-source placeholder fallback, plus optional 0:35 reel toggle).
+//     and open-source placeholder fallback, plus optional 0:36 reel toggle).
 //  3. Opt-in community showcase rendering (populated once authors opt in).
 //  4. Accessible tabs (selection follows focus, arrow/Home/End fallback where focusgroup is
 //     unsupported, and beforematch sync for hidden="until-found").

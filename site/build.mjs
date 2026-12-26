@@ -2,11 +2,12 @@
 // Build the complete https://tabletop.cv Cloudflare Workers Static Assets bundle into `site/dist/`:
 //   /             — TabletopCV showcase landing page (`site/public/`, Holo Violet + Rose brand palette)
 //   /packs/       — Portable Game Pack v1 directory & 1-command CLI workflow (`site/public/packs/`)
+//   /docs/        — Native static docs compiled from `docs/*.md` with build-time Mermaid SVGs & search
 //   /brand.css    — Shared brand tokens, self-hosted variable @font-face rules, and top nav bar
 //   /fonts/*      — Self-hosted Latin variable .woff2 fonts (Bricolage Grotesque, Inter, Martian Mono)
 //   /demo/        — Hosted dual-tier WebGPU/WASM hover demo (One Piece first, Local, Toy practice)
 //   /inspect/     — Hosted Vision Debug Inspector (4-corner quads, hands, BoardGraph, local spatial)
-//   /media/*      — Optional deploy-time real match stills, card art thumbs, and 0:35 Hero Reel (--media)
+//   /media/*      — Optional deploy-time real match stills, card art thumbs, and 0:36 Hero Reel (--media)
 //   /lib/         — Shared ONNX Runtime Web JS loader (and <=25 MiB binaries)
 //   /_chunks/     — <14 MiB chunks + manifest for >25 MiB `ort-wasm-simd-threaded.jsep.wasm`
 //                   streamed as a single byte-identical `application/wasm` response by `worker/index.ts`
@@ -22,6 +23,8 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync,
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { buildDocs } from "./docs-build.mjs";
 
 const siteRoot = fileURLToPath(new URL(".", import.meta.url));
 const repoRoot = dirname(siteRoot);
@@ -73,7 +76,8 @@ function darkBrandHeader(activeRoute, repoUrl) {
     <nav class="tcv-nav" aria-label="Primary">
       <a href="/demo/"${demoCurrent}>Demo</a>
       <a href="/packs/">Packs</a>
-      <a href="/inspect/"${inspectCurrent}>Inspector</a>
+      <a href="/docs/">Docs</a>
+      <a class="tcv-wide" href="/inspect/"${inspectCurrent}>Inspector</a>
       <a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
     </nav>
   </div>
@@ -300,11 +304,12 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
     fontNotices.push(`${"-".repeat(78)}\n${font.label}\nPackage: ${font.pkg}\n\n${licenseText}\n`);
   }
 
-  // 2. Copy showcase landing page (/), /packs/, shared brand.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
-  for (const name of ["brand.css", "site.css", "site.js", "theme-init.js"]) {
+  // 2. Copy showcase landing page (/), /packs/, /docs/ assets, shared brand.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
+  for (const name of ["brand.css", "site.css", "site.js", "docs.css", "docs.js", "theme-init.js"]) {
     copyFileSync(join(publicDir, name), join(out, name));
   }
   copyFileSync(join(publicDir, "packs", "index.html"), join(out, "packs", "index.html"));
+  const docsResult = await buildDocs({ repoRoot, outDir: out, repoUrl: pages.REPOSITORY_URL });
   let indexHtml = readFileSync(join(publicDir, "index.html"), "utf-8");
   if (media) {
     const { defaultGame, defaultCard } = bundleDeployMedia(media, out);
@@ -494,7 +499,7 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
     );
   }
 
-  return { out, files: allFiles, chunkManifest };
+  return { out, files: allFiles, chunkManifest, docs: docsResult };
 }
 
 function parseArgs(argv) {

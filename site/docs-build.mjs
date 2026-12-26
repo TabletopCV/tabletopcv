@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: Apache-2.0
+// Build-time Markdown + Mermaid SVG documentation compiler for https://tabletop.cv/docs/.
+// Compiles `docs/*.md` into static HTML under `<out>/docs/` plus `<out>/docs/search-index.json`:
+//   - Single source of truth: reads directly from `docs/*.md`
+//   - Zero inline `<style>` tags and zero inline `style="..."` attributes (strict `style-src 'self'` CSP)
+//   - All Mermaid diagrams rendered to adaptive SVG at build time via `beautiful-mermaid` (scoped marker IDs)
+//   - Curated 5-section user-journey sidebar, right-rail "On this page" TOC, prev/next pager, and link checks
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, posix, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export const SITE_ORIGIN = "https://tabletop.cv";
+export const EXCLUDED_SIDEBAR_SLUGS = new Set(["cws-reviewer-notes", "overview"]);
+
+/** Curated user-journey sidebar navigation (30 pages across 5 sections). */
+export const DOCS_NAV = [
+  {
+    id: "getting-started",
+    label: "Getting Started",
+    blurb: "Go from a card list and match video to live card recognition in minutes.",
+    items: [
+      { slug: "start-here", title: "Start Here" },
+      { slug: "quickstart", title: "Quickstart" },
+      { slug: "your-game", title: "Your Game" },
+      { slug: "adapt-your-game", title: "Adapt Your Game" },
+    ],
+  },
+  {
+    id: "sdk-packs-extensions",
+    label: "SDK, Packs & Extensions",
+    blurb: "Build portable Game Pack v1 manifests, Chrome extensions, and @tabletopcv/core apps.",
+    items: [
+      { slug: "pack-spec", title: "Game Pack v1 Spec" },
+      { slug: "extension", title: "Browser Extension" },
+      { slug: "extension-session", title: "Extension Session" },
+      { slug: "stability", title: "SDK Stability" },
+      { slug: "commands", title: "CLI Commands" },
+    ],
+  },
+  {
+    id: "architecture-diagrams",
+    label: "Architecture & Diagrams",
+    blurb: "Pipeline diagrams, 4-corner quad detection, DINOv2-S spatial tokens, and hover rules.",
+    items: [
+      { slug: "how-it-works", title: "How It Works" },
+      { slug: "hover-map", title: "Hover Map" },
+      { slug: "hover-spec", title: "Hover Spec" },
+      { slug: "hover-coverage", title: "Hover Coverage" },
+      { slug: "release-files", title: "Release Files" },
+    ],
+  },
+  {
+    id: "training-evaluation-hosting",
+    label: "Training, Evaluation & Hosting",
+    blurb: "Fine-tune models, label footage, calibrate thresholds, and self-host releases.",
+    items: [
+      { slug: "train", title: "Train" },
+      { slug: "labeling", title: "Labeling" },
+      { slug: "measure", title: "Measure" },
+      { slug: "method", title: "Method" },
+      { slug: "model-card", title: "Model Card" },
+      { slug: "data-card", title: "Data Card" },
+      { slug: "languages", title: "Languages" },
+      { slug: "cdn", title: "Self-Hosting CDN" },
+      { slug: "remote-releases", title: "Remote Releases" },
+      { slug: "refresh-rule-template", title: "Refresh Rules" },
+      { slug: "store-uploads", title: "Store Uploads" },
+    ],
+  },
+  {
+    id: "background-reference",
+    label: "Background & Reference",
+    blurb: "Answers on licensing, provenance, design trade-offs, and the full page index.",
+    items: [
+      { slug: "faq", title: "FAQ" },
+      { slug: "whats-included", title: "What's Included" },
+      { slug: "what-we-tried", title: "What We Tried" },
+      { slug: "how-this-was-built", title: "How This Was Built" },
+      { slug: "reference", title: "All Pages" },
+    ],
+  },
+];
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/** GitHub-compatible heading anchor slug (matches `tests/test_docs_links.py:slug`). */
+export function githubSlug(heading) {
+  const withoutLinks = String(heading).replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
+  const withoutTags = withoutLinks.replace(/<[^>]+>/g, "").replace(/`/g, "");
+  const withoutEmph = withoutTags
+    .replace(/[*~]/g, "")
+    .replace(/(?<!\w)_|_(?!\w)/g, "")
+    .trim()
+    .toLowerCase();
+  return withoutEmph.replace(/[^\p{L}\p{N}_\-\s]/gu, "").replace(/ /g, "-");
+}
+
+function decodeHtmlEntities(text) {
+  return String(text)
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function stripInlineMarkdown(text) {
+  return decodeHtmlEntities(
+    String(text)
+      .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/`([^`]*)`/g, "$1")
+      .replace(/<[^>]+>/g, "")
+      .replace(/[*_~]/g, ""),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractSummary(markdown) {
+  const stripped = markdown
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/^#.*$/gm, "");
+  for (const para of stripped.split(/\n\s*\n/)) {
+    const clean = stripInlineMarkdown(para.replace(/^>\s?/gm, ""));
+    if (clean.length >= 24 && !clean.startsWith("|")) {
+      return clean.length > 180 ? `${clean.slice(0, 177).trimEnd()}...` : clean;
+    }
+  }
+  return "TabletopCV documentation guide.";
+}
+
+function extractSearchText(markdown) {
+  const plain = markdown
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/```mermaid[\s\S]*?```/g, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[`*_~#|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.length > 4000 ? plain.slice(0, 4000) : plain;
+}
+
+/** Render Mermaid source to clean CSP-safe SVG with zero `<style>` tags or inline `style=` attributes. */
+export function renderMermaidClean(renderMermaidSVG, source, diagramIndex) {
+  let svg = renderMermaidSVG(source);
+  if (typeof svg !== "string" || !svg.includes("<svg")) {
+    throw new Error(`Mermaid diagram #${diagramIndex} failed to produce an <svg> element`);
+  }
+  // Remove embedded <style> block (contains external Google Fonts @import & CSS variables moved to docs.css).
+  svg = svg.replace(/<style\b[^>]*>[\s\S]*?<\/style>\s*/gi, "");
+  // Remove inline style="..." attribute on root <svg> (and verify none remain anywhere).
+  svg = svg.replace(/\sstyle="[^"]*"/gi, "");
+  // Scope marker/element IDs per diagram so multi-diagram pages (e.g. hover-map) never collide.
+  const prefix = `mmd-${diagramIndex}-`;
+  const declaredIds = new Set();
+  for (const match of svg.matchAll(/\sid="([^"]+)"/g)) {
+    declaredIds.add(match[1]);
+  }
+  for (const id of declaredIds) {
+    const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    svg = svg.replace(new RegExp(`\\bid="${escapedId}"`, "g"), `id="${prefix}${id}"`);
+    svg = svg.replace(new RegExp(`url\\(#${escapedId}\\)`, "g"), `url(#${prefix}${id})`);
+    svg = svg.replace(new RegExp(`href="#${escapedId}"`, "g"), `href="#${prefix}${id}"`);
+  }
+  svg = svg.replace("<svg ", `<svg class="mmd-svg" role="img" aria-label="Architecture diagram ${diagramIndex + 1}" `);
+
+  if (/<style[\s>]/i.test(svg) || /\sstyle=/i.test(svg)) {
+    throw new Error(`Mermaid diagram #${diagramIndex} retained forbidden inline style or <style> tag`);
+  }
+  return svg;
+}
+
+function readToolkitVersion(repoRoot) {
+  const pyproject = readFileSync(join(repoRoot, "pyproject.toml"), "utf-8");
+  const m = pyproject.match(/^version = "([^"]+)"$/m);
+  return m ? m[1] : "0.22.0";
+}
+
+function svgIcon(inner, viewBox = "0 0 24 24", extra = 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"') {
+  return `<svg viewBox="${viewBox}" ${extra} aria-hidden="true">${inner}</svg>`;
+}
+
+const BRAND_MARK_SVG = svgIcon(
+  '<rect class="tcv-mark-tile" width="64" height="64" rx="14" fill="#14121B"/><path d="M22 12 48 17 43 53 14 46Z" fill="#C4B5FD" stroke="#C4B5FD" stroke-width="5" stroke-linejoin="round"/><g fill="#F7F4FA" stroke="#14121B" stroke-width="2.5"><circle cx="22" cy="12" r="5"/><circle cx="48" cy="17" r="5"/><circle cx="43" cy="53" r="5"/><circle cx="14" cy="46" r="5"/></g>',
+  "0 0 64 64",
+  "",
+);
+const MOON_SVG = svgIcon('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>');
+const SUN_SVG = svgIcon('<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>');
+const COPY_SVG = `<svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>`;
+const CHECK_SVG = `<svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>`;
+const MENU_SVG = svgIcon('<path d="M4 6h16M4 12h16M4 18h16"/>');
+const CLOSE_SVG = svgIcon('<path d="M6 6l12 12M18 6 6 18"/>');
+const SEARCH_SVG = svgIcon('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>');
+
+function rewriteHref(rawHref, { repoRoot, repoUrl, emittedSlugs, sourceSlug, recordedInternalLinks }) {
+  const href = String(rawHref ?? "").trim();
+  if (!href) return { href: "#", external: false };
+  if (/^https?:\/\//i.test(href)) {
+    return { href, external: true };
+  }
+  if (/^mailto:/i.test(href)) {
+    return { href, external: false };
+  }
+  if (href.startsWith("/")) {
+    return { href, external: false };
+  }
+  if (href.startsWith("#")) {
+    const frag = decodeURIComponent(href.slice(1)).toLowerCase();
+    recordedInternalLinks.push({ from: sourceSlug, targetSlug: sourceSlug, fragment: frag });
+    return { href: `#${frag}`, external: false };
+  }
+
+  const hashAt = href.indexOf("#");
+  const filePart = hashAt >= 0 ? href.slice(0, hashAt) : href;
+  const fragment = hashAt >= 0 ? decodeURIComponent(href.slice(hashAt + 1)).toLowerCase() : "";
+  const suffix = fragment ? `#${fragment}` : "";
+
+  const normalized = posix.normalize(posix.join("docs", decodeURIComponent(filePart)));
+  if (normalized.startsWith("docs/") && normalized.endsWith(".md") && !normalized.slice(5).includes("/")) {
+    const slug = normalized.slice(5, -3);
+    if (slug === "cws-reviewer-notes") {
+      return { href: `${repoUrl}/blob/main/${normalized}${suffix}`, external: true };
+    }
+    if (emittedSlugs.has(slug)) {
+      recordedInternalLinks.push({ from: sourceSlug, targetSlug: slug, fragment });
+      return { href: `/docs/${slug}/${suffix}`, external: false };
+    }
+  }
+
+  // Repository-relative non-docs links (e.g. ../AGENTS.md, ../playbooks/, ../LICENSE, ../extension/README.md).
+  const repoRel = normalized.replace(/\/+$/, "");
+  const fullOnDisk = resolve(repoRoot, repoRel);
+  const isDir = filePart.endsWith("/") || (existsSync(fullOnDisk) && statSync(fullOnDisk).isDirectory());
+  const kind = isDir ? "tree" : "blob";
+  return { href: `${repoUrl}/${kind}/main/${repoRel}${suffix}`, external: true };
+}
+
+function renderSidebarNav(activeSlug) {
+  const homeCurrent = activeSlug === null ? ' aria-current="page"' : "";
+  const sectionsHtml = DOCS_NAV.map((section) => {
+    const itemsHtml = section.items
+      .map((item) => {
+        const current = item.slug === activeSlug ? ' aria-current="page"' : "";
+        return `<li><a href="/docs/${item.slug}/"${current}>${escapeHtml(item.title)}</a></li>`;
+      })
+      .join("\n            ");
+    return `<div class="docs-nav-group">
+          <p class="docs-nav-heading">${escapeHtml(section.label)}</p>
+          <ul>
+            ${itemsHtml}
+          </ul>
+        </div>`;
+  }).join("\n        ");
+
+  return `<nav class="docs-nav" aria-label="Documentation">
+        <div class="docs-nav-home">
+          <a href="/docs/"${homeCurrent}>Overview</a>
+        </div>
+        ${sectionsHtml}
+      </nav>`;
+}
+
+function renderToc(headings) {
+  if (headings.length === 0) return "";
+  const items = headings
+    .map(
+      (h) =>
+        `<li class="toc-l${h.depth}"><a href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a></li>`,
+    )
+    .join("\n          ");
+  return `<aside class="docs-toc" aria-label="On this page">
+        <div class="docs-toc-inner">
+          <p class="docs-toc-title">On this page</p>
+          <ul>
+            ${items}
+          </ul>
+        </div>
+      </aside>`;
+}
+
+function renderPager(prev, next) {
+  if (!prev && !next) return "";
+  const prevHtml = prev
+    ? `<a class="docs-pager-link docs-pager-prev" href="/docs/${prev.slug}/"><span class="docs-pager-dir">Previous</span><strong>${escapeHtml(prev.title)}</strong></a>`
+    : `<span></span>`;
+  const nextHtml = next
+    ? `<a class="docs-pager-link docs-pager-next" href="/docs/${next.slug}/"><span class="docs-pager-dir">Next</span><strong>${escapeHtml(next.title)}</strong></a>`
+    : `<span></span>`;
+  return `<nav class="docs-pager" aria-label="Adjacent pages">
+        ${prevHtml}
+        ${nextHtml}
+      </nav>`;
+}
+
+function renderDocsShell({
+  pageTitle,
+  metaDescription,
+  canonicalPath,
+  activeSlug,
+  sectionLabel,
+  bodyHtml,
+  tocHeadings,
+  prev,
+  next,
+  sourceFile,
+  repoUrl,
+  version,
+}) {
+  const fullTitle = activeSlug === null ? "Documentation | TabletopCV" : `${pageTitle} | TabletopCV Docs`;
+  const canonicalUrl = `${SITE_ORIGIN}${canonicalPath}`;
+  const sidebarNav = renderSidebarNav(activeSlug);
+  const tocHtml = renderToc(tocHeadings);
+  const pagerHtml = renderPager(prev, next);
+  const editHtml = sourceFile
+    ? `<p class="docs-edit"><a href="${escapeHtml(`${repoUrl}/blob/main/${sourceFile}`)}" target="_blank" rel="noopener noreferrer">View source (${escapeHtml(sourceFile)}) on GitHub</a></p>`
+    : "";
+
+  return `<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script src="/theme-init.js"></script>
+  <title>${escapeHtml(fullTitle)}</title>
+  <meta name="description" content="${escapeHtml(metaDescription)}">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="${escapeHtml(canonicalUrl)}">
+  <meta property="og:title" content="${escapeHtml(fullTitle)}">
+  <meta property="og:description" content="${escapeHtml(metaDescription)}">
+  <meta property="og:image" content="${SITE_ORIGIN}/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="${escapeHtml(fullTitle)}">
+  <meta name="twitter:description" content="${escapeHtml(metaDescription)}">
+  <meta name="twitter:image" content="${SITE_ORIGIN}/og-image.png">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/brand.css">
+  <link rel="stylesheet" href="/site.css">
+  <link rel="stylesheet" href="/docs.css">
+</head>
+<body class="docs-body">
+  <a class="skip-link visually-hidden" href="#main">Skip to content</a>
+
+  <header class="tcv-header">
+    <div class="tcv-header-inner">
+      <a class="tcv-brand" href="/" aria-label="TabletopCV home">
+        ${BRAND_MARK_SVG}
+        <span>tabletop<i class="tcv-node" aria-hidden="true"></i>cv</span>
+      </a>
+      <nav class="tcv-nav" aria-label="Primary">
+        <a href="/demo/">Demo</a>
+        <a href="/packs/">Packs</a>
+        <a href="/docs/" aria-current="page">Docs</a>
+        <a class="tcv-wide" href="/inspect/">Inspector</a>
+        <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button type="button" class="tcv-theme-toggle" id="theme-toggle">
+          <span class="theme-opt-dark">
+            ${MOON_SVG}
+            <span class="visually-hidden">Switch to dark theme</span>
+          </span>
+          <span class="theme-opt-light">
+            ${SUN_SVG}
+            <span class="visually-hidden">Switch to light theme</span>
+          </span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <div class="docs-mobile-bar">
+    <button type="button" class="docs-drawer-trigger" id="docs-drawer-open" aria-controls="docs-drawer" aria-expanded="false">
+      ${MENU_SVG}
+      <span>Docs menu</span>
+    </button>
+    <span class="docs-mobile-crumb">${escapeHtml(sectionLabel || "Documentation")}</span>
+  </div>
+
+  <dialog class="docs-drawer" id="docs-drawer" aria-label="Documentation navigation">
+    <div class="docs-drawer-sheet">
+      <div class="docs-drawer-head">
+        <strong>Documentation</strong>
+        <button type="button" class="docs-drawer-close" id="docs-drawer-close" aria-label="Close documentation menu" autofocus>
+          ${CLOSE_SVG}
+        </button>
+      </div>
+      <div class="docs-drawer-body" id="docs-drawer-body"></div>
+    </div>
+  </dialog>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar" id="docs-sidebar" aria-label="Documentation sidebar">
+      <div class="docs-search" data-docs-search>
+        <label class="visually-hidden" for="docs-search-input">Search documentation</label>
+        <div class="docs-search-field">
+          ${SEARCH_SVG}
+          <input type="search" id="docs-search-input" placeholder="Search docs... (/)" autocomplete="off" spellcheck="false" aria-controls="docs-search-results" aria-expanded="false">
+        </div>
+        <span class="visually-hidden" id="docs-search-status" role="status"></span>
+        <ul class="docs-search-results" id="docs-search-results" hidden></ul>
+      </div>
+      ${sidebarNav}
+    </aside>
+
+    <main id="main" class="docs-main">
+      ${sectionLabel ? `<p class="docs-eyebrow"><a href="/docs/">Docs</a> <span aria-hidden="true">/</span> ${escapeHtml(sectionLabel)}</p>` : ""}
+      <article class="docs-article">
+        ${bodyHtml}
+      </article>
+      ${editHtml}
+      ${pagerHtml}
+    </main>
+
+    ${tocHtml}
+  </div>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/packs/">Packs</a>
+        <a href="/docs/">Docs</a>
+        <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://pypi.org/project/tabletopcv/" target="_blank" rel="noopener noreferrer">PyPI (v${escapeHtml(version)})</a>
+        <a href="https://www.npmjs.com/package/@tabletopcv/core" target="_blank" rel="noopener noreferrer">npm (@tabletopcv/core)</a>
+        <a href="/notices.txt">Third-party notices</a>
+        <a href="mailto:support@tabletop.cv">support@tabletop.cv</a>
+      </nav>
+      <p class="footer-note">
+        Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Riot Games,
+        The Pokémon Company, Bandai, or Konami.
+      </p>
+    </div>
+  </footer>
+
+  <script type="module" src="/site.js"></script>
+  <script type="module" src="/docs.js"></script>
+</body>
+</html>
+`;
+}
+
+function renderDocsIndexBody(summariesBySlug) {
+  const quickCards = [
+    {
+      badge: "Start",
+      title: "Start Here",
+      slug: "start-here",
+      blurb: "Pick your path from live browser demo to your own game, Game Packs, or training.",
+    },
+    {
+      badge: "Pack v1",
+      title: "Game Pack v1 Spec",
+      slug: "pack-spec",
+      blurb: "Build and verify portable tabletopcv-pack.json bundles with zero custom weights.",
+    },
+    {
+      badge: "Architecture",
+      title: "How It Works",
+      slug: "how-it-works",
+      blurb: "4-corner quad YOLOX, dual-output DINOv2-S spatial tokens, BoardGraph, and hover rules.",
+    },
+    {
+      badge: "Extension",
+      title: "Browser Extension",
+      slug: "extension",
+      blurb: "Load packs into the built-in Chrome Mode A extension or build a custom extension.",
+    },
+  ];
+
+  const quickHtml = quickCards
+    .map(
+      (c) => `<article class="docs-card">
+          <header class="docs-card-head">
+            <span class="pack-badge">${escapeHtml(c.badge)}</span>
+            <h3><a class="docs-card-link" href="/docs/${c.slug}/">${escapeHtml(c.title)}</a></h3>
+          </header>
+          <p>${escapeHtml(c.blurb)}</p>
+        </article>`,
+    )
+    .join("\n        ");
+
+  const sectionsHtml = DOCS_NAV.map((section) => {
+    const itemsHtml = section.items
+      .map((item) => {
+        const desc = summariesBySlug.get(item.slug) ?? "";
+        return `<li>
+            <a href="/docs/${item.slug}/">${escapeHtml(item.title)}</a>
+            <span>${escapeHtml(desc)}</span>
+          </li>`;
+      })
+      .join("\n          ");
+    return `<section class="docs-index-section" aria-labelledby="${escapeHtml(section.id)}">
+        <h2 id="${escapeHtml(section.id)}">${escapeHtml(section.label)}</h2>
+        <p class="docs-index-blurb">${escapeHtml(section.blurb)}</p>
+        <ul class="docs-index-list">
+          ${itemsHtml}
+        </ul>
+      </section>`;
+  }).join("\n      ");
+
+  return `<header class="docs-hero">
+        <h1>TabletopCV <span class="lockon">Docs.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>
+        <p class="docs-lead">
+          Guides, architecture diagrams, CLI reference, and Game Pack v1 specifications compiled
+          directly from the open-source repository.
+        </p>
+      </header>
+
+      <div class="docs-card-grid">
+        ${quickHtml}
+      </div>
+
+      ${sectionsHtml}`;
+}
+
+/** Compile `docs/*.md` into `<outDir>/docs/` and `<outDir>/docs/search-index.json`. */
+export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.com/ryangswe/tabletopcv" }) {
+  const browserRoot = join(repoRoot, "browser");
+  const docsSrcDir = join(repoRoot, "docs");
+  const docsOutDir = join(outDir, "docs");
+  mkdirSync(docsOutDir, { recursive: true });
+
+  const { Marked } = await import(pathToFileURL(join(browserRoot, "node_modules", "marked", "lib", "marked.esm.js")).href);
+  const { renderMermaidSVG } = await import(
+    pathToFileURL(join(browserRoot, "node_modules", "beautiful-mermaid", "dist", "index.js")).href
+  );
+
+  // Verify DOCS_NAV matches every non-excluded docs/*.md file (single source of truth).
+  const diskSlugs = new Set(
+    readdirSync(docsSrcDir)
+      .filter((f) => f.endsWith(".md"))
+      .map((f) => f.slice(0, -3)),
+  );
+  const flatNav = DOCS_NAV.flatMap((section) =>
+    section.items.map((item) => ({ ...item, sectionLabel: section.label, sectionId: section.id })),
+  );
+  const navSlugs = new Set(flatNav.map((item) => item.slug));
+  for (const slug of navSlugs) {
+    if (!diskSlugs.has(slug)) {
+      throw new Error(`site/docs-build.mjs: DOCS_NAV lists missing docs/${slug}.md`);
+    }
+  }
+  const unlisted = [...diskSlugs].filter((s) => !navSlugs.has(s) && !EXCLUDED_SIDEBAR_SLUGS.has(s));
+  if (unlisted.length > 0) {
+    throw new Error(`site/docs-build.mjs: docs/*.md files missing from DOCS_NAV: ${unlisted.join(", ")}`);
+  }
+
+  // Emit all 30 sidebar pages plus unlisted `overview` (redirect stub linked from external video descriptions).
+  const emittedSlugs = new Set([...navSlugs, ...(diskSlugs.has("overview") ? ["overview"] : [])]);
+  const version = readToolkitVersion(repoRoot);
+
+  const anchorsBySlug = new Map();
+  const summariesBySlug = new Map();
+  const recordedInternalLinks = [];
+  const searchIndex = [];
+  let mermaidCount = 0;
+
+  const compileMarkdownPage = (slug, sectionLabel, navTitle, prev, next, includeInSearch) => {
+    const relSource = `docs/${slug}.md`;
+    const rawMd = readFileSync(join(repoRoot, relSource), "utf-8");
+    const slugCounts = new Map();
+    const pageAnchors = new Set();
+    const tocHeadings = [];
+    let codeBlockIdx = 0;
+    let diagramIdx = 0;
+
+    const marked = new Marked({ gfm: true, breaks: false });
+    const renderer = {
+      heading({ tokens, depth, text }) {
+        const renderedInline = this.parser.parseInline(tokens);
+        const plain = stripInlineMarkdown(renderedInline);
+        const base = githubSlug(text) || `section-${tocHeadings.length + 1}`;
+        const seen = slugCounts.get(base) ?? 0;
+        slugCounts.set(base, seen + 1);
+        const id = seen === 0 ? base : `${base}-${seen}`;
+        pageAnchors.add(id);
+        if (depth === 2 || depth === 3) {
+          tocHeadings.push({ depth, id, text: plain });
+        }
+        if (depth === 1) {
+          return `<h1 id="${escapeHtml(id)}">${renderedInline}</h1>\n`;
+        }
+        return `<h${depth} id="${escapeHtml(id)}">${renderedInline}<a class="docs-anchor" href="#${escapeHtml(id)}" aria-label="Link to ${escapeHtml(plain)}">#</a></h${depth}>\n`;
+      },
+
+      code({ text, lang }) {
+        const cleanLang = (lang || "").trim().split(/\s+/)[0].toLowerCase();
+        if (cleanLang === "mermaid") {
+          const cleanSvg = renderMermaidClean(renderMermaidSVG, text, diagramIdx);
+          diagramIdx += 1;
+          mermaidCount += 1;
+          return `<figure class="docs-mermaid" role="group" aria-label="Diagram ${diagramIdx}"><div class="docs-mermaid-scroll" tabindex="0">${cleanSvg}</div></figure>\n`;
+        }
+        const id = `doc-code-${codeBlockIdx++}`;
+        const langAttr = cleanLang ? ` class="language-${escapeHtml(cleanLang)}"` : "";
+        return `<div class="code-block copyable"><span class="copy"><button type="button" class="copy-button" command="--copy" commandfor="${id}" aria-label="Copy code snippet">${COPY_SVG}${CHECK_SVG}</button><span class="copy-tip" role="status"></span></span><pre tabindex="0"><code id="${id}"${langAttr}>${escapeHtml(text)}</code></pre></div>\n`;
+      },
+
+      table(token) {
+        const headerCells = token.header
+          .map((cell, i) => {
+            const align = token.align[i];
+            const cls = align ? ` class="align-${align}"` : "";
+            return `<th${cls}>${this.parser.parseInline(cell.tokens)}</th>`;
+          })
+          .join("");
+        const bodyRows = token.rows
+          .map((row) => {
+            const cells = row
+              .map((cell, i) => {
+                const align = token.align[i];
+                const cls = align ? ` class="align-${align}"` : "";
+                return `<td${cls}>${this.parser.parseInline(cell.tokens)}</td>`;
+              })
+              .join("");
+            return `<tr>${cells}</tr>`;
+          })
+          .join("\n");
+        return `<div class="docs-table-wrap" tabindex="0" role="region" aria-label="Data table"><table><thead><tr>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table></div>\n`;
+      },
+
+      link({ href, title, tokens }) {
+        const text = this.parser.parseInline(tokens);
+        const rewritten = rewriteHref(href, {
+          repoRoot,
+          repoUrl,
+          emittedSlugs,
+          sourceSlug: slug,
+          recordedInternalLinks,
+        });
+        const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+        const targetAttr = rewritten.external ? ' target="_blank" rel="noopener noreferrer"' : "";
+        return `<a href="${escapeHtml(rewritten.href)}"${titleAttr}${targetAttr}>${text}</a>`;
+      },
+
+      html({ text }) {
+        // Strip SPDX/HTML comments; allow only explicit `<a id="..."></a>` anchors used by docs/adapt-your-game.md.
+        const trimmed = text.trim();
+        if (/^<!--[\s\S]*-->$/.test(trimmed)) return "";
+        const anchorOpen = /^<a\s+id="([a-z0-9-]+)"\s*>\s*(?:<\/a>)?$/i.exec(trimmed);
+        if (anchorOpen) {
+          const id = anchorOpen[1].toLowerCase();
+          pageAnchors.add(id);
+          return `<span class="docs-explicit-anchor" id="${escapeHtml(id)}"></span>`;
+        }
+        if (/^<\/a>$/i.test(trimmed)) return "";
+        return escapeHtml(text);
+      },
+    };
+
+    marked.use({ renderer });
+    const bodyHtml = marked.parse(rawMd);
+    const summary = extractSummary(rawMd);
+    const h1Match = rawMd.match(/^#\s+(.+)$/m);
+    const pageHeading = h1Match ? stripInlineMarkdown(h1Match[1]) : navTitle;
+
+    anchorsBySlug.set(slug, pageAnchors);
+    summariesBySlug.set(slug, summary);
+
+    const html = renderDocsShell({
+      pageTitle: navTitle || pageHeading,
+      metaDescription: summary,
+      canonicalPath: `/docs/${slug}/`,
+      activeSlug: navSlugs.has(slug) ? slug : null,
+      sectionLabel,
+      bodyHtml,
+      tocHeadings,
+      prev,
+      next,
+      sourceFile: relSource,
+      repoUrl,
+      version,
+    });
+
+    const pageDir = join(docsOutDir, slug);
+    mkdirSync(pageDir, { recursive: true });
+    writeFileSync(join(pageDir, "index.html"), html, "utf-8");
+
+    if (includeInSearch) {
+      searchIndex.push({
+        slug,
+        url: `/docs/${slug}/`,
+        title: navTitle,
+        heading: pageHeading,
+        section: sectionLabel,
+        summary,
+        headings: tocHeadings.map((h) => ({ id: h.id, text: h.text })),
+        text: extractSearchText(rawMd),
+      });
+    }
+  };
+
+  for (let i = 0; i < flatNav.length; i += 1) {
+    const entry = flatNav[i];
+    const prev = i > 0 ? flatNav[i - 1] : null;
+    const next = i + 1 < flatNav.length ? flatNav[i + 1] : null;
+    compileMarkdownPage(entry.slug, entry.sectionLabel, entry.title, prev, next, true);
+  }
+  if (diskSlugs.has("overview")) {
+    compileMarkdownPage("overview", "Getting Started", "Overview", null, flatNav[0], false);
+  }
+
+  // Emit /docs/index.html overview landing page.
+  const indexToc = DOCS_NAV.map((s) => ({ depth: 2, id: s.id, text: s.label }));
+  const indexHtml = renderDocsShell({
+    pageTitle: "Documentation",
+    metaDescription:
+      "Guides, architecture diagrams, CLI reference, and Game Pack v1 specifications for TabletopCV.",
+    canonicalPath: "/docs/",
+    activeSlug: null,
+    sectionLabel: "",
+    bodyHtml: renderDocsIndexBody(summariesBySlug),
+    tocHeadings: indexToc,
+    prev: null,
+    next: flatNav[0],
+    sourceFile: null,
+    repoUrl,
+    version,
+  });
+  writeFileSync(join(docsOutDir, "index.html"), indexHtml, "utf-8");
+
+  // Emit /docs/search-index.json for instant client-side search.
+  writeFileSync(join(docsOutDir, "search-index.json"), `${JSON.stringify(searchIndex)}\n`, "utf-8");
+
+  // Verify zero dead internal /docs/<slug>/ links or fragment anchors across every generated page.
+  const brokenLinks = [];
+  for (const link of recordedInternalLinks) {
+    const targetAnchors = anchorsBySlug.get(link.targetSlug);
+    if (!targetAnchors) {
+      brokenLinks.push(`${link.from} -> /docs/${link.targetSlug}/ (page not emitted)`);
+      continue;
+    }
+    if (link.fragment && !targetAnchors.has(link.fragment)) {
+      brokenLinks.push(`${link.from} -> /docs/${link.targetSlug}/#${link.fragment} (anchor not found)`);
+    }
+  }
+  if (brokenLinks.length > 0) {
+    throw new Error(`Broken internal docs links:\n  ${brokenLinks.join("\n  ")}`);
+  }
+
+  return {
+    pages: [...emittedSlugs].sort(),
+    sidebarCount: flatNav.length,
+    searchIndexCount: searchIndex.length,
+    mermaidCount,
+    internalLinksChecked: recordedInternalLinks.length,
+  };
+}
