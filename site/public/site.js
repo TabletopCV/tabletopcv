@@ -539,6 +539,7 @@ function initCopyButtons() {
 
   const supportsInvoker = "CommandEvent" in window;
   if (supportsInvoker) {
+    // Native `command` events do not bubble: listen in the capture phase on document.
     document.addEventListener("command", (event) => {
       if (event.command !== "--copy") return;
       const source = event.target;
@@ -546,7 +547,7 @@ function initCopyButtons() {
       if (source instanceof HTMLElement && button instanceof HTMLElement) {
         void runCopy(source, button);
       }
-    });
+    }, true);
   } else {
     document.addEventListener("click", (event) => {
       const target = event.target;

@@ -1259,6 +1259,186 @@ h2 {
   font-weight: 600;
 }
 
+/* ---- Game Packs page (/packs/) -------------------------------------------- */
+.packs-hero {
+  padding-bottom: 52px;
+}
+
+.packs-hero code,
+.packs-directory code,
+.packs-workflow code {
+  padding: 0.1em 0.36em;
+  border-radius: 5px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 0.86em;
+}
+
+.packs-workflow .code-block code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+}
+
+.packs-intro {
+  margin: -10px 0 28px;
+  max-width: 68ch;
+  color: var(--fg-2);
+  font-size: 0.96875rem;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.pack-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 20px;
+  align-items: stretch;
+}
+
+.pack-card {
+  container-type: inline-size;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 16px;
+  padding: 26px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.pack-card--invite {
+  border-style: dashed;
+  border-color: var(--keyline);
+}
+
+.pack-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.pack-head h3 {
+  margin: 0;
+  color: var(--fg);
+  font-family: var(--display);
+  font-size: 1.3rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.pack-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--fg-2);
+  font-family: var(--mono);
+  font-size: 0.71875rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.pack-badge--starter {
+  background: var(--lock);
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.pack-card p {
+  margin: 0 0 18px;
+  color: var(--fg-2);
+  font-size: 0.9375rem;
+  line-height: 1.58;
+  text-wrap: pretty;
+}
+
+.pack-facts {
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+}
+
+.pack-facts dt {
+  color: var(--fg-3);
+  font-family: var(--mono);
+  font-size: 0.71875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.pack-facts dd {
+  margin: 2px 0 0;
+  color: var(--fg);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.pack-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.code-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.code-label {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 0.84375rem;
+  font-weight: 600;
+}
+
+.pack-guarantees {
+  margin: 28px 0 0;
+  padding-top: 24px;
+  border-top: 1px solid var(--border-subtle);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 18px 26px;
+}
+
+.pack-guarantees dt {
+  color: var(--fg);
+  font-family: var(--display);
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.pack-guarantees dd {
+  margin: 6px 0 0;
+  color: var(--fg-2);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+
+@container (max-width: 360px) {
+  .pack-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ---- Footer (Clean solid surface) ----------------------------------------- */
 .site-footer {
   padding: 36px 0 48px;

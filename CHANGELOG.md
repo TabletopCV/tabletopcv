@@ -11,6 +11,17 @@ break the public surface; this file names each break and how to migrate.
 
 ### Added
 
+- **Portable Game Pack v1 standard (`tabletopcv-pack.json`), CLI, and Python/TS parity validators (`cardvision/pack/`, `browser/src/pack.ts`, `docs/pack-spec.md`):**
+  - Added the flat, self-contained `tabletopcv-pack.json` v1 specification (`docs/pack-spec.md`) and Draft 2020-12 JSON Schema (`cardvision/pack/pack_schema.json`) with multi-model `banks[]` keyed by `modelProfile`, bounded `acceptTau`/`acceptDelta`, `art: { mode: "namesOnly" }`, plain-substring `streamMatchers` (no RegEx), strict local-vs-HTTPS mode separation, and zero `.onnx` assets.
+  - Added `tabletopcv pack build` (local or `--base-url` hosted packs without copying `.onnx` weights) and `tabletopcv pack verify` (local folder or live HTTPS URL checking HTTPS-only redirects, `Access-Control-Allow-Origin: *`, streaming decoded byte caps [`manifest <= 256 KiB`, `catalog <= 15 MiB`, `bank <= 50 MiB`, `spatial <= 40 MiB`], SHA-256 hashes, and binary headers), and updated `tabletopcv try` to emit a verified local `release/tabletopcv-pack.json`.
+  - Exported matching Pack v1 validators from `@tabletopcv/core` (`validatePackManifest`, `selectPackBank`, `matchStreamTitle`, `packOrigins`, `validatePackCatalog`, `validatePackBankBytes`, `validatePackSpatialBytes`, `fetchVerifiedPackBytes`) verified against 3 valid and 38 hostile shared fixtures (`tests/fixtures/packs/cases.json`) with identical error codes across Python and TypeScript.
+- **Stateless `recognizeImage()` SDK helper (`@tabletopcv/core` `browser/src/load.ts`):**
+  - Added `recognizeImage(loaded, source, opts?)` returning canonical `FrameEvidenceV1` (`tracks: []`, zero temporal state) for single-image recognition in browsers, workers, and Node.
+- **`BoardGraph` `Hyb_Pow3` temporal pooling, auto crop quality, ambiguity-gated priors, and narrow archetype priors (`cardvision/infer/board_graph.py`, `browser/src/board-graph.ts`):**
+  - Replaced `max()` consensus locking with continuous `q^3` (`Hyb_Pow3`, `pool_quality_power=3.0`) quality-weighted top-20 cosine pooling, auto-computed `32×32` crop quality (`glare_frac`, Laplacian `sharpness`, `p90 - p10` `haze_contrast`), and clean-frame fast-lock gating (`fast_lock_max_glare=0.03`, `fast_lock_min_sharpness=0.55`, `fast_lock_min_haze=0.35`) — delivering `5–8×` fewer static-glare wrong-locks across 3 games (`n=180` glare tracks: Riftbound OOB faces `20.0% → 1.7%` [12× drop, overall `50.6% → 25.0%`], One Piece `40.0% → 2.2%` [18× drop, `0.0%` OOB], Yu-Gi-Oh! 14.6k `42.2% → 5.6%` [7.6× drop]).
+  - Added ambiguity-gated soft priors (`prior_ambiguity_gated=True`, `min_raw_sim_for_lock=0.54`) and opt-in narrow-tag auto-archetype priors (`set_archetype_catalog` / `setArchetypeCatalog` / `ArchetypeCatalogOptions`) that ignore broad tags (`> 2%` of bank) and seed only from clean unboosted locks.
+- **`https://tabletop.cv/packs/` Game Packs directory page (`site/public/packs/`, `site/build.mjs`):**
+  - Added `/packs/` in the same Palette #1 Warm Paper + Dark Mode design system introducing `tabletopcv-pack.json` v1, the 1-command `tabletopcv pack build` / `pack verify` workflow, the synthetic **Toy Game** starter pack, and an open call for founding community TCG pack maintainers (`support@tabletop.cv` / GitHub).
 - **Site polish, adaptive dark mode, and opt-in community showcase scaffolding (`site/`):**
   - Alternated subtle Holo Violet + Rose radial washes and solid raised surfaces across `/` sections, removed the divider line directly under the hero stage, top-aligned proof ledger rows without row underlines, switched the site contact address to the support address, and added a data-driven opt-in community projects slot (`COMMUNITY_PROJECTS`) with a quiet invite line.
   - Added CSP-safe light/dark mode (`color-scheme: light dark`, synchronous `/theme-init.js`, and header Sun/Moon toggle synced via `localStorage` and cross-tab `storage` events with zero inline `<script>` tags).
@@ -26,8 +37,16 @@ break the public surface; this file names each break and how to migrate.
 - **Hosted `/inspect/` presets & local spatial auto-attach (`browser/demo/inspect.ts`):**
   - Automatically attaches local `spatial.json` + `spatial.bin` when opening a `tabletopcv try` release folder in the inspector, adds a clear WebAssembly CPU fallback status note when WebGPU is unavailable, and supports opt-in hosted quick-load presets via `<meta name="tabletopcv-inspect-presets">`.
 
+### Changed
+
+- **CLI help program name (`cardvision/cli.py`):** updated `argparse` `prog` to `"tabletopcv"` (`tabletopcv --version` prints `tabletopcv <version>`, aligned across `docs/quickstart.md`, `playbooks/setup.md`, and quickstart checks).
+
 ### Fixed
 
+- **`BoardGraph` combined prior boost ceiling (`cardvision/infer/board_graph.py`, `browser/src/board-graph.ts`):** tracked upstream `allowlistMode="boost"` deltas on `BoardCandidate` (`prior_boost` / `priorBoost`), tightened default `max_total_prior_boost` / `maxTotalPriorBoost` from `0.08` to `0.06`, and evaluated `min_raw_sim_for_lock` (`0.54`) and ambiguity gating against true unboosted similarity so upstream allowlist and `BoardGraph` priors can never double-stack past `0.06` or override a cleanly-accepted off-list card.
+- **`CardAppearanceScanner` static-frame & box-retention fixes (`browser/src/scanner.ts`, `cardvision/infer/scanner.py`):** clamped `maxBoxesPerAppearance >= 3`, re-verified pending sightings on static frames instead of skipping them, and cleared stale post-miss timestamps so missed cards cannot stretch `tLastSec`.
+- **Binary bank and spatial parser pre-allocation hardening (`browser/src/bank.ts`, `cardvision/core/bank_binary.py`, `browser/src/spatial/index.ts`, `cardvision/spatial/index.py`):** added matching header-length, dimension, card-count, grid, channel, stride, and total-byte bounds checks before allocating buffers.
+- **Site copy button Invoker Command listener (`site/public/site.js`):** attached the native `command` listener in the capture phase (`true`) since `CommandEvent` does not bubble.
 - **Spatial settings in the wrong place are no longer ignored in silence:** a `spatial.json` with an
   unknown key, or with its settings outside `candidates`, `match`, `fusion` and `gate`, ran on the
   defaults and said nothing. `cardvision cdn publish-release --spatial` now

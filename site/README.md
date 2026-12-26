@@ -5,6 +5,7 @@
 Cloudflare Workers Static Assets project serving:
 
 - `/` — TabletopCV showcase landing page (`site/public/`, Holo Violet + Rose brand palette, self-hosted variable `Bricolage Grotesque` / `Inter` / `Martian Mono`)
+- `/packs/` — Portable Game Pack v1 (`tabletopcv-pack.json`) directory, starter Toy Game pack, and 1-command `tabletopcv pack build` / `pack verify` workflow
 - `/demo/` — Hosted dual-tier WebGPU/WASM card hover demo (One Piece first, Local folder, Toy practice)
 - `/inspect/` — Hosted Vision Debug Inspector (4-corner quads, hand occlusion, BoardGraph, local `spatial.json` auto-attach)
 - `/lib/` & `/demo/lib/` — ONNX Runtime Web assets, streaming `ort-wasm-simd-threaded.jsep.wasm` (`26.51 MiB`) sequentially from `<14 MiB` static chunks under `/_chunks/` so every asset stays under Cloudflare's `25 MiB` per-file cap

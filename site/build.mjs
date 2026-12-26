@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Build the complete https://tabletop.cv Cloudflare Workers Static Assets bundle into `site/dist/`:
 //   /             — TabletopCV showcase landing page (`site/public/`, Holo Violet + Rose brand palette)
+//   /packs/       — Portable Game Pack v1 directory & 1-command CLI workflow (`site/public/packs/`)
 //   /brand.css    — Shared brand tokens, self-hosted variable @font-face rules, and top nav bar
 //   /fonts/*      — Self-hosted Latin variable .woff2 fonts (Bricolage Grotesque, Inter, Martian Mono)
 //   /demo/        — Hosted dual-tier WebGPU/WASM hover demo (One Piece first, Local, Toy practice)
@@ -71,6 +72,7 @@ function darkBrandHeader(activeRoute, repoUrl) {
     </a>
     <nav class="tcv-nav" aria-label="Primary">
       <a href="/demo/"${demoCurrent}>Demo</a>
+      <a href="/packs/">Packs</a>
       <a href="/inspect/"${inspectCurrent}>Inspector</a>
       <a class="tcv-wide" href="${repoUrl}#documentation" rel="noopener noreferrer">Docs</a>
       <a href="${repoUrl}" rel="noopener noreferrer">GitHub</a>
@@ -287,6 +289,7 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
   mkdirSync(join(out, "lib"), { recursive: true });
   mkdirSync(join(out, "_chunks"), { recursive: true });
   mkdirSync(join(out, "fonts"), { recursive: true });
+  mkdirSync(join(out, "packs"), { recursive: true });
   mkdirSync(join(out, "inspect"), { recursive: true });
 
   // 1. Copy self-hosted variable Latin .woff2 fonts & collect SIL OFL 1.1 notices.
@@ -298,10 +301,11 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
     fontNotices.push(`${"-".repeat(78)}\n${font.label}\nPackage: ${font.pkg}\n\n${licenseText}\n`);
   }
 
-  // 2. Copy showcase landing page (/), shared brand.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
+  // 2. Copy showcase landing page (/), /packs/, shared brand.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
   for (const name of ["brand.css", "site.css", "site.js", "theme-init.js"]) {
     copyFileSync(join(publicDir, name), join(out, name));
   }
+  copyFileSync(join(publicDir, "packs", "index.html"), join(out, "packs", "index.html"));
   let indexHtml = readFileSync(join(publicDir, "index.html"), "utf-8");
   if (media) {
     const { defaultGame, defaultCard } = bundleDeployMedia(media, out);

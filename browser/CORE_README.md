@@ -25,9 +25,12 @@ TypeScript declarations.
 
 - **`@tabletopcv/core`** — Stable public surface (WebGPU + CPU WebAssembly via
   `onnxruntime-web/all`, using `ort-wasm-simd-threaded.jsep.{mjs,wasm}`): release loading
-  (`loadRelease`, `loadSpatial`, `parseRelease`), `Pipeline` / `analyzeFrame` / `hoverAt`,
-  canonical `FrameEvidenceV1` / `toFrameEvidence`, `EmbeddingRecognizer`, `CardAppearanceScanner`,
-  `scanVideo`, `TileMadGate`, and `CropDiffCache`.
+  (`loadRelease`, `loadSpatial`, `parseRelease`), `Pipeline` / `analyzeFrame` / `recognizeImage` /
+  `hoverAt`, canonical `FrameEvidenceV1` / `toFrameEvidence`, `EmbeddingRecognizer`,
+  `CardAppearanceScanner`, `scanVideo`, `TileMadGate`, `CropDiffCache`, and Game Pack v1
+  validators (`validatePackManifest`, `selectPackBank`, `matchStreamTitle`, `packOrigins`,
+  `validatePackCatalog`, `validatePackBankBytes`, `validatePackSpatialBytes`,
+  `fetchVerifiedPackBytes`).
 - **`@tabletopcv/core/wasm`** — Same stable public surface compiled for CPU WebAssembly only
   (`onnxruntime-web/wasm`, using `ort-wasm-simd-threaded.{mjs,wasm}` — roughly half the `.wasm`
   binary size).

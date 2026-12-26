@@ -149,9 +149,10 @@ describe("tabletop.cv Cloudflare Worker", () => {
     }
   });
 
-  it("applies strict route-scoped CSP (including font-src 'self') and security headers on /, /demo/, and /inspect/", async () => {
+  it("applies strict route-scoped CSP (including font-src 'self') and security headers on /, /packs/, /demo/, and /inspect/", async () => {
     const assets = makeMemoryAssets({
       "/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
+      "/packs/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/demo/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/inspect/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/fonts/inter-latin-wght-normal.woff2": { body: "woff", contentType: "font/woff2" },
@@ -171,6 +172,10 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(rootRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(rootRes.headers.get("Referrer-Policy")).toBe("no-referrer");
     expect(rootRes.headers.get("X-Frame-Options")).toBe("DENY");
+
+    const packsRes = await handleRequest(new Request("https://tabletop.cv/packs/"), { ASSETS: assets }, ctx);
+    expect(packsRes.headers.get("Content-Security-Policy")).toBe(rootCsp);
+    expect(packsRes.headers.get("X-Frame-Options")).toBe("DENY");
 
     const demoCsp = (await handleRequest(new Request("https://tabletop.cv/demo/"), { ASSETS: assets }, ctx)).headers.get("Content-Security-Policy") ?? "";
     expect(demoCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
@@ -227,11 +232,33 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).toContain('property="og:image" content="https://tabletop.cv/og-image.png"');
     expect(html).toContain('name="twitter:card" content="summary_large_image"');
     expect(html).toContain('href="/demo/"');
+    expect(html).toContain('href="/packs/"');
     expect(html).toContain('href="/inspect/"');
     expect(html).toContain('href="/notices.txt"');
     expect(html).toContain("support@tabletop.cv");
     expect(html).not.toContain("hello@");
     expect(html).toContain('id="community-projects"');
+
+    // /packs/ page shares the same Palette #1 Warm Paper + Dark Mode system, strict CSP hygiene,
+    // copyable Pack v1 CLI commands, Toy Game starter pack, and founding maintainer invite.
+    const packsHtml = readFileSync(join(publicDir, "packs", "index.html"), "utf-8");
+    expect(packsHtml).not.toMatch(/\sstyle="/i);
+    expect(packsHtml).not.toMatch(/\sonclick="/i);
+    expect(packsHtml).not.toMatch(/\d\s+%/);
+    const packsLower = packsHtml.toLowerCase();
+    for (const banned of ["supercharge", "revolutionize", "seamless", "game-changer", "cvspat", "sutherland", "#c4f042", "#7c3aed"]) {
+      expect(packsLower, `/packs/ banned term ${banned}`).not.toContain(banned);
+    }
+    expect(packsHtml).toContain('<meta name="color-scheme" content="light dark">');
+    expect(packsHtml).toContain('<script src="/theme-init.js"></script>');
+    expect(packsHtml).toContain('id="theme-toggle"');
+    expect(packsHtml).toContain('href="/packs/" aria-current="page"');
+    expect(packsHtml).toContain("tabletopcv-pack.json");
+    expect(packsHtml).toContain("tabletopcv pack build");
+    expect(packsHtml).toContain("tabletopcv pack verify");
+    expect(packsHtml).toContain("Toy Game");
+    expect(packsHtml).toContain("support@tabletop.cv");
+    expect(packsHtml).toContain('command="--copy"');
   });
 
   it("matches live Cloudflare Worker configuration in site/wrangler.jsonc", () => {
@@ -270,6 +297,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     expect(built.files.every((f) => f.bytes < CLOUDFLARE_MAX_ASSET_BYTES)).toBe(true);
     expect(existsSync(join(out, "index.html"))).toBe(true);
+    expect(existsSync(join(out, "packs", "index.html"))).toBe(true);
     expect(existsSync(join(out, "brand.css"))).toBe(true);
     expect(existsSync(join(out, "theme-init.js"))).toBe(true);
     expect(existsSync(join(out, "demo", "index.html"))).toBe(true);
