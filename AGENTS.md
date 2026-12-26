@@ -68,7 +68,7 @@ Every time, even in the middle of a playbook:
 - **When a step fails twice:** show the person the command and its full output. Don't edit the
   package to get past a step.
 - **When something must come from them:** their card list, card images they are entitled to
-  use, their video. Never fetch card art or video for them.
+  use, their video. Never fetch card art or video unless the person explicitly asks.
 
 ## Talking to the person
 
