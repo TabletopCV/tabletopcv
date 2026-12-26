@@ -220,3 +220,35 @@
     display: none;
   }
 }
+
+@media (max-width: 560px) {
+  .tcv-header-inner {
+    width: calc(100% - 28px);
+    gap: 8px 10px;
+  }
+  .tcv-header--dark .tcv-header-inner {
+    padding-inline: 14px;
+  }
+  .tcv-brand {
+    gap: 7px;
+    font-size: 1.125rem;
+  }
+  .tcv-brand svg {
+    width: 26px;
+    height: 26px;
+  }
+  .tcv-nav {
+    flex-wrap: nowrap;
+    gap: 10px;
+    font-size: 0.8125rem;
+  }
+  .tcv-nav a {
+    white-space: nowrap;
+  }
+  .tcv-theme-toggle {
+    flex-shrink: 0;
+    min-inline-size: 32px;
+    min-block-size: 32px;
+    padding: 5px;
+  }
+}
