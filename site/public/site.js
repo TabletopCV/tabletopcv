@@ -23,7 +23,7 @@ const FALLBACK_GAMES = {
     cards: {
       locked: { name: "Jinx, Loose Cannon", id: "OGN-251", state: "locked", meta: "Riftbound · Locked" },
       held: { name: "Darius, Trifarian", id: "OGN-027", state: "held", meta: "Riftbound · Held under hand" },
-      rotated: { name: "Ahri, Nine-Tailed Fox", id: "OGN-255", state: "rotated", meta: "Riftbound · Rotated ↻ 90°" },
+      rotated: { name: "Ahri, Nine-Tailed Fox", id: "OGN-255", state: "rotated", meta: "Riftbound · Rotated" },
     },
   },
   onepiece: {
@@ -31,7 +31,7 @@ const FALLBACK_GAMES = {
     cards: {
       locked: { name: "Roronoa Zoro", id: "OP01-025", state: "locked", meta: "One Piece · Locked" },
       held: { name: "Monkey.D.Luffy", id: "ST01-012", state: "held", meta: "One Piece · Held under hand" },
-      rotated: { name: "Nami", id: "OP01-016", state: "rotated", meta: "One Piece · Rotated ↻ 90°" },
+      rotated: { name: "Nami", id: "OP01-016", state: "rotated", meta: "One Piece · Rotated" },
     },
   },
   yugioh: {
@@ -39,7 +39,7 @@ const FALLBACK_GAMES = {
     cards: {
       locked: { name: "Dark Magician", id: "LOB-005", state: "locked", meta: "Yu-Gi-Oh! · Locked" },
       held: { name: "Blue-Eyes White Dragon", id: "LOB-001", state: "held", meta: "Yu-Gi-Oh! · Held under hand" },
-      rotated: { name: "Ash Blossom & Joyous Spring", id: "MACR-036", state: "rotated", meta: "Yu-Gi-Oh! · Defense ↻ 90°" },
+      rotated: { name: "Ash Blossom & Joyous Spring", id: "MACR-036", state: "rotated", meta: "Yu-Gi-Oh! · Defense" },
     },
   },
   pokemon: {
@@ -47,7 +47,7 @@ const FALLBACK_GAMES = {
     cards: {
       locked: { name: "Pikachu ex", id: "PAL-063", state: "locked", meta: "Pokémon · Zero-shot lock (0% trained)" },
       held: { name: "Charizard ex", id: "OBF-125", state: "held", meta: "Pokémon · Held under hand" },
-      rotated: { name: "Mew ex", id: "MEW-151", state: "rotated", meta: "Pokémon · Rotated ↻ 90°" },
+      rotated: { name: "Mew ex", id: "MEW-151", state: "rotated", meta: "Pokémon · Rotated" },
     },
   },
 };
@@ -107,10 +107,10 @@ function tagTextForCard(card) {
   const idx = `#${card.index}`;
   if (card.state === "held") return `${idx} HELD · HAND`;
   if (card.state === "rotated") {
-    const deg = typeof card.angleDeg === "number" && Math.abs(card.angleDeg) >= 1
-      ? `${Math.round(Math.abs(card.angleDeg))}°`
-      : "90°";
-    return `${idx} ROTATED · ↻ ${deg}`;
+    if (typeof card.angleDeg === "number" && Math.abs(card.angleDeg) >= 1) {
+      return `${idx} ROTATED · ↻ ${Math.round(Math.abs(card.angleDeg))}°`;
+    }
+    return `${idx} ROTATED`;
   }
   return `${idx} LOCKED`;
 }

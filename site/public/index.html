@@ -98,7 +98,7 @@
 
                 <!-- Live overlay SVG: holds the clean vector fallback stage in open-source builds,
                      or exact detector 4-corner quads rendered from /media/manifest.json at deploy. -->
-                <svg id="stage-overlay" class="stage-svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Annotated tabletop frame with eight detected cards: six locked, one held under a hand, one rotated 90 degrees">
+                <svg id="stage-overlay" class="stage-svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Annotated tabletop frame with eight detected cards: six locked, one held under a hand, one rotated">
                   <defs>
                     <pattern id="hand-hatch" width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
                       <rect width="16" height="16" fill="#08070C" fill-opacity="0.52"/>
@@ -147,7 +147,7 @@
                     </g>
                     <g class="tag hold" transform="translate(466 446)"><g><rect width="248" height="40" rx="8"/><text x="14" y="27">#6 HELD · HAND</text></g></g>
                     <g class="tag lock" transform="translate(722 426)"><g><rect width="174" height="40" rx="8"/><text x="14" y="27">#7 LOCKED</text></g></g>
-                    <g class="tag rot" transform="translate(952 498)"><g><rect width="276" height="40" rx="8"/><text x="14" y="27">#8 ROTATED · ↻ 90°</text></g></g>
+                    <g class="tag rot" transform="translate(952 498)"><g><rect width="188" height="40" rx="8"/><text x="14" y="27">#8 ROTATED</text></g></g>
                   </g>
                   <g id="stage-dynamic"></g>
                 </svg>
@@ -156,7 +156,7 @@
                 <div class="stage-hits" id="stage-hits" role="group" aria-label="Select a detected card on the board">
                   <button type="button" class="hit-card ph-hit-held" data-ph-card="held" aria-pressed="false" aria-label="Inspect card 6: held under a hand"></button>
                   <button type="button" class="hit-card ph-hit-locked" data-ph-card="locked" aria-pressed="true" aria-label="Inspect card 7: locked"></button>
-                  <button type="button" class="hit-card ph-hit-rotated" data-ph-card="rotated" aria-pressed="false" aria-label="Inspect card 8: rotated 90 degrees"></button>
+                  <button type="button" class="hit-card ph-hit-rotated" data-ph-card="rotated" aria-pressed="false" aria-label="Inspect card 8: rotated"></button>
                 </div>
 
                 <span class="slot" id="stage-slot">Interactive board preview · select a card or switch game</span>
@@ -169,7 +169,7 @@
               <p class="legend" aria-label="Overlay legend">
                 <span><i class="lock" aria-hidden="true"></i>Locked</span>
                 <span><i class="hold" aria-hidden="true"></i>Held under hand</span>
-                <span><i class="rot" aria-hidden="true"></i>Rotated ↻ 90°</span>
+                <span><i class="rot" aria-hidden="true"></i>Rotated / Tapped</span>
               </p>
             </div>
 
