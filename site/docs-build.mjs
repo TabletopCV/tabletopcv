@@ -90,10 +90,79 @@ function escapeHtml(text) {
     .replace(/"/g, "&quot;");
 }
 
+function stripHtmlComments(text, replacement = "") {
+  let out = String(text);
+  for (;;) {
+    const start = out.indexOf("<!--");
+    if (start < 0) break;
+    const end = out.indexOf("-->", start + 4);
+    if (end < 0) break;
+    out = out.slice(0, start) + replacement + out.slice(end + 3);
+  }
+  return out;
+}
+
+function stripHtmlTags(text, replacement = "") {
+  let out = String(text);
+  let searchFrom = 0;
+  for (;;) {
+    const start = out.indexOf("<", searchFrom);
+    if (start < 0) break;
+    const end = out.indexOf(">", start + 1);
+    if (end < 0) break;
+    const inner = out.lastIndexOf("<", end - 1);
+    const open = inner > start ? inner : start;
+    if (end === open + 1) {
+      searchFrom = end + 1;
+      continue;
+    }
+    out = out.slice(0, open) + replacement + out.slice(end + 1);
+    searchFrom = 0;
+  }
+  return out;
+}
+
+function stripStyleElements(svg) {
+  let out = String(svg);
+  for (;;) {
+    const lower = out.toLowerCase();
+    let start = -1;
+    let pos = 0;
+    while (pos < lower.length) {
+      const idx = lower.indexOf("<style", pos);
+      if (idx < 0) break;
+      const nextCh = lower[idx + 6];
+      if (
+        nextCh === ">" ||
+        nextCh === " " ||
+        nextCh === "\t" ||
+        nextCh === "\n" ||
+        nextCh === "\r" ||
+        nextCh === "/"
+      ) {
+        start = idx;
+        break;
+      }
+      pos = idx + 6;
+    }
+    if (start < 0) break;
+    const closeTag = lower.indexOf("</style", start + 6);
+    if (closeTag < 0) break;
+    const closeEnd = out.indexOf(">", closeTag + 7);
+    if (closeEnd < 0) break;
+    let after = closeEnd + 1;
+    while (after < out.length && /\s/.test(out[after])) {
+      after += 1;
+    }
+    out = out.slice(0, start) + out.slice(after);
+  }
+  return out;
+}
+
 /** GitHub-compatible heading anchor slug (matches `tests/test_docs_links.py:slug`). */
 export function githubSlug(heading) {
   const withoutLinks = String(heading).replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
-  const withoutTags = withoutLinks.replace(/<[^>]+>/g, "").replace(/`/g, "");
+  const withoutTags = stripHtmlTags(withoutLinks).replace(/`/g, "");
   const withoutEmph = withoutTags
     .replace(/[*~]/g, "")
     .replace(/(?<!\w)_|_(?!\w)/g, "")
@@ -112,22 +181,18 @@ function decodeHtmlEntities(text) {
 }
 
 function stripInlineMarkdown(text) {
-  return decodeHtmlEntities(
-    String(text)
-      .replace(/<!--[\s\S]*?-->/g, " ")
-      .replace(/<(https?:\/\/[^>]+)>/gi, "$1")
-      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/`([^`]*)`/g, "$1")
-      .replace(/<[^>]+>/g, "")
-      .replace(/[*_~]/g, ""),
-  )
+  const withoutComments = stripHtmlComments(text, " ");
+  const unwrapped = withoutComments
+    .replace(/<(https?:\/\/[^>]+)>/gi, "$1")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1");
+  return decodeHtmlEntities(stripHtmlTags(unwrapped).replace(/[*_~]/g, ""))
     .replace(/\s+/g, " ")
     .trim();
 }
 
 function extractSummary(markdown) {
-  const stripped = markdown
-    .replace(/<!--[\s\S]*?-->/g, "")
+  const stripped = stripHtmlComments(markdown)
     .replace(/```[\s\S]*?```/g, "")
     .replace(/^#.*$/gm, "");
   for (const para of stripped.split(/\n\s*\n/)) {
@@ -140,13 +205,12 @@ function extractSummary(markdown) {
 }
 
 function extractSearchText(markdown) {
-  const plain = markdown
-    .replace(/<!--[\s\S]*?-->/g, " ")
+  const withoutComments = stripHtmlComments(markdown, " ")
     .replace(/```mermaid[\s\S]*?```/g, " ")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/<(https?:\/\/[^>]+)>/gi, "$1")
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
+  const plain = stripHtmlTags(withoutComments, " ")
     .replace(/[`*_~#|]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -159,8 +223,8 @@ export function renderMermaidClean(renderMermaidSVG, source, diagramIndex) {
   if (typeof svg !== "string" || !svg.includes("<svg")) {
     throw new Error(`Mermaid diagram #${diagramIndex} failed to produce an <svg> element`);
   }
-  // Remove embedded <style> block (contains external Google Fonts @import & CSS variables moved to docs.css).
-  svg = svg.replace(/<style\b[^>]*>[\s\S]*?<\/style>\s*/gi, "");
+  // Remove embedded <style> blocks (external Google Fonts @import & CSS variables live in docs.css).
+  svg = stripStyleElements(svg);
   // Remove inline style="..." attribute on root <svg> (and verify none remain anywhere).
   svg = svg.replace(/\sstyle="[^"]*"/gi, "");
   // Scope marker/element IDs per diagram so multi-diagram pages (e.g. hover-map) never collide.
@@ -192,10 +256,8 @@ export function renderMermaidClean(renderMermaidSVG, source, diagramIndex) {
       const fontSize = Number(attrs.match(/\bfont-size="([\d.]+)"/)?.[1] ?? 13);
       const anchor = attrs.match(/\btext-anchor="([^"]+)"/)?.[1] ?? "start";
       const lines = m[2]
-        .replace(/<\/tspan>/gi, "\n")
-        .replace(/<[^>]+>/g, "")
-        .split("\n")
-        .map((s) => decodeHtmlEntities(s).trim())
+        .split(/<\/tspan>/i)
+        .map((chunk) => decodeHtmlEntities(stripHtmlTags(chunk)).trim())
         .filter(Boolean);
       const longest = lines.reduce((acc, s) => Math.max(acc, s.length), 0);
       const estW = longest * fontSize * 0.62;
@@ -211,7 +273,7 @@ export function renderMermaidClean(renderMermaidSVG, source, diagramIndex) {
 
   svg = svg.replace("<svg ", `<svg class="mmd-svg" role="img" aria-label="Architecture diagram ${diagramIndex + 1}" `);
 
-  if (/<style[\s>]/i.test(svg) || /\sstyle=/i.test(svg)) {
+  if (/<style[\s>/]/i.test(svg) || /\sstyle=/i.test(svg)) {
     throw new Error(`Mermaid diagram #${diagramIndex} retained forbidden inline style or <style> tag`);
   }
   return svg;

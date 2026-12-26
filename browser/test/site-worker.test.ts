@@ -556,4 +556,22 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(manifestOut.games[0]!.cards[0]!.thumb).toBe("/media/games/riftbound/thumbs/OGN-251.webp");
     expect(manifestOut.games[4]!.still).toBe("/media/games/vanguard/still.webp");
   }, 30_000);
+
+  it("strips nested tags and style elements to a fixed point in docs helpers", async () => {
+    // @ts-expect-error: plain .mjs build script without declarations
+    const { githubSlug, renderMermaidClean } = await import("../../site/docs-build.mjs");
+    const { renderMermaidSVG } = await import("beautiful-mermaid");
+    expect(githubSlug("Hello <scr<script>ipt>World")).toBe("hello-world");
+    expect(githubSlug("Title <code>v1</code> & <span>v2</span>")).toBe("title-v1--v2");
+
+    const cleaned = renderMermaidClean(
+      (src: string) =>
+        renderMermaidSVG(src).replace(">", "><sty<style>a{}</style>le>b{}</style>"),
+      "flowchart LR\n  A --> B",
+      0,
+    );
+    expect(cleaned).not.toMatch(/<style/i);
+    expect(cleaned).not.toMatch(/\sstyle=/i);
+    expect(cleaned).toContain('viewBox="-24 0 ');
+  });
 });
