@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tests for offline release synthesis (`release-synth.ts` -> `browser/src/release.ts` parity),
+// GPU-loss recovery (`recovery.ts`), and H10 externally_connectable origin enforcement.
+
+import { createHash } from "node:crypto";
+
+import { type PackBankEntry, type PackManifestV1 } from "@tabletopcv/pack";
+import { loadReleaseData, parseRelease } from "@tabletopcv/release";
+import { describe, expect, it } from "vitest";
+
+import { handleExternalSiteMessage } from "../src/background.js";
+import { excludeQuery, parseExcludedProviders, planRecovery } from "../src/recovery.js";
+import { type BundledModelsMeta, synthesizePackRelease } from "../src/release-synth.js";
+
+function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function makeBinaryBank(cardIds: string[], dim: number): Uint8Array {
+  const hdr = new TextEncoder().encode(
+    JSON.stringify({
+      kind: "embedding-bank",
+      version: 1,
+      model: "universal-dinov2-s-spatial",
+      dim,
+      preprocessing: "dinov2_224",
+      dtype: "fp16",
+      entryCount: cardIds.length,
+      cardIds,
+    }),
+  );
+  const magic = new Uint8Array([0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00, 0x01]);
+  const len = new Uint8Array(4);
+  new DataView(len.buffer).setUint32(0, hdr.byteLength, true);
+  const payload = new Uint8Array(cardIds.length * dim * 2);
+  for (let i = 0; i < cardIds.length; i += 1) {
+    payload[i * dim * 2] = 0x00;
+    payload[i * dim * 2 + 1] = 0x3c; // 1.0 in fp16
+  }
+  const out = new Uint8Array(magic.byteLength + len.byteLength + hdr.byteLength + payload.byteLength);
+  out.set(magic, 0);
+  out.set(len, 8);
+  out.set(hdr, 12);
+  out.set(payload, 12 + hdr.byteLength);
+  return out;
+}
+
+describe("release-synth: 100% parity with browser/src/release.ts", () => {
+  it("synthesizes a VisionRelease accepted by parseRelease + loadReleaseData for both WebGPU (quad-s) and CPU WASM (quad-nano)", async () => {
+    const detSBytes = new Uint8Array([10, 20, 30, 40]);
+    const detNBytes = new Uint8Array([50, 60, 70]);
+    const recBytes = new Uint8Array([80, 90, 100, 110, 120]);
+    const catalogBytes = new TextEncoder().encode(
+      JSON.stringify({
+        game: "toy-game",
+        locale: "en",
+        cards: [
+          { id: "TOY-001", name: "Amber Circle", art: null },
+          { id: "TOY-002", name: "Coral Triangle", art: null },
+          { id: "TOY-002A", name: "Coral Triangle", printingOf: "TOY-002", art: null },
+        ],
+      }),
+    );
+    const bankBytes = makeBinaryBank(["TOY-001", "TOY-002", "TOY-002A"], 4);
+
+    const bankEntry: PackBankEntry = {
+      modelProfile: "universal-v0.20",
+      recognizerId: "universal-dinov2-s-spatial",
+      dim: 4,
+      path: "bank.bin",
+      sha256: sha256(bankBytes),
+      bytes: bankBytes.byteLength,
+      acceptTau: 0.56,
+      acceptDelta: 0.05,
+      rotationRetry: true,
+    };
+    const manifest: PackManifestV1 = {
+      schemaVersion: 1,
+      packId: "toy-game",
+      displayName: "Toy Card Game",
+      shortName: "Toy",
+      version: "0.1.0",
+      cardFormat: "standard",
+      languages: ["en"],
+      catalog: { path: "catalog.json", sha256: sha256(catalogBytes), bytes: catalogBytes.byteLength, cardCount: 3 },
+      banks: [bankEntry],
+      art: { mode: "namesOnly" },
+      streamMatchers: { twitchCategories: [], youtubeTitlePatterns: [] },
+      homepage: null,
+      license: "Apache-2.0",
+    };
+    const models: BundledModelsMeta = {
+      schemaVersion: 1,
+      standin: false,
+      modelProfile: "universal-v0.20",
+      ortWeb: "1.29.0",
+      recognizer: {
+        path: "weights/rec.onnx",
+        version: "universal-dinov2-s-spatial",
+        weights: "int8w",
+        sha256: sha256(recBytes),
+        bytes: recBytes.byteLength,
+        dim: 4,
+        inputName: "image",
+        outputName: "embedding",
+        preprocessing: "dinov2_224",
+      },
+      detectors: {
+        webgpu: {
+          tier: "quad-s",
+          path: "weights/s.onnx",
+          version: "yolox-s-quad-v3",
+          weights: "int8w",
+          sha256: sha256(detSBytes),
+          bytes: detSBytes.byteLength,
+          inputWidth: 960,
+          inputHeight: 544,
+          inputName: "images",
+          outputName: "output",
+          classes: ["face", "back", "hand"],
+          quadOutput: true,
+        },
+        wasm: {
+          tier: "quad-nano",
+          path: "weights/nano.onnx",
+          version: "yolox-nano-quad-v3",
+          weights: "fp16w",
+          sha256: sha256(detNBytes),
+          bytes: detNBytes.byteLength,
+          inputWidth: 640,
+          inputHeight: 384,
+          inputName: "images",
+          outputName: "output",
+          classes: ["face", "back", "hand"],
+          quadOutput: true,
+        },
+      },
+    };
+
+    for (const useWebGpu of [true, false]) {
+      const synth = await synthesizePackRelease({
+        manifest,
+        bank: bankEntry,
+        catalogBlob: new Blob([catalogBytes.slice().buffer]),
+        bankBlob: new Blob([bankBytes.slice().buffer]),
+        spatialBlob: null,
+        models,
+        detectorBlob: new Blob([(useWebGpu ? detSBytes : detNBytes).slice().buffer]),
+        recognizerBlob: new Blob([recBytes.slice().buffer]),
+        useWebGpu,
+      });
+
+      expect(synth.detectorTier).toBe(useWebGpu ? "quad-s" : "quad-nano");
+      expect(synth.providers).toEqual(useWebGpu ? ["webgpu", "wasm"] : ["wasm"]);
+
+      const releaseJson = JSON.parse(await synth.files["release.json"]!.text()) as unknown;
+      const parsed = parseRelease(releaseJson);
+      expect("release" in parsed, JSON.stringify(parsed)).toBe(true);
+
+      // Verify full loadReleaseData (canonical id + all file hashes + identity-groups + bank cross-check).
+      const loaded = await loadReleaseData(
+        "file:///release.json",
+        {
+          fetchFn: async (u) => {
+            const name = u.replace("file:///", "");
+            const blob = synth.files[name];
+            if (!blob) return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+            return { ok: true, status: 200, arrayBuffer: () => blob.arrayBuffer() };
+          },
+          digestSha256Hex: async (buf: ArrayBuffer) => sha256(new Uint8Array(buf)),
+        },
+        { ortWeb: "1.29.0" },
+      );
+      expect(loaded.ok, JSON.stringify(loaded)).toBe(true);
+    }
+  });
+});
+
+describe("recovery: WebGPU loss fallback to WASM Nano", () => {
+  it("excludes webgpu on first recovery and gives up if wasm also fails", () => {
+    expect(parseExcludedProviders("?packKey=foo&exclude=webgpu")).toEqual(["webgpu"]);
+    expect(excludeQuery(["webgpu"])).toBe("exclude=webgpu");
+
+    const r1 = planRecovery({ executionProviders: ["webgpu", "wasm"], inUse: ["webgpu"], hasFallbackTier: true }, []);
+    expect(r1).toEqual({ kind: "recreate", exclude: ["webgpu"], from: ["webgpu"], to: ["wasm"] });
+
+    const r2 = planRecovery({ executionProviders: ["webgpu", "wasm"], inUse: ["wasm"], hasFallbackTier: true }, ["webgpu"]);
+    expect(r2.kind).toBe("give-up");
+  });
+});
+
+describe("background: H10 externally_connectable origin enforcement", () => {
+  it("allows strictly https://tabletop.cv and opens manager.html (never silent install)", async () => {
+    const opened: string[] = [];
+    const deps = {
+      version: "0.1.0",
+      openManager: async (url: string) => {
+        opened.push(url);
+      },
+    };
+
+    // Reject spoofed/non-tabletop.cv origins.
+    for (const badOrigin of [
+      undefined,
+      "http://tabletop.cv",
+      "https://tabletop.cv.evil.com",
+      "https://sub.tabletop.cv",
+      "https://evil.example.com",
+    ]) {
+      const res = await handleExternalSiteMessage(
+        { type: "install-pack", url: "https://cdn.example.com/tabletopcv-pack.json" },
+        badOrigin,
+        deps,
+      );
+      expect(res.ok, String(badOrigin)).toBe(false);
+    }
+    expect(opened).toHaveLength(0);
+
+    // Ping succeeds from https://tabletop.cv.
+    const ping = await handleExternalSiteMessage({ type: "ping" }, "https://tabletop.cv", deps);
+    expect(ping).toEqual({ ok: true, version: "0.1.0", mode: "mode-a" });
+
+    // Reject unsafe URL even from https://tabletop.cv.
+    const badUrl = await handleExternalSiteMessage(
+      { type: "install-pack", url: "http://127.0.0.1/tabletopcv-pack.json" },
+      "https://tabletop.cv",
+      deps,
+    );
+    expect(badUrl.ok).toBe(false);
+
+    // Valid HTTPS pack URL opens manager.html for explicit Consent Card approval.
+    const ok = await handleExternalSiteMessage(
+      { type: "install-pack", url: "https://cdn.example.com/packs/demo/tabletopcv-pack.json#top" },
+      "https://tabletop.cv",
+      deps,
+    );
+    expect(ok).toEqual({ ok: true, openedManager: true });
+    expect(opened).toEqual(["https://cdn.example.com/packs/demo/tabletopcv-pack.json"]);
+  });
+});

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+// Recovering the vision runtime after a lost WebGPU device (`chrome://gpucrash` or hung run()).
+// On a lost GPU device, ONNX Runtime's `session.run()` inside the worker can hang indefinitely.
+// After RECOVERY_FAILURE_LIMIT consecutive failures/timeouts, the content realm tears down the
+// compute iframe and recreates it with `?exclude=webgpu`, which routes to the bundled Nano CPU
+// WASM fallback detector.
+
+import type { ExecutionProvider } from "@tabletopcv/providers";
+
+export const ALL_EXECUTION_PROVIDERS: readonly ExecutionProvider[] = ["webgpu", "wasm"];
+export const RECOVERY_FAILURE_LIMIT = 3;
+export const EXCLUDE_PARAM = "exclude";
+
+export function parseExcludedProviders(search: string | undefined): ExecutionProvider[] {
+  const raw = new RegExp(`[?&]${EXCLUDE_PARAM}=([^&#]*)`).exec(search ?? "")?.[1];
+  if (!raw) return [];
+  const named = new Set(raw.split(/,|%2C/i));
+  return ALL_EXECUTION_PROVIDERS.filter((ep) => named.has(ep));
+}
+
+export function excludeQuery(excluded: readonly ExecutionProvider[]): string {
+  const eps = ALL_EXECUTION_PROVIDERS.filter((ep) => excluded.includes(ep));
+  return eps.length === 0 ? "" : `${EXCLUDE_PARAM}=${eps.join(",")}`;
+}
+
+export interface FailedRuntime {
+  readonly executionProviders: readonly ExecutionProvider[] | null;
+  readonly inUse: readonly ExecutionProvider[];
+  readonly hasFallbackTier?: boolean;
+}
+
+export type RecoveryPlan =
+  | { readonly kind: "recreate"; readonly exclude: ExecutionProvider[]; readonly from: ExecutionProvider[]; readonly to: ExecutionProvider[] }
+  | { readonly kind: "give-up"; readonly reason: string; readonly from: ExecutionProvider[] };
+
+export function planRecovery(failed: FailedRuntime, excluded: readonly ExecutionProvider[]): RecoveryPlan {
+  const eps = (failed.executionProviders ?? ALL_EXECUTION_PROVIDERS).filter((ep) => !excluded.includes(ep));
+  const used = eps.filter((ep) => failed.inUse.includes(ep));
+  const from = used.length > 0 ? used : eps.slice(0, 1);
+  if (from.length === 0) return { kind: "give-up", reason: "no execution provider left", from: [] };
+  const earliest = eps.indexOf(from[0]!);
+  const dropped = eps.slice(0, earliest + 1);
+  let to = eps.slice(earliest + 1);
+  if (to.length === 0 && failed.hasFallbackTier === true && dropped.includes("webgpu") && !excluded.includes("wasm")) {
+    to = ["wasm"];
+  }
+  if (to.length === 0) return { kind: "give-up", reason: `no execution provider left after ${from[0]}`, from };
+  const exclude = ALL_EXECUTION_PROVIDERS.filter((ep) => excluded.includes(ep) || dropped.includes(ep));
+  return { kind: "recreate", exclude, from, to };
+}

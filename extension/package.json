@@ -1,0 +1,31 @@
+{
+  "name": "tabletopcv-extension",
+  "version": "0.1.0",
+  "description": "TabletopCV Chrome Mode A extension (BYO-pack local card-name hover overlay).",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --type-aware --deny-warnings",
+    "test": "tsc --noEmit && vitest run",
+    "fetch-weights": "node scripts/fetch-weights.mjs",
+    "build": "node scripts/build.mjs",
+    "build:standin": "node scripts/build.mjs --standin",
+    "build:store": "node scripts/build.mjs --store",
+    "package": "node scripts/package-zip.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-wasm": "2.6.2",
+    "@types/node": "24.19.4",
+    "@webgpu/types": "0.1.74",
+    "esbuild": "0.28.2",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

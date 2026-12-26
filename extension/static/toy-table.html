@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TabletopCV — Test on Toy Table</title>
+  <link rel="stylesheet" href="toy-table.css" />
+  <script type="module" src="toy-table.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <h1>Test on Toy Table</h1>
+        <p class="subtitle">100% offline built-in synthetic Toy Game · Apache-2.0 · hover any card to test recognition</p>
+      </div>
+      <button id="open-manager-btn" type="button" class="btn btn-secondary">Manage Packs</button>
+    </header>
+
+    <div class="toolbar">
+      <span id="runtime-status" class="status">Initializing...</span>
+      <div class="controls">
+        <button id="pause-btn" type="button" class="btn btn-secondary">Pause Motion</button>
+        <button id="shuffle-btn" type="button" class="btn btn-secondary">Deal Next 6 Cards</button>
+        <label class="toggle">
+          <input id="force-cpu-toggle" type="checkbox" />
+          <span>Force CPU WASM (Nano)</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="stage">
+      <canvas id="toy-canvas" width="960" height="540"></canvas>
+      <div id="hover-outline" class="hover-outline" hidden></div>
+      <div id="hover-tooltip" class="hover-tooltip" hidden>
+        <div id="tooltip-name" class="tooltip-name"></div>
+        <div id="tooltip-sub" class="tooltip-sub"></div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

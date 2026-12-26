@@ -1,0 +1,152 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 312px;
+  background: #0e0d14;
+  color: #f7f4fa;
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.popup {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.brand {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #f7f4fa;
+}
+
+.pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.pill-active {
+  background: rgba(196, 181, 253, 0.2);
+  color: #c4b5fd;
+  border: 1px solid rgba(196, 181, 253, 0.45);
+}
+
+.pill-warn {
+  background: rgba(255, 107, 157, 0.2);
+  color: #ff6b9d;
+  border: 1px solid rgba(255, 107, 157, 0.45);
+}
+
+.pill-idle {
+  background: rgba(164, 160, 179, 0.14);
+  color: #c9c4d6;
+  border: 1px solid rgba(247, 244, 250, 0.14);
+}
+
+.status-box {
+  background: #171521;
+  border: 1px solid rgba(247, 244, 250, 0.12);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.status-line {
+  font-weight: 600;
+  color: #f7f4fa;
+}
+
+.detail-line {
+  font-size: 12px;
+  color: #a4a0b3;
+}
+
+.picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field-label {
+  font-size: 12px;
+  color: #c9c4d6;
+  font-weight: 500;
+}
+
+.select {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #171521;
+  color: #f7f4fa;
+  border: 1px solid rgba(196, 181, 253, 0.35);
+  font-size: 13px;
+}
+
+.remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #c9c4d6;
+  cursor: pointer;
+}
+
+.actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.btn {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-primary {
+  background: #5b21b6;
+  color: #f7f4fa;
+}
+
+.btn-primary:hover {
+  background: #6d28d9;
+}
+
+.btn-secondary {
+  background: #171521;
+  color: #c4b5fd;
+  border-color: rgba(196, 181, 253, 0.35);
+}
+
+.btn-secondary:hover {
+  background: #211d30;
+}
+
+.footer {
+  font-size: 11px;
+  color: #a4a0b3;
+  text-align: center;
+  padding-top: 2px;
+}

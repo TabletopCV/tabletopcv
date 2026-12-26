@@ -24,3 +24,9 @@ work/
 site/dist/
 site/.wrangler/
 site/node_modules/
+
+# TabletopCV Chrome Mode A extension build outputs & local weights cache
+extension/dist/
+extension/dist-cache/
+extension/node_modules/
+

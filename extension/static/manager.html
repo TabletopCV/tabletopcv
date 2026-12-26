@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TabletopCV — Pack Manager</title>
+  <link rel="stylesheet" href="manager.css" />
+  <script type="module" src="manager.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <h1>TabletopCV Pack Manager</h1>
+        <p class="subtitle">Bring your own Game Pack v1 · local ONNX inference · card names only in v0.1</p>
+      </div>
+      <button id="open-toy-btn" type="button" class="btn btn-primary">Test on Toy Table</button>
+    </header>
+
+    <div id="status-banner" class="banner" hidden></div>
+
+    <section class="panel add-panel">
+      <h2>Add a Game Pack</h2>
+      <div class="add-grid">
+        <div class="add-box">
+          <h3>Add Pack by HTTPS URL</h3>
+          <p class="help">Paste a <code>https://.../tabletopcv-pack.json</code> URL served with <code>Access-Control-Allow-Origin: *</code> (e.g. GitHub Pages, Hugging Face, or static object storage).</p>
+          <div class="url-row">
+            <input id="pack-url-input" type="url" class="text-input" placeholder="https://example.com/packs/my-game/tabletopcv-pack.json" autocomplete="off" spellcheck="false" />
+            <button id="inspect-url-btn" type="button" class="btn btn-primary">Inspect Pack</button>
+          </div>
+        </div>
+
+        <div class="add-box">
+          <h3>Load Local Folder</h3>
+          <p class="help">Choose a local folder built with <code>tabletopcv pack build</code> containing <code>tabletopcv-pack.json</code>, <code>catalog.json</code>, and <code>bank.bin</code>. Runs 100% offline.</p>
+          <label class="file-btn">
+            <span>Choose Local Pack Folder</span>
+            <input id="local-folder-input" type="file" webkitdirectory multiple />
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section id="consent-card" class="panel consent-panel" hidden>
+      <div id="consent-body"></div>
+      <div class="consent-actions">
+        <button id="consent-confirm-btn" type="button" class="btn btn-primary">Approve &amp; Install Pack</button>
+        <button id="consent-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="list-header">
+        <h2>Installed Packs</h2>
+        <span id="storage-summary" class="storage-summary">Loading storage...</span>
+      </div>
+      <div id="pack-list" class="pack-list"></div>
+    </section>
+  </div>
+</body>
+</html>

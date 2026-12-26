@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  background: transparent;
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: #f7f4fa;
+  overflow: hidden;
+}
+
+.tooltip-card {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 148px;
+  max-width: 280px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(14, 13, 20, 0.94);
+  border: 1px solid rgba(196, 181, 253, 0.45);
+  box-shadow: 0 8px 24px rgba(8, 7, 12, 0.65);
+}
+
+.tooltip-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #f7f4fa;
+  word-break: break-word;
+}
+
+.tooltip-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: #c4b5fd;
+  letter-spacing: 0.02em;
+}

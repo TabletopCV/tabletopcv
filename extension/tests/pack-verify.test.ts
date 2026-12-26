@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit + hostile-pack tests for pack-verify.ts:
+// H1 (gzip/Content-Length bomb), H2 (redirect SSRF/downgrade + HF HTTPS redirect),
+// H3 (bad SHA-256 / byte mismatch), CORS *, Consent Card origin/matcher diffs, homepage XSS.
+
+import { createHash } from "node:crypto";
+
+import { describe, expect, it } from "vitest";
+
+import {
+  canonicalizePackUrl,
+  diffConsent,
+  downloadRemotePackAssets,
+  preflightRemotePack,
+  remotePackKey,
+  safeHomepageHref,
+} from "../src/pack-verify.js";
+
+function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function makeStreamingResponse(
+  chunks: Uint8Array[],
+  opts: { url: string; status?: number; acao?: string | null; contentLength?: string } = { url: "https://cdn.example.com/file" },
+): Response {
+  const headers = new Headers();
+  if (opts.acao !== null) headers.set("access-control-allow-origin", opts.acao ?? "*");
+  if (opts.contentLength) headers.set("content-length", opts.contentLength);
+  let idx = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (idx < chunks.length) {
+        controller.enqueue(chunks[idx++]!);
+      } else {
+        controller.close();
+      }
+    },
+  });
+  const resp = new Response(body, { status: opts.status ?? 200, headers });
+  Object.defineProperty(resp, "url", { value: opts.url });
+  return resp;
+}
+
+function makeValidRemoteManifest(catBytes: Uint8Array, bankBytes: Uint8Array) {
+  return {
+    schemaVersion: 1,
+    packId: "demo-pack",
+    displayName: "Demo Card Game",
+    shortName: "Demo",
+    version: "1.0.0",
+    cardFormat: "standard",
+    languages: ["en"],
+    catalog: {
+      url: "https://cdn.example.com/packs/demo/catalog.json",
+      sha256: sha256(catBytes),
+      bytes: catBytes.byteLength,
+      cardCount: 1,
+    },
+    banks: [
+      {
+        modelProfile: "universal-v0.20",
+        recognizerId: "universal-dinov2-s-spatial",
+        dim: 4,
+        url: "https://huggingface.co/demo/pack/resolve/main/bank.bin",
+        sha256: sha256(bankBytes),
+        bytes: bankBytes.byteLength,
+        acceptTau: 0.56,
+        acceptDelta: 0.05,
+        rotationRetry: true,
+      },
+    ],
+    art: { mode: "namesOnly" },
+    streamMatchers: {
+      twitchCategories: ["Demo TCG"],
+      youtubeTitlePatterns: ["Demo Deck Profile"],
+    },
+    homepage: "https://example.com/demo",
+    license: "Apache-2.0",
+  };
+}
+
+describe("pack-verify: URL hygiene & remote pack keys", () => {
+  it("canonicalizes HTTPS URLs and rejects http, IP literals, localhost, and .onnx", async () => {
+    const ok = canonicalizePackUrl("https://CDN.Example.COM/packs/a/tabletopcv-pack.json#frag");
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.url).toBe("https://cdn.example.com/packs/a/tabletopcv-pack.json");
+      const key = await remotePackKey(ok.url);
+      expect(key).toMatch(/^url:[0-9a-f]{64}$/);
+    }
+
+    for (const bad of [
+      "http://cdn.example.com/tabletopcv-pack.json",
+      "https://127.0.0.1/tabletopcv-pack.json",
+      "https://[::1]/tabletopcv-pack.json",
+      "https://2130706433/tabletopcv-pack.json",
+      "https://localhost/tabletopcv-pack.json",
+      "https://host.internal/tabletopcv-pack.json",
+      "https://cdn.example.com/model.onnx",
+    ]) {
+      const res = canonicalizePackUrl(bad);
+      expect(res.ok, bad).toBe(false);
+    }
+  });
+
+  it("safeHomepageHref allows only public https: URLs and blocks XSS schemes", () => {
+    expect(safeHomepageHref("https://example.com/game")).toBe("https://example.com/game");
+    expect(safeHomepageHref("javascript:alert(1)")).toBeNull();
+    expect(safeHomepageHref("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(safeHomepageHref("http://example.com/game")).toBeNull();
+    expect(safeHomepageHref("https://127.0.0.1/admin")).toBeNull();
+    expect(safeHomepageHref(null)).toBeNull();
+  });
+});
+
+describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
+  it("H1: aborts gzip/spoofed Content-Length stream bomb immediately on decoded byte overflow", async () => {
+    let pulled = 0;
+    const hugeChunk = new Uint8Array(128 * 1024);
+    const fakeFetch: typeof fetch = async () => {
+      const headers = new Headers({
+        "access-control-allow-origin": "*",
+        "content-length": "512", // spoofed tiny Content-Length
+      });
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          controller.enqueue(hugeChunk);
+        },
+      });
+      const resp = new Response(body, { status: 200, headers });
+      Object.defineProperty(resp, "url", { value: "https://attacker.example.com/tabletopcv-pack.json" });
+      return resp;
+    };
+
+    const res = await preflightRemotePack("https://attacker.example.com/tabletopcv-pack.json", { fetchFn: fakeFetch });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.issues[0]?.code).toBe("BYTE_CAP_EXCEEDED");
+    }
+    // 256 KiB cap: must abort on the 3rd 128 KiB chunk without buffering an unbounded stream.
+    expect(pulled).toBeLessThanOrEqual(4);
+  });
+
+  it("H2: blocks redirect downgrade to http:// or 127.0.0.1 / [::1] / decimal IP", async () => {
+    for (const redirectTarget of [
+      "http://evil.example.com/tabletopcv-pack.json",
+      "https://127.0.0.1/tabletopcv-pack.json",
+      "https://[::1]/tabletopcv-pack.json",
+      "https://2130706433/tabletopcv-pack.json",
+    ]) {
+      const fakeFetch: typeof fetch = async () =>
+        makeStreamingResponse([new TextEncoder().encode("{}")], { url: redirectTarget, acao: "*" });
+      const res = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", { fetchFn: fakeFetch });
+      expect(res.ok, redirectTarget).toBe(false);
+      if (!res.ok) expect(res.issues[0]?.code).toBe("UNSAFE_URL");
+    }
+  });
+
+  it("refuses responses missing Access-Control-Allow-Origin: *", async () => {
+    const fakeFetch: typeof fetch = async () =>
+      makeStreamingResponse([new TextEncoder().encode("{}")], {
+        url: "https://cdn.example.com/tabletopcv-pack.json",
+        acao: "https://other.example.com",
+      });
+    const res = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", { fetchFn: fakeFetch });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.issues[0]?.code).toBe("CORS_MISSING");
+  });
+
+  it("H2+H3: allows HTTPS Hugging Face redirect, surfaces redirected origin, and catches SHA-256 tampering", async () => {
+    const catBytes = new TextEncoder().encode(JSON.stringify({ game: "demo", locale: "en", cards: [{ id: "D-1", name: "Card", art: null }] }));
+    const bankBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const manifest = makeValidRemoteManifest(catBytes, bankBytes);
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+
+    const pre = await preflightRemotePack("https://packs.example.com/demo/tabletopcv-pack.json", {
+      fetchFn: async () =>
+        makeStreamingResponse([manifestBytes], { url: "https://packs.example.com/demo/tabletopcv-pack.json", acao: "*" }),
+    });
+    expect(pre.ok).toBe(true);
+    if (!pre.ok) return;
+    expect(pre.consent.origins).toEqual([
+      "https://cdn.example.com",
+      "https://huggingface.co",
+      "https://packs.example.com",
+    ]);
+
+    // Simulate HF 302 redirect to us.aws.cdn.hf.co on bank.bin: allowed and surfaced in finalOrigins.
+    const dlOk = await downloadRemotePackAssets(pre.manifest, pre.bank, {
+      fetchFn: async (input) => {
+        const u = String(input);
+        if (u.includes("catalog.json")) {
+          return makeStreamingResponse([catBytes], { url: u, acao: "*" });
+        }
+        return makeStreamingResponse([bankBytes], { url: "https://us.aws.cdn.hf.co/lfs/bank.bin", acao: "*" });
+      },
+    });
+    expect(dlOk.ok).toBe(true);
+    if (dlOk.ok) {
+      expect(dlOk.assets.finalOrigins).toContain("https://us.aws.cdn.hf.co");
+    }
+
+    // Tampered bank byte (same length, wrong SHA-256) must fail with BAD_SHA256.
+    const badBank = new Uint8Array([9, 2, 3, 4, 5, 6, 7, 8]);
+    const dlBad = await downloadRemotePackAssets(pre.manifest, pre.bank, {
+      fetchFn: async (input) => {
+        const u = String(input);
+        return makeStreamingResponse([u.includes("catalog.json") ? catBytes : badBank], { url: u, acao: "*" });
+      },
+    });
+    expect(dlBad.ok).toBe(false);
+    if (!dlBad.ok) expect(dlBad.issues[0]?.code).toBe("BAD_SHA256");
+  });
+
+  it("rejects optIn art mode in Mode A v0.1", async () => {
+    const catBytes = new TextEncoder().encode("{}");
+    const bankBytes = new Uint8Array(8);
+    const manifest = { ...makeValidRemoteManifest(catBytes, bankBytes), art: { mode: "optIn" } };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+    const res = await preflightRemotePack("https://packs.example.com/demo/tabletopcv-pack.json", {
+      fetchFn: async () => makeStreamingResponse([manifestBytes], { url: "https://packs.example.com/demo/tabletopcv-pack.json", acao: "*" }),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.issues.some((i) => i.code === "UNSUPPORTED_ART_MODE")).toBe(true);
+  });
+
+  it("diffConsent flags any origin or Twitch matcher change for Consent Card re-prompt", () => {
+    const same = diffConsent(
+      { origins: ["https://a.example.com"], twitchCategories: ["Demo TCG"] },
+      { origins: ["https://A.example.com"], twitchCategories: ["demo tcg"] },
+    );
+    expect(same.changed).toBe(false);
+
+    const addedOrigin = diffConsent(
+      { origins: ["https://a.example.com"], twitchCategories: ["Demo TCG"] },
+      { origins: ["https://a.example.com", "https://b.example.com"], twitchCategories: ["Demo TCG"] },
+    );
+    expect(addedOrigin.changed).toBe(true);
+    expect(addedOrigin.addedOrigins).toEqual(["https://b.example.com"]);
+
+    const addedMatcher = diffConsent(
+      { origins: ["https://a.example.com"], twitchCategories: ["Demo TCG"] },
+      { origins: ["https://a.example.com"], twitchCategories: ["Demo TCG", "Other TCG"] },
+    );
+    expect(addedMatcher.changed).toBe(true);
+    expect(addedMatcher.addedMatchers).toEqual(["Other TCG"]);
+  });
+});

@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Chrome Mode A extension CI (`extension/`).
+# Path-filtered to extension/ and its upstream browser/ & pack-fixture dependencies.
+# PRs and main builds use `--standin` (zero 33 MB weight downloads).
+# Tagging `ext-v*` (or manual workflow_dispatch with store_package=true) fetches the pinned
+# v0.20.0 weights, verifies SHA-256, builds `--store`, and uploads the unsigned store ZIP
+# artifact (never auto-uploads to Chrome Web Store).
+name: Chrome extension (Mode A)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "extension/**"
+      - "browser/**"
+      - "cardvision/release_assets.py"
+      - "tests/fixtures/packs/**"
+      - ".github/workflows/extension.yml"
+    tags:
+      - "ext-v*"
+  pull_request:
+    paths:
+      - "extension/**"
+      - "browser/**"
+      - "cardvision/release_assets.py"
+      - "tests/fixtures/packs/**"
+      - ".github/workflows/extension.yml"
+  workflow_dispatch:
+    inputs:
+      store_package:
+        description: "Fetch pinned v0.20.0 weights and build unsigned CWS store ZIP artifact"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  extension-ci:
+    name: Extension build, tests & lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            browser/package-lock.json
+            extension/package-lock.json
+      - name: Install & build browser runtime
+        working-directory: browser
+        run: |
+          npm ci
+          npm run build
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci
+      - name: Build stand-in unpacked extension
+        working-directory: extension
+        run: npm run build:standin
+      - name: Typecheck and run extension test suite (incl. hostile-pack parity & bundle purity)
+        working-directory: extension
+        run: npm test
+      - name: Lint extension with oxlint
+        working-directory: extension
+        run: npm run lint
+
+  extension-store-package:
+    name: Store package (pinned v0.20.0 weights)
+    needs: extension-ci
+    if: startsWith(github.ref, 'refs/tags/ext-v') || inputs.store_package == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            browser/package-lock.json
+            extension/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - name: Install Python toolkit for real Toy Game pack generation
+        run: |
+          python -m pip install --require-hashes -r requirements-lock.txt
+          python -m pip install --no-deps -e .
+      - name: Build browser runtime
+        working-directory: browser
+        run: |
+          npm ci
+          npm run build
+      - name: Fetch pinned v0.20.0 weights, build store package, and zip
+        working-directory: extension
+        run: |
+          npm ci
+          npm run fetch-weights
+          npm run build:store
+          npm test
+          npm run package
+      - name: Upload unsigned CWS store ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tabletopcv-mode-a-store-zip
+          path: extension/dist-cache/*-store.zip
+          if-no-files-found: error

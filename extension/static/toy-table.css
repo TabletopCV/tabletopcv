@@ -1,0 +1,138 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: #0e0d14;
+  color: #f7f4fa;
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  padding: 24px 20px 48px;
+}
+
+.shell {
+  max-width: 980px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+h1 {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.subtitle {
+  font-size: 13px;
+  color: #a4a0b3;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: #171521;
+  border: 1px solid rgba(247, 244, 250, 0.12);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.status {
+  font-size: 13px;
+  font-weight: 600;
+  color: #c4b5fd;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #c9c4d6;
+  cursor: pointer;
+}
+
+.btn {
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid rgba(196, 181, 253, 0.35);
+  background: #13111c;
+  color: #c4b5fd;
+}
+
+.btn:hover {
+  background: #211d30;
+}
+
+.stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(196, 181, 253, 0.28);
+  background: #0e0d14;
+}
+
+#toy-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.hover-outline {
+  position: absolute;
+  pointer-events: none;
+  border: 2px solid #c4b5fd;
+  border-radius: 6px;
+  box-shadow: 0 0 18px rgba(196, 181, 253, 0.55);
+}
+
+.hover-tooltip {
+  position: absolute;
+  pointer-events: none;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(14, 13, 20, 0.94);
+  border: 1px solid rgba(196, 181, 253, 0.5);
+  box-shadow: 0 8px 24px rgba(8, 7, 12, 0.65);
+  min-width: 160px;
+  max-width: 280px;
+}
+
+.tooltip-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f7f4fa;
+}
+
+.tooltip-sub {
+  font-size: 11px;
+  color: #c4b5fd;
+  margin-top: 3px;
+}

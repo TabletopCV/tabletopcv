@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "WebWorker"],
+    "types": ["@webgpu/types", "node"],
+    "paths": {
+      "@tabletopcv/pack": ["../browser/dist/types/pack.d.ts"],
+      "@tabletopcv/preprocess": ["../browser/dist/types/preprocess.d.ts"],
+      "@tabletopcv/providers": ["../browser/dist/types/providers.d.ts"],
+      "@tabletopcv/release": ["../browser/dist/types/release.d.ts"],
+      "@cardvision/host-content": ["../browser/dist/host-content.d.ts"],
+      "@cardvision/host-compute": ["../browser/dist/host-compute.d.ts"],
+      "@cardvision/host-settings": ["../browser/dist/host-settings.d.ts"]
+    }
+  },
+  "include": ["src", "tests"]
+}
