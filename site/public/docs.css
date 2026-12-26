@@ -373,6 +373,10 @@
   margin: 18px 0 20px;
 }
 
+.docs-article .code-block pre {
+  padding-inline-end: 58px;
+}
+
 /* ---- Responsive tables --------------------------------------------------- */
 .docs-table-wrap {
   margin: 20px 0 24px;
@@ -869,6 +873,9 @@
   }
   .docs-shell {
     width: calc(100% - 28px);
+  }
+  .docs-article .code-block pre {
+    padding-inline-end: 58px;
   }
   .docs-pager {
     grid-template-columns: minmax(0, 1fr);

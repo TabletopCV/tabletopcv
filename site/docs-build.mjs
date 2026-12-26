@@ -115,6 +115,7 @@ function stripInlineMarkdown(text) {
   return decodeHtmlEntities(
     String(text)
       .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/<(https?:\/\/[^>]+)>/gi, "$1")
       .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
       .replace(/`([^`]*)`/g, "$1")
       .replace(/<[^>]+>/g, "")
@@ -143,6 +144,7 @@ function extractSearchText(markdown) {
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/```mermaid[\s\S]*?```/g, " ")
     .replace(/```[\s\S]*?```/g, " ")
+    .replace(/<(https?:\/\/[^>]+)>/gi, "$1")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/<[^>]+>/g, " ")
     .replace(/[`*_~#|]/g, " ")
@@ -173,6 +175,40 @@ export function renderMermaidClean(renderMermaidSVG, source, diagramIndex) {
     svg = svg.replace(new RegExp(`url\\(#${escapedId}\\)`, "g"), `url(#${prefix}${id})`);
     svg = svg.replace(new RegExp(`href="#${escapedId}"`, "g"), `href="#${prefix}${id}"`);
   }
+  // Expand viewBox with horizontal breathing room (at least 24px per side, and wider if any
+  // left-aligned sequence note extends past the computed diagram width) to prevent edge clipping.
+  const vbMatch = svg.match(/\bviewBox="(-?[\d.]+)\s+(-?[\d.]+)\s+([\d.]+)\s+([\d.]+)"/);
+  if (vbMatch) {
+    const vbX = Number(vbMatch[1]);
+    const vbY = Number(vbMatch[2]);
+    const vbW = Number(vbMatch[3]);
+    const vbH = Number(vbMatch[4]);
+    let maxRight = vbX + vbW;
+    for (const m of svg.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text>/g)) {
+      const attrs = m[1];
+      const xMatch = attrs.match(/\bx="(-?[\d.]+)"/);
+      if (!xMatch) continue;
+      const x = Number(xMatch[1]);
+      const fontSize = Number(attrs.match(/\bfont-size="([\d.]+)"/)?.[1] ?? 13);
+      const anchor = attrs.match(/\btext-anchor="([^"]+)"/)?.[1] ?? "start";
+      const lines = m[2]
+        .replace(/<\/tspan>/gi, "\n")
+        .replace(/<[^>]+>/g, "")
+        .split("\n")
+        .map((s) => decodeHtmlEntities(s).trim())
+        .filter(Boolean);
+      const longest = lines.reduce((acc, s) => Math.max(acc, s.length), 0);
+      const estW = longest * fontSize * 0.62;
+      const right = anchor === "end" ? x : anchor === "middle" ? x + estW / 2 : x + estW;
+      if (right > maxRight) maxRight = right;
+    }
+    const padX = 24;
+    const newX = vbX - padX;
+    const newW = Math.ceil(Math.max(vbW + padX * 2, maxRight - newX + padX));
+    svg = svg.replace(vbMatch[0], `viewBox="${newX} ${vbY} ${newW} ${vbH}"`);
+    svg = svg.replace(/\bwidth="[\d.]+"/, `width="${newW}"`);
+  }
+
   svg = svg.replace("<svg ", `<svg class="mmd-svg" role="img" aria-label="Architecture diagram ${diagramIndex + 1}" `);
 
   if (/<style[\s>]/i.test(svg) || /\sstyle=/i.test(svg)) {

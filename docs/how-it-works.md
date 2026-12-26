@@ -56,9 +56,9 @@ flowchart TD
     SUP1 -- "face" --> WARP["Projective homography warp<br/>(dinov2_224)"]
     WARP --> REC["Dual-output DINOv2-S (int8w):<br/>384-d global + 16x16 spatial tokens"]
     REC --> BANK["bank.bin: best match<br/>and identity margin"]
+    BANK --> ACC{"Accept rule:<br/>tau and delta"}
     BANK -.-> SPAT["spatial.bin v2 (zero OpenCV):<br/>occlusion-aware patch verification"]
     SPAT -.-> ACC
-    BANK --> ACC{"Accept rule:<br/>tau and delta"}
     ACC -- "Upright look<br/>not accepted" --> ROT["Rotation retry:<br/>three quarter turns"]
     ROT --> REC
     ACC --> SUP2["Suppression among boxes<br/>that reach tau: overlap 0.3"]

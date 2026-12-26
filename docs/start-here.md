@@ -59,7 +59,6 @@ flowchart TD
     end
     D --> E{"Names show?"}
     E -- "Yes" --> EXT["Extension: a browser<br/>extension viewers install"]
-    E -- "No, go on" --> F
     subgraph T1["Tier 1: Train"]
         F["Generate training scenes"] --> H["Hold recordings out by a seeded<br/>shuffle (a fixed random split)"]
         H --> L["Label a sitting (one labeling<br/>session) of 10 to 15 frames"]
@@ -69,12 +68,13 @@ flowchart TD
         DV -- "A sitting no longer helps" --> R["Build a bank and<br/>pin a release"]
         RULES["Rules for a sitting:<br/>many recordings and setups,<br/>1 to 3 frames per video"] -.- L
     end
+    E -- "No, go on" --> F
     R --> EXT
-    R --> M1
     subgraph T2["Tier 2: Measure"]
         M1["Label a test set from<br/>recordings never used"] --> M2["Choose the accept rule<br/>before scoring"]
         M2 --> M3["Score the test set once"]
     end
+    R --> M1
 ```
 
 **How to read it.** Boxes are steps, the diamond a decision, a dashed line a note.

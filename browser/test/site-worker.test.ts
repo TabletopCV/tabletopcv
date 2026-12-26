@@ -426,6 +426,18 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(searchIndex.some((e) => e.slug === "cws-reviewer-notes" || e.slug === "overview")).toBe(false);
     expect(searchIndex.some((e) => e.slug === "pack-spec" && e.url === "/docs/pack-spec/")).toBe(true);
     expect(searchIndex.every((e) => e.title.length > 0 && e.section.length > 0 && e.text.length > 20)).toBe(true);
+    // Angle-bracket autolinks (<https://...>) must remain visible in summaries & search text (never stripped as HTML tags).
+    const refEntry = searchIndex.find((e) => e.slug === "reference");
+    expect(refEntry?.summary).toContain("https://tabletop.cv/docs/");
+    expect(refEntry?.summary).toContain("https://tabletop.cv/packs/");
+    expect(refEntry?.summary).not.toContain("at  and");
+
+    const howItWorksHtml = readFileSync(join(out, "docs", "how-it-works", "index.html"), "utf-8");
+    expect(howItWorksHtml).toContain("Accept rule:");
+    expect(howItWorksHtml).not.toContain(">ACC<");
+    const startHereHtml = readFileSync(join(out, "docs", "start-here", "index.html"), "utf-8");
+    expect(startHereHtml).not.toContain(">M1<");
+    expect(startHereHtml).not.toContain(">F<");
 
     const docsHtmlFiles = built.files.filter((f) => f.rel.startsWith("docs/") && f.rel.endsWith(".html"));
     expect(docsHtmlFiles.length).toBe(32); // /docs/index.html + 30 sidebar pages + unlisted /docs/overview/
@@ -440,7 +452,11 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       const title = docHtml.match(/<title>(.*?)<\/title>/)?.[1] ?? "";
       expect(title, `${file.rel} title must not contain em dash`).not.toContain("—");
       expect(docHtml, `${file.rel} header must highlight /docs/`).toContain('<a href="/docs/" aria-current="page">Docs</a>');
-      totalRenderedMermaid += (docHtml.match(/class="mmd-svg"/g) ?? []).length;
+      const mmdMatches = docHtml.match(/class="mmd-svg"/g) ?? [];
+      totalRenderedMermaid += mmdMatches.length;
+      if (mmdMatches.length > 0) {
+        expect(docHtml, `${file.rel} Mermaid viewBox must include horizontal breathing room`).toContain('viewBox="-24 ');
+      }
 
       const ids = Array.from(docHtml.matchAll(/\sid="([^"]+)"/g), (m) => m[1]!);
       expect(new Set(ids).size, `${file.rel} has duplicate HTML IDs`).toBe(ids.length);
