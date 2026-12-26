@@ -476,6 +476,8 @@ h1 {
   top: 14px;
   z-index: 4;
   display: flex;
+  flex-wrap: wrap;
+  max-width: calc(100% - 28px);
   gap: 2px;
   padding: 3px;
   border-radius: 11px;
@@ -981,7 +983,6 @@ h2 {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 28px;
-  border-bottom: 1px solid var(--border-subtle);
 }
 
 .tablist [role="tab"] {
@@ -1541,12 +1542,17 @@ h2 {
   }
   .switch {
     position: static;
+    flex-wrap: wrap;
+    max-width: 100%;
+    gap: 4px;
+    padding: 4px;
     margin-bottom: 10px;
     background: var(--stage);
   }
   .switch button {
-    flex: 1;
-    padding: 6px 6px;
+    flex: 1 1 auto;
+    min-block-size: 32px;
+    padding: 6px 10px;
     font-size: 0.78125rem;
   }
   .frame {

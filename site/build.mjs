@@ -6,7 +6,7 @@
 //   /fonts/*      — Self-hosted Latin variable .woff2 fonts (Bricolage Grotesque, Inter, Martian Mono)
 //   /demo/        — Hosted dual-tier WebGPU/WASM hover demo (One Piece first, Local, Toy practice)
 //   /inspect/     — Hosted Vision Debug Inspector (4-corner quads, hands, BoardGraph, local spatial)
-//   /media/*      — Optional deploy-time real match stills, card art thumbs, and 0:54 Hero Reel (--media)
+//   /media/*      — Optional deploy-time real match stills, card art thumbs, and 0:35 Hero Reel (--media)
 //   /lib/         — Shared ONNX Runtime Web JS loader (and <=25 MiB binaries)
 //   /_chunks/     — <14 MiB chunks + manifest for >25 MiB `ort-wasm-simd-threaded.jsep.wasm`
 //                   streamed as a single byte-identical `application/wasm` response by `worker/index.ts`
@@ -74,8 +74,7 @@ function darkBrandHeader(activeRoute, repoUrl) {
       <a href="/demo/"${demoCurrent}>Demo</a>
       <a href="/packs/">Packs</a>
       <a href="/inspect/"${inspectCurrent}>Inspector</a>
-      <a class="tcv-wide" href="${repoUrl}#documentation" rel="noopener noreferrer">Docs</a>
-      <a href="${repoUrl}" rel="noopener noreferrer">GitHub</a>
+      <a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
     </nav>
   </div>
 </header>`;
@@ -353,7 +352,7 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
 
   // Unify /demo/index.html on the shared brand header, self-hosted fonts, and favicon.
   let demoHtml = readFileSync(join(demoDir, "index.html"), "utf-8");
-  demoHtml = replaceOnce(demoHtml, "<title>Card recognition demo</title>", "<title>Live demo — TabletopCV</title>", "demo/index.html");
+  demoHtml = replaceOnce(demoHtml, "<title>Card recognition demo</title>", "<title>Live demo | TabletopCV</title>", "demo/index.html");
   demoHtml = replaceOnce(
     demoHtml,
     "style-src 'self'; base-uri 'none'",
@@ -417,7 +416,7 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
   inspectHtml = replaceOnce(
     inspectHtml,
     "<title>Vision Debug Inspector — CardVision</title>",
-    `<meta name="tabletopcv-inspect-presets" content="${escapeAttr(JSON.stringify(inspectPresets))}">\n<title>Vision Debug Inspector — TabletopCV</title>`,
+    `<meta name="tabletopcv-inspect-presets" content="${escapeAttr(JSON.stringify(inspectPresets))}">\n<title>Vision Debug Inspector | TabletopCV</title>`,
     "inspect/index.html",
   );
   inspectHtml = replaceOnce(
@@ -435,7 +434,7 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
   inspectHtml = replaceOnce(
     inspectHtml,
     "Inspect raw detector boxes, exact ONNX input crops, Top-5 bank matches, allowlist boost deltas, spatial patch scores, and explicit rejection reasons. Local developer tool only.",
-    "Inspect 4-corner card quads, hand occlusion boxes, persistent board tracks, rectified crops, and Top-5 bank matches. Runs 100% in your browser — nothing is uploaded.",
+    "Inspect 4-corner card quads, hand occlusion boxes, persistent board tracks, rectified crops, and Top-5 bank matches. Runs 100% in your browser. Nothing is uploaded.",
     "inspect/index.html",
   );
   inspectHtml = replaceOnce(

@@ -2,7 +2,7 @@
 // TabletopCV landing page interactions:
 //  1. Color-scheme toggle (system default + explicit light/dark override synced across tabs).
 //  2. Interactive tabletop hero stage (both deploy-time real frames from /media/manifest.json
-//     and open-source placeholder fallback, plus optional 0:54 reel toggle).
+//     and open-source placeholder fallback, plus optional 0:35 reel toggle).
 //  3. Opt-in community showcase rendering (populated once authors opt in).
 //  4. Accessible tabs (selection follows focus, arrow/Home/End fallback where focusgroup is
 //     unsupported, and beforematch sync for hidden="until-found").
@@ -298,8 +298,12 @@ function initRealMediaStage(manifest) {
     }
 
     // 2. Detected card quads (2.2x dark casing, semantic state stroke, 2.2x top edge, 4 corner dots, white outer selection ring).
+    // Tag pills are collected into a top `<g class="stage-tags">` layer appended after all card
+    // polygons so later card borders never overlap earlier card tag pills.
     const cardRings = [];
     const hitButtons = [];
+    const tagsLayer = svgEl("g", { class: "stage-tags" });
+    const pendingTagFits = [];
 
     cards.forEach((card, idx) => {
       if (!Array.isArray(card?.quad) || card.quad.length !== 4) return;
@@ -340,7 +344,6 @@ function initRealMediaStage(manifest) {
       g.append(ring);
       cardRings.push(ring);
 
-      let tagInfo = null;
       if (card.showTag) {
         const minX = Math.min(...pts.map((p) => p[0]));
         const minY = Math.min(...pts.map((p) => p[1]));
@@ -355,27 +358,11 @@ function initRealMediaStage(manifest) {
         text.textContent = label;
         inner.append(rect, text);
         tag.append(inner);
-        g.append(tag);
-        tagInfo = { tag, rect, text, minX, ty, labelLen: label.length };
+        tagsLayer.append(tag);
+        pendingTagFits.push({ tag, rect, text, minX, ty, labelLen: label.length });
       }
 
       dynamicGroup.append(g);
-
-      // Fit tag pill width to measured glyph length (and keep safe Martian Mono floor pre-font-load).
-      const fitTag = () => {
-        if (!tagInfo || typeof tagInfo.text.getComputedTextLength !== "function") return;
-        const measured = tagInfo.text.getComputedTextLength();
-        if (measured > 0) {
-          const exactW = Math.max(Math.ceil(measured + 28), Math.ceil(tagInfo.labelLen * 14.8 + 34));
-          tagInfo.rect.setAttribute("width", String(exactW));
-          const exactTx = Math.max(16, Math.min(tagInfo.minX, W - exactW - 16));
-          tagInfo.tag.setAttribute("transform", `translate(${exactTx.toFixed(1)} ${tagInfo.ty.toFixed(1)})`);
-        }
-      };
-      fitTag();
-      if (document.fonts && typeof document.fonts.ready?.then === "function") {
-        void document.fonts.ready.then(fitTag);
-      }
 
       // Accessible bounding hit button over this card.
       const xs = card.quad.map((p) => p[0]);
@@ -399,6 +386,27 @@ function initRealMediaStage(manifest) {
       hitsEl.append(btn);
       hitButtons.push(btn);
     });
+
+    // Append tag layer last so every #N pill stays above every card polygon and corner dot.
+    dynamicGroup.append(tagsLayer);
+
+    // Fit tag pill widths to measured glyph length (and keep safe Martian Mono floor pre-font-load).
+    const fitAllTags = () => {
+      for (const tagInfo of pendingTagFits) {
+        if (typeof tagInfo.text.getComputedTextLength !== "function") continue;
+        const measured = tagInfo.text.getComputedTextLength();
+        if (measured > 0) {
+          const exactW = Math.max(Math.ceil(measured + 28), Math.ceil(tagInfo.labelLen * 14.8 + 34));
+          tagInfo.rect.setAttribute("width", String(exactW));
+          const exactTx = Math.max(16, Math.min(tagInfo.minX, W - exactW - 16));
+          tagInfo.tag.setAttribute("transform", `translate(${exactTx.toFixed(1)} ${tagInfo.ty.toFixed(1)})`);
+        }
+      }
+    };
+    fitAllTags();
+    if (document.fonts && typeof document.fonts.ready?.then === "function") {
+      void document.fonts.ready.then(fitAllTags);
+    }
 
     function selectRealCard(idx) {
       const card = cards[idx];
@@ -639,6 +647,7 @@ function initCommunityShowcase() {
     const li = document.createElement("li");
     const link = document.createElement("a");
     link.href = parsedUrl.href;
+    link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.textContent = project.name;
     li.append(link);

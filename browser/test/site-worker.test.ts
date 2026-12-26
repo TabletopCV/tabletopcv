@@ -210,10 +210,15 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       '<h1 id="hero-title">Open card vision for <span class="lockon">any TCG.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>',
     );
 
-    // Zero inline style/script attributes (keeps strict CSP clean) and no spaced percent signs.
+    // Zero inline style/script attributes (keeps strict CSP clean), no spaced percent signs, and zero em dashes.
     expect(html).not.toMatch(/\sstyle="/i);
     expect(html).not.toMatch(/\sonclick="/i);
     expect(html).not.toMatch(/\d\s+%/);
+    expect(html).not.toContain("—");
+    expect(html).not.toContain("#documentation");
+    expect(html).not.toContain('class="meta"');
+    expect(html).toContain("Play 0:35 reel");
+    expect(html).not.toContain("0:54");
 
     // Zero banned AI-slop hype words, ML jargon, or retired lime green.
     const lower = html.toLowerCase();
@@ -246,6 +251,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).not.toMatch(/\sstyle="/i);
     expect(packsHtml).not.toMatch(/\sonclick="/i);
     expect(packsHtml).not.toMatch(/\d\s+%/);
+    expect(packsHtml).not.toContain("—");
+    expect(packsHtml).not.toContain("#documentation");
+    expect(packsHtml).not.toContain('class="meta"');
     const packsLower = packsHtml.toLowerCase();
     for (const banned of ["supercharge", "revolutionize", "seamless", "game-changer", "cvspat", "sutherland", "#c4f042", "#7c3aed"]) {
       expect(packsLower, `/packs/ banned term ${banned}`).not.toContain(banned);
@@ -260,6 +268,31 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain("Toy Game");
     expect(packsHtml).toContain(supportEmail);
     expect(packsHtml).toContain('command="--copy"');
+
+    // Every external https:// anchor opens in a new tab with noopener noreferrer; internal and mailto links stay in the same tab.
+    for (const [label, doc] of [["/", html], ["/packs/", packsHtml]] as const) {
+      const anchors = Array.from(doc.matchAll(/<a\s+[^>]*>/g), (m) => m[0]);
+      const external = anchors.filter((tag) => /href="https:\/\//.test(tag));
+      expect(external.length, `${label} external links`).toBeGreaterThan(0);
+      for (const tag of external) {
+        expect(tag, `${label} external anchor missing target=_blank: ${tag}`).toContain('target="_blank"');
+        expect(tag, `${label} external anchor missing noopener noreferrer: ${tag}`).toContain('rel="noopener noreferrer"');
+      }
+      for (const tag of anchors.filter((t) => !/href="https:\/\//.test(t))) {
+        expect(tag, `${label} same-site/mailto anchor should not open a new tab: ${tag}`).not.toContain('target="_blank"');
+      }
+    }
+
+    // Top-layer SVG tag group, external target on community showcase links, and clean tablist border removal.
+    const siteJs = readFileSync(join(publicDir, "site.js"), "utf-8");
+    expect(siteJs).toContain('class: "stage-tags"');
+    expect(siteJs).toContain("dynamicGroup.append(tagsLayer)");
+    expect(siteJs).toContain('link.target = "_blank"');
+    expect(siteJs).not.toContain("0:54");
+
+    const siteCss = readFileSync(join(publicDir, "site.css"), "utf-8");
+    const tablistBlock = siteCss.match(/\.tablist\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(tablistBlock).not.toContain("border-bottom");
   });
 
   it("matches live Cloudflare Worker configuration in site/wrangler.jsonc", () => {
@@ -332,7 +365,16 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     ) as Array<{ id: string }>;
     expect(gamesList.map((g) => g.id)).toEqual(["one-piece", "local", "toy"]);
     expect(demoHtml).toContain("tcv-header--dark");
+    expect(demoHtml).toContain("<title>Live demo | TabletopCV</title>");
     expect(demoHtml).toContain("font-src 'self'");
+    expect(demoHtml).not.toContain("#documentation");
+    expect(demoHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
+
+    const inspectHtml = readFileSync(join(out, "inspect", "index.html"), "utf-8");
+    expect(inspectHtml).toContain("<title>Vision Debug Inspector | TabletopCV</title>");
+    expect(inspectHtml).toContain("Runs 100% in your browser. Nothing is uploaded.");
+    expect(inspectHtml).not.toContain("#documentation");
+    expect(inspectHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
 
     // Verify chunked JSEP WASM reassembles byte-for-byte identically to onnxruntime-web's real file.
     const ortDist = dirname(createRequire(join(browserRoot, "package.json")).resolve("onnxruntime-web"));
@@ -354,41 +396,48 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const out = join(work, "dist-media");
     writeSyntheticToy(toy);
 
-    mkdirSync(join(mediaDir, "games", "riftbound", "thumbs"), { recursive: true });
+    const fiveGames = [
+      { id: "riftbound", label: "Riftbound", cardId: "OGN-251", name: "Jinx, Loose Cannon" },
+      { id: "onepiece", label: "One Piece", cardId: "OP01-025", name: "Roronoa Zoro" },
+      { id: "yugioh", label: "Yu-Gi-Oh!", cardId: "LOB-005", name: "Dark Magician" },
+      { id: "pokemon", label: "Pokémon", cardId: "PAL-063", name: "Pikachu ex" },
+      { id: "vanguard", label: "Vanguard", cardId: "DZ-BT01-001", name: "Varga Dragres" },
+    ];
+    for (const g of fiveGames) {
+      mkdirSync(join(mediaDir, "games", g.id, "thumbs"), { recursive: true });
+      writeFileSync(join(mediaDir, "games", g.id, "still.webp"), Buffer.from(`webp-still-${g.id}`));
+      writeFileSync(join(mediaDir, "games", g.id, "thumbs", `${g.cardId}.webp`), Buffer.from(`webp-thumb-${g.id}`));
+    }
     writeFileSync(join(mediaDir, "reel-web.mp4"), Buffer.from("mp4-demo"));
     writeFileSync(join(mediaDir, "reel-poster.webp"), Buffer.from("webp-poster"));
-    writeFileSync(join(mediaDir, "games", "riftbound", "still.webp"), Buffer.from("webp-still"));
-    writeFileSync(join(mediaDir, "games", "riftbound", "thumbs", "OGN-251.webp"), Buffer.from("webp-thumb"));
     writeFileSync(
       join(mediaDir, "manifest.json"),
       JSON.stringify({
         reel: "reel-web.mp4",
         reelPoster: "reel-poster.webp",
         defaultGame: "riftbound",
-        games: [
-          {
-            id: "riftbound",
-            label: "Riftbound",
-            still: "games/riftbound/still.webp",
-            width: 1920,
-            height: 1080,
-            defaultCard: 0,
-            hands: [{ quad: [[0.4, 0.5], [0.5, 0.5], [0.55, 0.9], [0.42, 0.9]] }],
-            cards: [
-              {
-                index: 1,
-                name: "Jinx, Loose Cannon",
-                cardId: "OGN-251",
-                state: "locked",
-                angleDeg: 0,
-                stateLabel: "Locked",
-                thumb: "games/riftbound/thumbs/OGN-251.webp",
-                quad: [[0.1, 0.2], [0.25, 0.2], [0.25, 0.55], [0.1, 0.55]],
-                showTag: true,
-              },
-            ],
-          },
-        ],
+        games: fiveGames.map((g, i) => ({
+          id: g.id,
+          label: g.label,
+          still: `games/${g.id}/still.webp`,
+          width: 1920,
+          height: 1080,
+          defaultCard: 0,
+          hands: i === 0 ? [{ quad: [[0.4, 0.5], [0.5, 0.5], [0.55, 0.9], [0.42, 0.9]] }] : [],
+          cards: [
+            {
+              index: 1,
+              name: g.name,
+              cardId: g.cardId,
+              state: "locked",
+              angleDeg: 0,
+              stateLabel: "Locked",
+              thumb: `games/${g.id}/thumbs/${g.cardId}.webp`,
+              quad: [[0.1, 0.2], [0.25, 0.2], [0.25, 0.55], [0.1, 0.55]],
+              showTag: true,
+            },
+          ],
+        })),
       }),
     );
 
@@ -398,8 +447,10 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     expect(existsSync(join(out, "media", "manifest.json"))).toBe(true);
     expect(existsSync(join(out, "media", "reel-web.mp4"))).toBe(true);
-    expect(existsSync(join(out, "media", "games", "riftbound", "still.webp"))).toBe(true);
-    expect(existsSync(join(out, "media", "games", "riftbound", "thumbs", "OGN-251.webp"))).toBe(true);
+    for (const g of fiveGames) {
+      expect(existsSync(join(out, "media", "games", g.id, "still.webp"))).toBe(true);
+      expect(existsSync(join(out, "media", "games", g.id, "thumbs", `${g.cardId}.webp`))).toBe(true);
+    }
 
     const html = readFileSync(join(out, "index.html"), "utf-8");
     expect(html).toContain('<meta name="tabletopcv-media" content="/media/manifest.json">');
@@ -410,10 +461,12 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     const manifestOut = JSON.parse(readFileSync(join(out, "media", "manifest.json"), "utf-8")) as {
       reel: string;
-      games: Array<{ still: string; cards: Array<{ thumb: string }> }>;
+      games: Array<{ id: string; still: string; cards: Array<{ thumb: string }> }>;
     };
     expect(manifestOut.reel).toBe("/media/reel-web.mp4");
+    expect(manifestOut.games.map((g) => g.id)).toEqual(["riftbound", "onepiece", "yugioh", "pokemon", "vanguard"]);
     expect(manifestOut.games[0]!.still).toBe("/media/games/riftbound/still.webp");
     expect(manifestOut.games[0]!.cards[0]!.thumb).toBe("/media/games/riftbound/thumbs/OGN-251.webp");
+    expect(manifestOut.games[4]!.still).toBe("/media/games/vanguard/still.webp");
   }, 30_000);
 });

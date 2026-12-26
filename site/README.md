@@ -20,7 +20,7 @@ python tests/test_browser_fixtures.py --demo /tmp/tabletopcv-toy
 node site/build.mjs --toy /tmp/tabletopcv-toy
 ```
 
-To bundle deploy-time real match stills, card thumbnails, and the `0:54` Hero Reel (kept outside git):
+To bundle deploy-time real match stills, card thumbnails, and the `0:35` Hero Reel (kept outside git):
 
 ```bash
 node site/build.mjs --toy /tmp/tabletopcv-toy --media "/path/to/media-dir"

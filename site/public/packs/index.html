@@ -6,17 +6,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <script src="/theme-init.js"></script>
-  <title>Game Packs — TabletopCV</title>
+  <title>Game Packs | TabletopCV</title>
   <meta name="description" content="Portable tabletopcv-pack.json v1 manifests load any TCG catalog, reference bank, and spatial index onto TabletopCV's shared universal models with verified hashes and strict byte caps.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://tabletop.cv/packs/">
-  <meta property="og:title" content="Game Packs — TabletopCV">
+  <meta property="og:title" content="Game Packs | TabletopCV">
   <meta property="og:description" content="Portable tabletopcv-pack.json v1 manifests load any TCG catalog, reference bank, and spatial index onto TabletopCV's shared universal models.">
   <meta property="og:image" content="https://tabletop.cv/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Game Packs — TabletopCV">
+  <meta name="twitter:title" content="Game Packs | TabletopCV">
   <meta name="twitter:description" content="Portable tabletopcv-pack.json v1 manifests load any TCG catalog, reference bank, and spatial index onto TabletopCV's shared universal models.">
   <meta name="twitter:image" content="https://tabletop.cv/og-image.png">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -45,8 +45,7 @@
         <a href="/demo/">Demo</a>
         <a href="/packs/" aria-current="page">Packs</a>
         <a class="tcv-wide" href="/inspect/">Inspector</a>
-        <a class="tcv-wide" href="https://github.com/ryangswe/tabletopcv#documentation" rel="noopener noreferrer">Docs</a>
-        <a href="https://github.com/ryangswe/tabletopcv" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ryangswe/tabletopcv" target="_blank" rel="noopener noreferrer">GitHub</a>
         <button type="button" class="tcv-theme-toggle" id="theme-toggle">
           <span class="theme-opt-dark">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
@@ -68,12 +67,11 @@
         <p class="lead">
           One flat <code>tabletopcv-pack.json</code> manifest loads a game's card catalog,
           reference embedding bank, and optional spatial index onto TabletopCV's shared universal
-          models — zero custom weights, verified before download.
+          models. Zero custom weights, verified before download.
         </p>
         <div class="actions">
           <a class="btn primary" href="#build">Build a pack</a>
-          <a class="btn" href="https://github.com/ryangswe/tabletopcv/blob/main/docs/pack-spec.md" rel="noopener noreferrer">Read Pack v1 spec</a>
-          <span class="meta">Schema v1 · Names-only default · SHA-256 &amp; byte-cap verified</span>
+          <a class="btn" href="https://github.com/ryangswe/tabletopcv/blob/main/docs/pack-spec.md" target="_blank" rel="noopener noreferrer">Read Pack v1 spec</a>
         </div>
       </div>
     </section>
@@ -108,7 +106,7 @@
             </div>
             <footer class="pack-actions">
               <a class="btn primary" href="/demo/">Open in live demo</a>
-              <a class="btn" href="https://github.com/ryangswe/tabletopcv/blob/main/docs/quickstart.md" rel="noopener noreferrer">Run locally</a>
+              <a class="btn" href="https://github.com/ryangswe/tabletopcv/blob/main/docs/quickstart.md" target="_blank" rel="noopener noreferrer">Run locally</a>
             </footer>
           </article>
 
@@ -132,7 +130,7 @@
               </dl>
             </div>
             <footer class="pack-actions">
-              <a class="btn primary" href="https://github.com/ryangswe/tabletopcv/issues" rel="noopener noreferrer">Submit on GitHub</a>
+              <a class="btn primary" href="https://github.com/ryangswe/tabletopcv/issues" target="_blank" rel="noopener noreferrer">Submit on GitHub</a>
               <a class="btn" href="mailto:support@tabletop.cv">support@tabletop.cv</a>
             </footer>
           </article>
@@ -199,16 +197,16 @@ tabletopcv pack verify https://cdn.example.com/packs/my-game/tabletopcv-pack.jso
 
           <div class="starter-links">
             <span class="starter-label">Pack v1 docs:</span>
-            <a href="https://github.com/ryangswe/tabletopcv/blob/main/docs/pack-spec.md" rel="noopener noreferrer">Pack v1 specification</a>
-            <a href="https://github.com/ryangswe/tabletopcv/blob/main/cardvision/pack/pack_schema.json" rel="noopener noreferrer">JSON Schema (Draft 2020-12)</a>
-            <a href="https://github.com/ryangswe/tabletopcv/blob/main/docs/your-game.md" rel="noopener noreferrer">Your game in three lines</a>
-            <a href="https://www.npmjs.com/package/@tabletopcv/core" rel="noopener noreferrer">@tabletopcv/core validators</a>
+            <a href="https://github.com/ryangswe/tabletopcv/blob/main/docs/pack-spec.md" target="_blank" rel="noopener noreferrer">Pack v1 specification</a>
+            <a href="https://github.com/ryangswe/tabletopcv/blob/main/cardvision/pack/pack_schema.json" target="_blank" rel="noopener noreferrer">JSON Schema (Draft 2020-12)</a>
+            <a href="https://github.com/ryangswe/tabletopcv/blob/main/docs/your-game.md" target="_blank" rel="noopener noreferrer">Your game in three lines</a>
+            <a href="https://www.npmjs.com/package/@tabletopcv/core" target="_blank" rel="noopener noreferrer">@tabletopcv/core validators</a>
           </div>
         </div>
 
         <dl class="pack-guarantees" aria-label="Pack v1 safety guarantees">
           <div>
-            <dt>Data only — zero model weights</dt>
+            <dt>Data only, zero model weights</dt>
             <dd>Packs hold catalogs, embedding banks, and optional spatial indexes. Executable files and <code>.onnx</code> assets are rejected automatically.</dd>
           </div>
           <div>
@@ -232,9 +230,9 @@ tabletopcv pack verify https://cdn.example.com/packs/my-game/tabletopcv-pack.jso
     <div class="wrap footer-row">
       <nav class="footer-links" aria-label="Footer">
         <a href="/packs/">Packs</a>
-        <a href="https://github.com/ryangswe/tabletopcv" rel="noopener noreferrer">GitHub</a>
-        <a href="https://pypi.org/project/tabletopcv/" rel="noopener noreferrer">PyPI (v0.22.0)</a>
-        <a href="https://www.npmjs.com/package/@tabletopcv/core" rel="noopener noreferrer">npm (@tabletopcv/core)</a>
+        <a href="https://github.com/ryangswe/tabletopcv" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://pypi.org/project/tabletopcv/" target="_blank" rel="noopener noreferrer">PyPI (v0.22.0)</a>
+        <a href="https://www.npmjs.com/package/@tabletopcv/core" target="_blank" rel="noopener noreferrer">npm (@tabletopcv/core)</a>
         <a href="/notices.txt">Third-party notices</a>
         <a href="mailto:support@tabletop.cv">support@tabletop.cv</a>
       </nav>
