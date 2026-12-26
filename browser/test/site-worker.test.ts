@@ -235,7 +235,8 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).toContain('href="/packs/"');
     expect(html).toContain('href="/inspect/"');
     expect(html).toContain('href="/notices.txt"');
-    expect(html).toContain("support@tabletop.cv");
+    const supportEmail = "support@tabletop.cv";
+    expect(html).toContain(supportEmail);
     expect(html).not.toContain("hello@");
     expect(html).toContain('id="community-projects"');
 
@@ -257,7 +258,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain("tabletopcv pack build");
     expect(packsHtml).toContain("tabletopcv pack verify");
     expect(packsHtml).toContain("Toy Game");
-    expect(packsHtml).toContain("support@tabletop.cv");
+    expect(packsHtml).toContain(supportEmail);
     expect(packsHtml).toContain('command="--copy"');
   });
 
