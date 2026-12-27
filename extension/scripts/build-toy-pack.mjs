@@ -285,7 +285,7 @@ n_classes, n_quad = det_classes(det_n_info)
 # Generate synthetic Toy Game images & catalog in temp work dir (never in repo).
 sys.path.insert(0, str(repo_root / "tests"))
 import toy_game
-catalog_path, art_dir = toy_game.write_toy_game(work / "toy-src")
+catalog_path, art_dir = toy_game.write_toy_game(work / "toy-src", style="tcg")
 
 bank_json = work / "bank.json"
 subprocess.run([sys.executable, "-m", "cardvision", "build-bank",

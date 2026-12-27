@@ -47,6 +47,29 @@ def test_the_script_writes_the_game(tmp_path):
     assert subprocess.run([sys.executable, str(script)], capture_output=True).returncode != 0
 
 
+def test_tcg_style_writes_twenty_distinct_deterministic_cards(tmp_path):
+    """TCG style writes 20 deterministic portrait/landscape faces distinct from simple style."""
+    first_cat, first_art = toy_game.write_toy_game(tmp_path / "tcg1", style="tcg")
+    second_cat, second_art = toy_game.write_toy_game(tmp_path / "tcg2", style="tcg")
+    assert first_cat.read_bytes() == second_cat.read_bytes()
+    images = {path.stem: load_rgb(path) for path in sorted(first_art.iterdir())}
+    assert set(images) == {card_id for card_id, *_ in toy_game.CARDS}
+    assert len({img.tobytes() for img in images.values()}) == 20
+    assert images["TOY-001"].shape == (toy_game.PORTRAIT[1], toy_game.PORTRAIT[0], 3)
+    assert images["TOY-017"].shape == (toy_game.LANDSCAPE[1], toy_game.LANDSCAPE[0], 3)
+    assert not np.array_equal(images["TOY-003"], images["TOY-003A"])
+    assert not np.array_equal(images["TOY-001"], np.asarray(toy_game.draw_card("TOY-001", "Amber Circle", "unit")))
+    for name, img in images.items():
+        assert np.array_equal(img, load_rgb(second_art / f"{name}.png"))
+    cli = subprocess.run(
+        [sys.executable, str(Path(toy_game.__file__)), str(tmp_path / "cli"), "--style", "tcg"],
+        capture_output=True,
+        text=True,
+    )
+    assert cli.returncode == 0, cli.stderr
+    assert np.array_equal(images["TOY-001"], load_rgb(tmp_path / "cli" / "art" / "TOY-001.png"))
+
+
 def test_catalog_to_bank_to_match(toy, tiny_model, tmp_path):
     """Art -> embeddings -> stored bank -> loaded bank -> each card finds itself."""
     catalog_path, art_dir = toy
