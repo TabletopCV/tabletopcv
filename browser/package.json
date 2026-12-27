@@ -18,8 +18,13 @@
       "types": "./dist/core.d.ts",
       "import": "./dist/wasm/core.js"
     },
+    "./jspi/core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/jspi/core.js"
+    },
     "./worker": "./dist/worker.js",
-    "./wasm/worker": "./dist/wasm/worker.js"
+    "./wasm/worker": "./dist/wasm/worker.js",
+    "./jspi/worker": "./dist/jspi/worker.js"
   },
   "engines": {
     "node": ">=22"

@@ -10,7 +10,20 @@ import { describe, expect, it } from "vitest";
 
 const dist = (name: string): string => fileURLToPath(new URL(`../dist/${name}`, import.meta.url));
 const hostBundles = ["host-content.js", "host-compute.js", "host-settings.js"];
-const bundles = ["cardvision.js", "core.js", "layout.js", "compute-session.js", "page-capture.js", ...hostBundles, "wasm/cardvision.js", "wasm/core.js", "wasm/worker.js"];
+const bundles = [
+  "cardvision.js",
+  "core.js",
+  "layout.js",
+  "compute-session.js",
+  "page-capture.js",
+  ...hostBundles,
+  "wasm/cardvision.js",
+  "wasm/core.js",
+  "wasm/worker.js",
+  "jspi/cardvision.js",
+  "jspi/core.js",
+  "jspi/worker.js",
+];
 const built = bundles.every((name) => existsSync(dist(name)));
 const required = process.env.CARDVISION_REQUIRE_BROWSER === "1";
 
@@ -88,14 +101,14 @@ describe("bundle purity", () => {
     expect(typeof compute.DRIVER_TICK_MS).toBe("number");
   });
 
-  for (const name of ["cardvision.js", "wasm/cardvision.js"]) {
+  for (const name of ["cardvision.js", "wasm/cardvision.js", "jspi/cardvision.js"]) {
     it(`${name} still exports the session API`, async () => {
       const api = (await import(dist(name))) as Record<string, unknown>;
       for (const fn of ["createSession", "loadRelease", "analyzeFrame", "hoverAt", "CardAppearanceScanner", "scanVideo"]) expect(typeof api[fn], fn).toBe("function");
     });
   }
 
-  for (const name of ["core.js", "wasm/core.js"]) {
+  for (const name of ["core.js", "wasm/core.js", "jspi/core.js"]) {
     it(`${name} exports the standalone vision core without extension host, layout, or OpenCV plumbing`, async () => {
       const text = readFileSync(dist(name), "utf-8");
       for (const forbidden of ["opencv", "chrome.", "createCaptureControl", "startComputeFrame", "startHostContent", "startHostCompute"]) {
@@ -122,9 +135,10 @@ describe("bundle purity", () => {
     });
   }
 
-  it("the default build ships only the single jsep pair, and the WebAssembly-only build names only ONNX Runtime's WebAssembly-only files", () => {
+  it("each runtime build ships only its own ONNX Runtime pair (jsep, jspi, or wasm)", () => {
     const named = (name: string): string[] => [...new Set(readFileSync(dist(name), "utf-8").match(/ort-wasm-[a-z-]+(?:\.[a-z]+)*\.(?:wasm|mjs)/g) ?? [])].sort();
     for (const name of ["wasm/cardvision.js", "wasm/worker.js"]) expect(named(name), name).toEqual(["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]);
+    for (const name of ["jspi/cardvision.js", "jspi/worker.js"]) expect(named(name), name).toEqual(["ort-wasm-simd-threaded.jspi.mjs", "ort-wasm-simd-threaded.jspi.wasm"]);
     // The default build names ONLY the single jsep pair (WebGPU + CPU WASM), dropping duplicate plain/jspi/asyncify WASM files.
     expect(named("worker.js")).toEqual(["ort-wasm-simd-threaded.jsep.mjs", "ort-wasm-simd-threaded.jsep.wasm"]);
     expect(readdirSync(dist(".")).filter((n) => n.startsWith("ort-wasm")).sort()).toEqual([
@@ -133,7 +147,10 @@ describe("bundle purity", () => {
     ]);
     const folder = readdirSync(dist("wasm")).sort();
     expect(folder.filter((n) => n.startsWith("ort-wasm"))).toEqual(["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]);
-    // 25 MiB is Cloudflare Pages' documented limit for one file, the host this build was first made for.
+    const jspiFolder = readdirSync(dist("jspi")).sort();
+    expect(jspiFolder.filter((n) => n.startsWith("ort-wasm"))).toEqual(["ort-wasm-simd-threaded.jspi.mjs", "ort-wasm-simd-threaded.jspi.wasm"]);
+    // 25 MiB is Cloudflare Pages' documented limit for one file, the host these smaller builds target.
     for (const n of folder) expect(statSync(dist(`wasm/${n}`)).size, n).toBeLessThan(25 * 1024 * 1024);
+    for (const n of jspiFolder) expect(statSync(dist(`jspi/${n}`)).size, n).toBeLessThan(25 * 1024 * 1024);
   });
 });

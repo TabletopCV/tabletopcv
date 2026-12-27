@@ -49,6 +49,7 @@ const consumerSource = `import {
   type TopKCandidate,
 } from "@tabletopcv/core";
 import { CardAppearanceScanner as WasmScanner, loadRelease as loadWasmRelease, ortWebVersion as wasmOrtVersion } from "@tabletopcv/core/wasm";
+import { CardAppearanceScanner as JspiScanner, loadRelease as loadJspiRelease, ortWebVersion as jspiOrtVersion } from "@tabletopcv/core/jspi";
 import {
   BoardGraph,
   boardTrackHintsFromStep,
@@ -81,6 +82,7 @@ export async function smoke(pipeline: Pipeline, candidate: TopKCandidate, appear
   configureOrt(opts);
   const scanner = new CardAppearanceScanner(pipeline, scannerOpts);
   const wasmScanner = new WasmScanner(pipeline, scannerOpts);
+  const jspiScanner = new JspiScanner(pipeline, scannerOpts);
   const graph = new BoardGraph(boardCfg);
   const step: BoardStepResult = graph.step(0, []);
   void boardTrackHintsFromStep(step);
@@ -96,6 +98,7 @@ export async function smoke(pipeline: Pipeline, candidate: TopKCandidate, appear
   void _evType;
   void loadRelease;
   void loadWasmRelease;
+  void loadJspiRelease;
   void loadSpatial;
   void analyzeFrame;
   void recognizeImage;
@@ -108,7 +111,7 @@ export async function smoke(pipeline: Pipeline, candidate: TopKCandidate, appear
   void EmbeddingRecognizer;
   void TileMadGate;
   void CropDiffCache;
-  return [ortWebVersion(), wasmOrtVersion(), candidate.cardId, appearance.cardId, String(scanner.active().length), String(wasmScanner.suggestions().length)].join(":");
+  return [ortWebVersion(), wasmOrtVersion(), jspiOrtVersion(), candidate.cardId, appearance.cardId, String(scanner.active().length), String(wasmScanner.suggestions().length), String(jspiScanner.suggestions().length)].join(":");
 }
 
 // Confirm real types resolved (not collapsed to any):
@@ -162,7 +165,7 @@ describe("@tabletopcv/core npm package", () => {
     expect(manifest.sideEffects).toBe(false);
     expect(manifest.publishConfig.access).toBe("public");
     expect(manifest.dependencies).toEqual({ "onnxruntime-web": expectedOrt });
-    expect(Object.keys(manifest.exports)).toEqual([".", "./wasm", "./experimental", "./internal", "./package.json"]);
+    expect(Object.keys(manifest.exports)).toEqual([".", "./wasm", "./jspi", "./experimental", "./internal", "./package.json"]);
 
     // Verify license files & README are present, and no extension/WASM files leaked in.
     for (const file of [...CORE_LICENSE_FILES, "README.md"]) {
@@ -174,17 +177,22 @@ describe("@tabletopcv/core npm package", () => {
       expect(stagedFiles.some((f) => f === forbiddenDir || f.startsWith(forbiddenDir)), forbiddenDir).toBe(false);
     }
 
-    // Verify both JS entries keep onnxruntime-web external and hold no extension/OpenCV markers.
+    // Verify all three runtime entries keep onnxruntime-web external and hold no extension/OpenCV markers.
     const defaultJs = readFileSync(join(outDir, "dist", "core.js"), "utf-8");
     const wasmJs = readFileSync(join(outDir, "dist", "wasm", "core.js"), "utf-8");
+    const jspiJs = readFileSync(join(outDir, "dist", "jspi", "core.js"), "utf-8");
     expect(defaultJs).toContain('"onnxruntime-web/all"');
     expect(defaultJs).toContain("ort-wasm-simd-threaded.jsep.wasm");
     expect(wasmJs).toContain('"onnxruntime-web/wasm"');
     expect(wasmJs).toContain("ort-wasm-simd-threaded.wasm");
     expect(wasmJs).not.toContain("ort-wasm-simd-threaded.jsep.wasm");
+    expect(jspiJs).toContain('"onnxruntime-web/jspi"');
+    expect(jspiJs).toContain("ort-wasm-simd-threaded.jspi.wasm");
+    expect(jspiJs).not.toContain("ort-wasm-simd-threaded.jsep.wasm");
     for (const [label, text] of [
       ["dist/core.js", defaultJs],
       ["dist/wasm/core.js", wasmJs],
+      ["dist/jspi/core.js", jspiJs],
     ] as const) {
       for (const forbidden of ["opencv", "chrome.", "createCaptureControl", "startComputeFrame", "startHostContent", "startHostCompute"]) {
         expect(text, `${label} must not contain ${forbidden}`).not.toContain(forbidden);
@@ -217,6 +225,7 @@ describe("@tabletopcv/core npm package", () => {
     const packedPaths = new Set(info!.files.map((f) => f.path));
     expect(packedPaths.has("dist/core.js")).toBe(true);
     expect(packedPaths.has("dist/wasm/core.js")).toBe(true);
+    expect(packedPaths.has("dist/jspi/core.js")).toBe(true);
     expect(packedPaths.has("dist/experimental.js")).toBe(true);
     expect(packedPaths.has("dist/internal.js")).toBe(true);
     expect(packedPaths.has("dist/core.d.ts")).toBe(true);
@@ -282,12 +291,14 @@ describe("@tabletopcv/core npm package", () => {
         [
           'const core = await import("@tabletopcv/core");',
           'const wasm = await import("@tabletopcv/core/wasm");',
+          'const jspi = await import("@tabletopcv/core/jspi");',
           'const exp = await import("@tabletopcv/core/experimental");',
           'const internal = await import("@tabletopcv/core/internal");',
           'const required = ["loadRelease", "analyzeFrame", "recognizeImage", "loadSpatial", "validatePackManifest", "packOrigins", "fetchVerifiedPackBytes", "Pipeline", "EmbeddingRecognizer", "CardAppearanceScanner", "scanVideo", "TileMadGate", "CropDiffCache", "configureOrt", "ortWebVersion", "hoverAt", "toFrameEvidence"];',
           'for (const name of required) {',
           '  if (typeof core[name] !== "function") throw new Error("core missing " + name);',
           '  if (typeof wasm[name] !== "function") throw new Error("wasm missing " + name);',
+          '  if (typeof jspi[name] !== "function") throw new Error("jspi missing " + name);',
           "}",
           'for (const name of ["BoardGraph", "observationsFromAnalysis", "boardTrackHintsFromStep", "SpatialStage", "LazyRangeSpatialIndex", "quadIou", "warpQuadRgba"]) {',
           '  if (typeof exp[name] !== "function") throw new Error("experimental missing " + name);',
@@ -298,15 +309,16 @@ describe("@tabletopcv/core npm package", () => {
           'for (const leaked of ["createSession", "BoardGraph", "SpatialStage", "letterboxBgr"]) {',
           '  if (core[leaked] !== undefined) throw new Error(leaked + " leaked into stable @tabletopcv/core");',
           "}",
-          'console.log(JSON.stringify({ coreOrt: core.ortWebVersion(), wasmOrt: wasm.ortWebVersion(), coreKeys: Object.keys(core).length }));',
+          'console.log(JSON.stringify({ coreOrt: core.ortWebVersion(), wasmOrt: wasm.ortWebVersion(), jspiOrt: jspi.ortWebVersion(), coreKeys: Object.keys(core).length }));',
         ].join("\n"),
       ],
       { cwd: consumer, encoding: "utf-8" },
     );
     expect(runtimeCheck.status, runtimeCheck.stdout + runtimeCheck.stderr).toBe(0);
-    const versions = JSON.parse(runtimeCheck.stdout.trim()) as { coreOrt: string; wasmOrt: string; coreKeys: number };
+    const versions = JSON.parse(runtimeCheck.stdout.trim()) as { coreOrt: string; wasmOrt: string; jspiOrt: string; coreKeys: number };
     expect(versions.coreOrt).toBe(expectedOrt);
     expect(versions.wasmOrt).toBe(expectedOrt);
+    expect(versions.jspiOrt).toBe(expectedOrt);
     expect(versions.coreKeys).toBeLessThanOrEqual(45);
   }, 30_000);
 });

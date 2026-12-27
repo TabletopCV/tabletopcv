@@ -20,7 +20,12 @@ import { ORT_BUILT, RUNTIME_FILES, sha256 } from "./vendor-lib.mjs";
 export function runtimeDifferences(baseDist, headDist) {
   const problems = [];
   const wasm = existsSync(join(baseDist, "wasm"));
-  for (const name of [...RUNTIME_FILES, ...(wasm ? ORT_BUILT.map((n) => `wasm/${n}`) : [])]) {
+  const jspi = existsSync(join(baseDist, "jspi"));
+  for (const name of [
+    ...RUNTIME_FILES,
+    ...(wasm ? ORT_BUILT.map((n) => `wasm/${n}`) : []),
+    ...(jspi ? ORT_BUILT.map((n) => `jspi/${n}`) : []),
+  ]) {
     const [base, head] = [join(baseDist, name), join(headDist, name)].map((p) => (existsSync(p) ? sha256(readFileSync(p)) : null));
     if (base === null && head === null && name.endsWith(".LEGAL.txt")) continue; // present only when the bundle had license comments
     if (base !== head) problems.push(`${name}: base ${base?.slice(0, 12) ?? "(missing)"}, head ${head?.slice(0, 12) ?? "(missing)"}`);

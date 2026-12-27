@@ -24,6 +24,9 @@
 //                        ONNX Runtime file they load, about half the size of the default's: for a
 //                        page whose host has a per-file limit (npm run vendor -- --runtime wasm). Models
 //                        run on WebAssembly only.
+//   dist/jspi/           the same cardvision.js, worker.js and core.js built on ONNX Runtime's native
+//                        JSPI entry (scripts/ort-entry.mjs): WebGPU + CPU WebAssembly without
+//                        Emscripten Asyncify, ~15 MiB (npm run vendor -- --runtime jspi).
 //   dist/opencv.mjs,     OpenCV.js for the geometric stage, its WebAssembly and its license
 //   dist/opencv_js.wasm, texts, copied from vendor/opencv/ when scripts/build-opencv.mjs has
 //   dist/opencv.mjs.LEGAL.txt  written them; the worker imports them only when a geometric
@@ -120,6 +123,16 @@ const overlap = wasmOrt.filter((name) => wasm.includes(name));
 if (wasmOrt.length === 0 || overlap.length > 0) throw new Error(`dist/wasm/worker.js should name its own ONNX Runtime file, but names ${wasmOrt.join(", ") || "none"}`);
 for (const name of wasmOrt) copyFileSync(join(ortDist, name), join(wasmDist, name));
 
+// The JSPI runtime: native WebGPU + CPU WebAssembly without Emscripten Asyncify, in its own folder.
+// A separate build() call so dist/ and dist/wasm/ stay byte-identical.
+const jspiDist = join(dist, "jspi");
+await build({ ...shared, entryPoints: { cardvision: join(root, "src/index.ts"), worker: join(root, "src/worker.ts") }, outdir: jspiDist, plugins: pluginsFor("jspi") });
+await build({ ...shared, entryPoints: { core: join(root, "src/core-entry.ts") }, outdir: jspiDist, plugins: pluginsFor("jspi") });
+const jspiOrt = ortNamed(jspiDist);
+const jspiOverlap = jspiOrt.filter((name) => wasm.includes(name) || wasmOrt.includes(name));
+if (jspiOrt.length === 0 || jspiOverlap.length > 0) throw new Error(`dist/jspi/worker.js should name its own ONNX Runtime file, but names ${jspiOrt.join(", ") || "none"}`);
+for (const name of jspiOrt) copyFileSync(join(ortDist, name), join(jspiDist, name));
+
 // OpenCV.js for the geometric stage, beside the worker that imports it.
 const opencvFiles = ["opencv.mjs", "opencv_js.wasm", "opencv.mjs.LEGAL.txt"];
 const vendor = join(root, "vendor", "opencv");
@@ -178,6 +191,7 @@ writeFileSync(join(dist, "build-info.json"), `${JSON.stringify(buildInfo)}\n`);
 const size = (name) => `${(statSync(join(dist, name)).size / 1024).toFixed(0)} KB`;
 console.log(`dist/cardvision.js ${size("cardvision.js")}, dist/worker.js ${size("worker.js")}, dist/remote-release.js ${size("remote-release.js")}, dist/demo/demo.js ${size("demo/demo.js")}, dist/demo/score.js ${size("demo/score.js")}, dist/demo/inspect.js ${size("demo/inspect.js")}, ${wasm.length} ONNX Runtime files copied`);
 console.log(`dist/wasm/: cardvision.js ${size("wasm/cardvision.js")}, worker.js ${size("wasm/worker.js")}, ${wasmOrt.map((name) => `${name} ${size(`wasm/${name}`)}`).join(", ")}`);
+console.log(`dist/jspi/: cardvision.js ${size("jspi/cardvision.js")}, worker.js ${size("jspi/worker.js")}, ${jspiOrt.map((name) => `${name} ${size(`jspi/${name}`)}`).join(", ")}`);
 if (opencvMissing.length === 0) console.log(`OpenCV.js copied: dist/opencv.mjs, dist/opencv_js.wasm ${size("opencv_js.wasm")}, dist/opencv.mjs.LEGAL.txt`);
 else {
   console.log(

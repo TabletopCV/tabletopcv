@@ -60,7 +60,9 @@ export async function packCore(options = {}) {
   rmSync(outDir, { recursive: true, force: true });
   const distDir = join(outDir, "dist");
   const wasmDir = join(distDir, "wasm");
+  const jspiDir = join(distDir, "jspi");
   mkdirSync(wasmDir, { recursive: true });
+  mkdirSync(jspiDir, { recursive: true });
 
   const shared = {
     bundle: true,
@@ -88,6 +90,12 @@ export async function packCore(options = {}) {
     entryPoints: { core: join(browserRoot, "src/core-entry.ts") },
     outdir: wasmDir,
     plugins: pluginsFor("wasm"),
+  });
+  await build({
+    ...shared,
+    entryPoints: { core: join(browserRoot, "src/core-entry.ts") },
+    outdir: jspiDir,
+    plugins: pluginsFor("jspi"),
   });
 
   // Emit declarations strictly for src/core-entry.ts and its transitive imports. Build-time
@@ -202,6 +210,10 @@ export async function packCore(options = {}) {
         types: "./dist/core.d.ts",
         import: "./dist/wasm/core.js",
       },
+      "./jspi": {
+        types: "./dist/core.d.ts",
+        import: "./dist/jspi/core.js",
+      },
       "./experimental": {
         types: "./dist/experimental.d.ts",
         import: "./dist/experimental.js",
@@ -226,6 +238,7 @@ export async function packCore(options = {}) {
     ortVersion,
     coreBytes: statSync(join(distDir, "core.js")).size,
     wasmCoreBytes: statSync(join(wasmDir, "core.js")).size,
+    jspiCoreBytes: statSync(join(jspiDir, "core.js")).size,
   };
 }
 
@@ -244,6 +257,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const result = await packCore({ outDir: values.out, version: values.version });
   console.log(
     `Built ${result.name}@${result.version} in ${result.outDir} ` +
-      `(dist/core.js ${(result.coreBytes / 1024).toFixed(1)} KB, dist/wasm/core.js ${(result.wasmCoreBytes / 1024).toFixed(1)} KB, onnxruntime-web@${result.ortVersion})`,
+      `(dist/core.js ${(result.coreBytes / 1024).toFixed(1)} KB, dist/wasm/core.js ${(result.wasmCoreBytes / 1024).toFixed(1)} KB, dist/jspi/core.js ${(result.jspiCoreBytes / 1024).toFixed(1)} KB, onnxruntime-web@${result.ortVersion})`,
   );
 }

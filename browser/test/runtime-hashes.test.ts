@@ -59,4 +59,13 @@ describe("the runtime hash comparison", () => {
     // A merge base from before the folder existed: only the five are compared.
     expect(runtimeDifferences(dist(five), dist({ ...five, ...wasm, "wasm/worker.js": "changed" }))).toEqual([]);
   });
+
+  it("compares the JSPI build too when the base has it, and not for a base from before it", () => {
+    const jspi = { "jspi/cardvision.js": "ja", "jspi/worker.js": "jb" };
+    const base = dist({ ...five, ...jspi });
+    expect(runtimeDifferences(base, dist({ ...five, ...jspi }))).toEqual([]);
+    expect(runtimeDifferences(base, dist({ ...five, ...jspi, "jspi/worker.js": "changed" })).join("\n")).toMatch(/^jspi\/worker\.js: base /);
+    expect(runtimeDifferences(base, dist(five)).join("\n")).toMatch(/jspi\/cardvision\.js: .*head \(missing\)/);
+    expect(runtimeDifferences(dist(five), dist({ ...five, ...jspi, "jspi/worker.js": "changed" }))).toEqual([]);
+  });
 });

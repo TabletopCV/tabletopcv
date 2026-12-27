@@ -224,7 +224,7 @@ describe("vendoring a runtime", () => {
 
   it("refuses an unknown runtime and a build without dist/wasm/; the check names an unknown runtime option", () => {
     const into = join(temp(), "v");
-    expect(() => vendor(fakeToolkit("one"), into, COMMIT_A, { runtime: "webgpu" })).toThrow('runtime must be one of all, wasm, not "webgpu"');
+    expect(() => vendor(fakeToolkit("one"), into, COMMIT_A, { runtime: "webgpu" })).toThrow('runtime must be one of all, jspi, wasm, not "webgpu"');
     expect(() => vendor(fakeToolkit("one", { wasm: false }), into, COMMIT_A, { runtime: "wasm" })).toThrow(/wasm\/worker\.js is missing/);
     expect(existsSync(into)).toBe(false);
     const kit = fakeToolkit("one");
@@ -232,7 +232,7 @@ describe("vendoring a runtime", () => {
     const manifest = manifestOf(into);
     manifest.options.runtime = "gpu";
     writeManifest(into, manifest);
-    expect(lib.checkVendor(into)).toContain("cardvision-vendor.json option runtime is not one of all, wasm");
+    expect(lib.checkVendor(into)).toContain("cardvision-vendor.json option runtime is not one of all, jspi, wasm");
   });
 
   it("adds the Node tools on request; leaves ONNX Runtime and OpenCV.js out but still names the ORT pin", () => {
@@ -842,7 +842,7 @@ describe("the commands, in a fake git checkout", () => {
     expect(done.status, done.stderr).toBe(0);
     expect(manifestOf(join(caller, "w")).options.runtime).toBe("wasm");
     const bad = run(root, "vendor.mjs", caller, "--into", "x", "--runtime", "webgpu");
-    expect([bad.status, bad.stderr]).toEqual([2, expect.stringMatching(/^--runtime must be one of all, wasm, not "webgpu"\n\nUsage:/)]);
+    expect([bad.status, bad.stderr]).toEqual([2, expect.stringMatching(/^--runtime must be one of all, jspi, wasm, not "webgpu"\n\nUsage:/)]);
     expect(existsSync(join(caller, "x"))).toBe(false);
   });
 
@@ -946,5 +946,107 @@ describe("the hover host's shims and file set", () => {
     expect(() => vendor(kit, join(temp(), "w"), COMMIT_A, { opencv: false })).not.toThrow();
     rmSync(join(kit.dist, "node", "store-upload.mjs"));
     expect(() => vendor(kit, join(temp(), "x"), COMMIT_A, { opencv: false, nodeTools: true })).toThrow(/store-upload\.mjs is missing \(build the toolkit first: npm run build in browser\/\)/);
+  });
+});
+
+describe("JSPI runtime and companion --also-wasm vendoring", () => {
+  const addJspi = (kit: Kit, tag: string): Kit => {
+    for (const [name, text] of Object.entries({
+      "jspi/cardvision.js": `cv jspi ${tag}`,
+      "jspi/worker.js": `worker jspi ${tag} ort-wasm-simd-threaded.jspi.mjs ort-wasm-simd-threaded.jspi.wasm`,
+      "jspi/worker.js.LEGAL.txt": `legal jspi ${tag}`,
+      "jspi/ort-wasm-simd-threaded.jspi.mjs": `ortjs jspi ${tag}`,
+      "jspi/ort-wasm-simd-threaded.jspi.wasm": `ortwasm jspi ${tag}`,
+    })) {
+      put(join(kit.dist, name), text);
+    }
+    return kit;
+  };
+
+  it("takes the JSPI runtime on request and checks cross-runtime mismatches cleanly", () => {
+    const kit = addJspi(fakeToolkit("one"), "one");
+    const into = join(temp(), "j");
+    const manifest = vendor(kit, into, COMMIT_A, { runtime: "jspi" });
+    const names = Object.keys(manifest.files);
+    expect(names.filter((n) => n.startsWith("ort-wasm"))).toEqual(["ort-wasm-simd-threaded.jspi.mjs", "ort-wasm-simd-threaded.jspi.wasm"]);
+    expect(names.some((n) => n.includes("jsep"))).toBe(false);
+    expect(readFileSync(join(into, "cardvision.js"), "utf-8")).toBe("cv jspi one");
+    expect(readFileSync(join(into, "worker.js"), "utf-8")).toContain("worker jspi one");
+    expect(manifest.options.runtime).toBe("jspi");
+    expect(manifest.ort).toEqual({ version: "1.29.0", files: ["ort-wasm-simd-threaded.jspi.mjs", "ort-wasm-simd-threaded.jspi.wasm"] });
+    expect(lib.checkVendor(into)).toEqual([]);
+    expect(lib.checkVendor(into, toolkitOf(kit))).toEqual([]);
+
+    const asAll = manifestOf(into);
+    asAll.options.runtime = "all";
+    writeManifest(into, asAll);
+    expect(lib.checkVendor(into)).toContain(
+      "cardvision-vendor.json options say the default runtime, but worker.js loads ort-wasm-simd-threaded.jspi.mjs, ort-wasm-simd-threaded.jspi.wasm (the JSPI build?)",
+    );
+    const asWasm = manifestOf(into);
+    asWasm.options.runtime = "wasm";
+    writeManifest(into, asWasm);
+    expect(lib.checkVendor(into)).toContain(
+      "cardvision-vendor.json options say the WebAssembly-only runtime, but worker.js loads ort-wasm-simd-threaded.jspi.mjs, ort-wasm-simd-threaded.jspi.wasm",
+    );
+
+    const plain = join(temp(), "pj");
+    vendor(kit, plain);
+    const asJspi = manifestOf(plain);
+    asJspi.options.runtime = "jspi";
+    writeManifest(plain, asJspi);
+    expect(lib.checkVendor(plain)).toContain(
+      "cardvision-vendor.json options say the JSPI runtime, but worker.js loads ort-wasm-simd-threaded.jsep.mjs, ort-wasm-simd-threaded.jsep.wasm",
+    );
+  });
+
+  it("vendors a companion WebAssembly-only worker under wasm/ when alsoWasm is set (with or without ORT wasm binaries)", () => {
+    const kit = addJspi(fakeToolkit("one"), "one");
+    const withBin = join(temp(), "aw-bin");
+    const mBin = vendor(kit, withBin, COMMIT_A, { runtime: "jspi", alsoWasm: true, opencv: false });
+    expect(mBin.options).toEqual({ opencv: false, ortWasm: true, nodeTools: false, host: false, harness: false, runtime: "jspi", alsoWasm: true });
+    expect(mBin.ort).toEqual({ version: "1.29.0", files: ["ort-wasm-simd-threaded.jspi.mjs", "ort-wasm-simd-threaded.jspi.wasm"] });
+    expect(mBin.ortWasm).toEqual({ version: "1.29.0", files: ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"] });
+    expect(Object.keys(mBin.files)).toContain("wasm/worker.js");
+    expect(Object.keys(mBin.files)).toContain("wasm/worker.js.LEGAL.txt");
+    expect(Object.keys(mBin.files)).toContain("wasm/ort-wasm-simd-threaded.wasm");
+    expect(lib.checkVendor(withBin)).toEqual([]);
+    expect(lib.checkVendor(withBin, toolkitOf(kit))).toEqual([]);
+
+    const noBin = join(temp(), "aw-nobin");
+    const mNoBin = vendor(kit, noBin, COMMIT_A, { runtime: "jspi", alsoWasm: true, ortWasm: false, opencv: false });
+    expect(Object.keys(mNoBin.files)).toContain("wasm/worker.js");
+    expect(Object.keys(mNoBin.files).some((n) => n.includes("ort-wasm"))).toBe(false);
+    expect(mNoBin.ortWasm).toEqual({ version: "1.29.0", files: ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"] });
+    expect(lib.checkVendor(noBin)).toEqual([]);
+    expect(lib.checkVendor(noBin, toolkitOf(kit))).toEqual([]);
+
+    expect(() => vendor(kit, join(temp(), "bad-aw"), COMMIT_A, { runtime: "wasm", alsoWasm: true })).toThrow(/alsoWasm cannot be combined with runtime "wasm"/);
+    expect(() => vendor(fakeToolkit("one"), join(temp(), "no-jspi"), COMMIT_A, { runtime: "jspi" })).toThrow(/jspi\/worker\.js is missing/);
+  });
+
+  it("supports --runtime jspi --also-wasm from vendor.mjs and verifies with vendor-check.mjs", () => {
+    const kit = addJspi(fakeToolkit("one"), "one");
+    const init = (dir: string, ...args: string[]) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf-8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+    put(join(kit.root, ".gitignore"), "browser/dist/\n");
+    mkdirSync(join(kit.root, "browser", "scripts"), { recursive: true });
+    for (const name of ["vendor.mjs", "vendor-check.mjs", "vendor-lib.mjs", "ort-entry.mjs"]) {
+      copyFileSync(join(scriptsDir, name), join(kit.root, "browser", "scripts", name));
+    }
+    init(kit.root, "init", "-q");
+    init(kit.root, "add", ".");
+    init(kit.root, "commit", "-q", "-m", "init");
+    const head = init(kit.root, "rev-parse", "HEAD").stdout.trim();
+    put(join(kit.root, "browser", "dist", "build-info.json"), JSON.stringify({ commit: head, dirty: false }));
+    const caller = temp();
+    const runScript = (name: string, ...args: string[]) => spawnSync(process.execPath, [join(kit.root, "browser", "scripts", name), ...args], { cwd: join(kit.root, "browser"), encoding: "utf-8", env: { ...process.env, INIT_CWD: caller } });
+    const done = runScript("vendor.mjs", "--into", "j", "--runtime", "jspi", "--also-wasm", "--no-opencv", "--no-ort-wasm");
+    expect(done.status, done.stderr).toBe(0);
+    const jm = manifestOf(join(caller, "j"));
+    expect(jm.options.runtime).toBe("jspi");
+    expect(jm.options.alsoWasm).toBe(true);
+    expect(jm.ortWasm.files).toEqual(["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]);
+    const check = runScript("vendor-check.mjs", "j");
+    expect(check.status, check.stderr).toBe(0);
   });
 });
