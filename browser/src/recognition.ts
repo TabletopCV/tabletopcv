@@ -19,6 +19,10 @@ import { outlineRect, tiltedRects, type TiltedRetrySettings } from "./tilt.js";
 /** Among boxes whose look reaches tau, one that overlaps a better one by this much is dropped. */
 export const ACCEPTED_NMS_IOU = 0.3;
 
+/** Quad outlines tilted less than this many degrees snap to axis-aligned for display/hit-test
+ *  (recognition still warps the exact 4-corner quad), avoiding crooked boxes on upright cards. */
+export const QUAD_OUTLINE_MIN_TILT = 6;
+
 /**
  * Cut a fractional box out of a frame. The convention is truncation: each of the four edges is
  * clipped to the frame and then cut down to a whole number, so the left and top edges move in
@@ -646,7 +650,13 @@ export async function recognizeFrame(
     let rect = outlines.get(i);
     if (rect === undefined) {
       if (kept[i]!.quad !== undefined) {
-        rect = kept[i]!.rect;
+        const qr = kept[i]!.rect;
+        if (Math.abs(qr.angle) < QUAD_OUTLINE_MIN_TILT) {
+          const { aabb } = kept[i]!;
+          rect = { cx: aabb.x + aabb.width / 2, cy: aabb.y + aabb.height / 2, w: aabb.width, h: aabb.height, angle: 0 };
+        } else {
+          rect = qr;
+        }
       } else {
         const { aabb } = kept[i]!;
         const crop = crops[i]!;

@@ -3116,3 +3116,62 @@ describe("SessionCore: a look on pointer entry (entryLook)", () => {
     });
   });
 });
+
+describe("HostSession provisional reading hold on re-entry", () => {
+  beforeEach(() => {
+    session = new HostLike(
+      { now: () => clock, toWorker: (request, transfer) => toWorker.push({ request, transfer }), toContent: (m) => toContent.push(m), hoverAt: hit as never },
+      { hold: READING_HOLD },
+    );
+  });
+
+  function nudgeAndAnalyze(mediaTime: number, x = 0.2): void {
+    clock += 2100;
+    const n = captures().length;
+    session.fromContent({ kind: "presented", mediaTime });
+    session.fromContent({ kind: "pointer", x, y: 0.5, mediaTime, touch: false });
+    session.tick();
+    expect(captures().length).toBe(n + 1);
+    const capture = captures().at(-1)!;
+    session.fromContent({ kind: "frame", requestId: capture.requestId, bitmap: bitmap(), mediaTime });
+    session.fromWorker(reply(toWorker.at(-1)!.request));
+  }
+
+  it("replaces a stale cached card on the first re-entry when the card at that spot changed from A to B to C", () => {
+    ready();
+    // 1. Pointer hovers Card A at t=1.0s -> firmly held.
+    analyzeAt(0.2, 0.5, 1.0);
+    expect(lastShown()).toMatchObject({ cardId: "T-001" });
+    // 2. Card B replaces Card A and gets cached in the newest analysis (t=2.5s), while Card A stays held.
+    scene.card = { cardId: "T-002", name: "Card B" };
+    nudgeAndAnalyze(2.5);
+    expect(lastShown()).toMatchObject({ cardId: "T-001" });
+    // 3. Video advances to t=3.2s where Card C is now on screen, while cached analysis t=2.5s still holds Card B.
+    // User leaves Card A's box and moves back ONCE.
+    clock += 1100;
+    session.fromContent({ kind: "presented", mediaTime: 3.1 });
+    session.fromContent({ kind: "pointer", x: 0.8, y: 0.5, mediaTime: 3.1, touch: false });
+    expect(lastShown()).toBeNull();
+    const beforeCap = captures().length;
+    session.fromContent({ kind: "presented", mediaTime: 3.2 });
+    session.fromContent({ kind: "pointer", x: 0.2, y: 0.5, mediaTime: 3.2, touch: false });
+    // Cached frame from t=2.5s (still within maxAgeMs) shows Card B provisionally while t=3.2s is analyzed.
+    expect(lastShown()).toMatchObject({ cardId: "T-002" });
+    // Even a small pointer tremor before the fresh look returns must not lock Card B permanently.
+    clock += 50;
+    session.fromContent({ kind: "pointer", x: 0.21, y: 0.5, mediaTime: 3.25, touch: false });
+    expect(lastShown()).toMatchObject({ cardId: "T-002" });
+    // Fresh look for t=3.2s arrives with Card C -> supersedes provisional Card B immediately on the first re-entry.
+    session.tick();
+    expect(captures().length).toBeGreaterThan(beforeCap);
+    scene.card = { cardId: "T-003", name: "Card C" };
+    const cap = captures().at(-1)!;
+    session.fromContent({ kind: "frame", requestId: cap.requestId, bitmap: bitmap(), mediaTime: 3.2 });
+    session.fromWorker(reply(toWorker.at(-1)!.request));
+    expect(lastShown()).toMatchObject({ cardId: "T-003" });
+    // Once Card C is confirmed from the fresh analysis, the hold is firm: a later Card D does not replace it.
+    scene.card = { cardId: "T-004", name: "Card D" };
+    nudgeAndAnalyze(4.5);
+    expect(lastShown()).toMatchObject({ cardId: "T-003" });
+  });
+});

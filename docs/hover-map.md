@@ -495,7 +495,7 @@ flowchart TD
 flowchart TD
   KEPT{"a card is kept, pointer inside its area?"}
   OUT["show the fresh card, or nothing"]
-  SAME{"fresh is the kept card, or the pointer moved onto it?"}
+  SAME{"fresh is the kept card, pointer moved onto it, or provisional hold got fresh look?"}
   NEW["show the fresh card"]
   OLD["keep the old card, marked held once seen gone"]
 

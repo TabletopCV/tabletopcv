@@ -70,7 +70,7 @@ The counts overlap: a clause with unit tests and browser checks is in both.
 | S-W1 | A card is shown when it is named; a box detected and not named shows nothing | current | 2 | art-visible | - |
 | S-W2 | A result more than 2000 ms of video from the picture on screen is not shown | current | 2 | - | - |
 | S-W3 | Nothing from before a seek or a new source is shown | current | 3 | - | - |
-| S-W4 | With keep-card on, a card stays while the pointer stays where it was seen | current | 5 | move-off-clears | - |
+| S-W4 | With keep-card on, a card stays while the pointer stays where it was seen | current | 6 | move-off-clears | - |
 | S-W5 | Under the reading hold, moving onto an overlapping card shows it | current | 3 | covered-kept | - |
 | S-W6 | With keep-card off, a card is kept through short gaps | current | 5 | still-card-no-blink | - |
 | S-W7 | A kept card seen gone is marked held until it is seen again | current | 4 | - | - |

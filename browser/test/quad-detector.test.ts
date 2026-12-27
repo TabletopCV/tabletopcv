@@ -306,6 +306,23 @@ describe("quad decode, release schema, pipeline, and inspector", () => {
     expect(scored.proposals[0]!.accepted).toBe(true);
     expect(scored.proposals[0]!.outline?.angle).toBeCloseTo(22, 3);
 
+    // Near-upright quad jitter (< QUAD_OUTLINE_MIN_TILT) snaps the display outline to 0° while keeping recognition intact
+    const qSmallTilt = rotatedCardQuad(120, 120, 63, 88, -4.5);
+    const smallScored = await recognizeFrame(
+      frame,
+      embedder,
+      recognizer,
+      [{ aabb: quadAabb(qSmallTilt), rect: quadRect(qSmallTilt), score: 0.96, cls: 0, quad: qSmallTilt }],
+      24,
+      null,
+      null,
+      true,
+    );
+    expect(smallScored.proposals[0]!.accepted).toBe(true);
+    expect(smallScored.proposals[0]!.outline?.angle).toBe(0);
+    expect(smallScored.proposals[0]!.outline?.w).toBeCloseTo(quadAabb(qSmallTilt).width, 3);
+    expect(smallScored.proposals[0]!.outline?.h).toBeCloseTo(quadAabb(qSmallTilt).height, 3);
+
     // Direct recognizeFrame call rejects tiny quad below minCropPx before warping
     const tinyQ = rotatedCardQuad(50, 50, 10, 14, 15);
     const tinyScored = await recognizeFrame(

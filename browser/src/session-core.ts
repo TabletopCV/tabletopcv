@@ -955,14 +955,19 @@ export class SessionCore {
     // A miss is an analysis of the picture on screen without the card at the pointer. A reply that
     // analyzed nothing (busy, an error), or one already older than hover.maxAgeMs when it came
     // back (a slow analysis of a playing video), judged nothing: only hold.maxMs ends the hold.
-    if (this.held && this.pointerAt && this.current() && !this.fresh()) this.held.misses += 1;
-    const showing = this.reportShown(now);
-    if (reply.analysis && !showing) this.scheduler.lookFoundNoCard();
-    // A pointer that reached an unverified face while this look was in flight, and rests there:
-    // on a playing picture the relook may be due now rather than at the next tick. A still picture
-    // that is idle again keeps its relook at the tick, as before.
-    if (reply.analysis && !this.scheduler.idle) this.relookForUnverified();
-    this.publish();
+    this.inFrameResult = true;
+    try {
+      if (this.held && this.pointerAt && this.current() && !this.fresh()) this.held.misses += 1;
+      const showing = this.reportShown(now);
+      if (reply.analysis && !showing) this.scheduler.lookFoundNoCard();
+      // A pointer that reached an unverified face while this look was in flight, and rests there:
+      // on a playing picture the relook may be due now rather than at the next tick. A still picture
+      // that is idle again keeps its relook at the tick, as before.
+      if (reply.analysis && !this.scheduler.idle) this.relookForUnverified();
+      this.publish();
+    } finally {
+      this.inFrameResult = false;
+    }
   }
 
   // ------------------------------------------------------------------ the driver
@@ -1113,6 +1118,10 @@ export class SessionCore {
     return this.st.geometric?.state === "ready";
   }
 
+  /** True while `onFrameResult` is applying a freshly received analysis (so `newReadingHold` can
+   *  distinguish a hold started from a fresh result vs one started provisionally from a cached
+   *  pre-move analysis while the video has moved on or a newer capture is in flight). */
+  private inFrameResult = false;
   /** The newest look that came back analyzed (`LastLook`). */
   private lastLook: LastLook | null = null;
 
@@ -1251,10 +1260,22 @@ export class SessionCore {
       reading.at = { ...this.pointerAt };
       reading.atFrom = this.current()?.analysis ?? null;
       if (evidence) {
+        reading.provisional = false;
         reading.sightings += 1;
         reading.neighbors = this.mergeNeighbors(reading, this.neighborsIn(held.area, fresh));
       }
       return fresh;
+    }
+    // A reading hold started provisionally from an already-cached frame (taken before the pointer
+    // arrived on a playing video, or while a newer capture was already in flight): let the very
+    // first fresh analysis supersede that stale cached card with the card actually under the
+    // pointer right now, then lock firmly onto it.
+    if (evidence && reading.provisional) {
+      reading.provisional = false;
+      if (fresh) {
+        this.held = this.newReadingHold(fresh);
+        return fresh;
+      }
     }
     // Another card at the pointer that overlapped the kept card when it was last seen, whose box the
     // pointer has since moved into: the viewer went to it, as on a fan of overlapping cards, so it
@@ -1280,9 +1301,21 @@ export class SessionCore {
   }
 
   private newReadingHold(card: Shown): NonNullable<SessionCore["held"]> {
-    const analysis = this.current()?.analysis ?? null;
+    const current = this.current();
+    const analysis = current?.analysis ?? null;
     const neighbors = this.neighborsIn(card.box, card).map((n) => ({ ...n, sighting: 0 }));
-    const reading: ReadingState = { neighbors, sightings: 0, evidence: analysis, gone: false, goneLooks: 0, at: { ...this.pointerAt! }, atFrom: analysis };
+    const staleForPointer = current !== null && this.videoTime() > current.videoTimeSec + SAME_TIME_SEC;
+    const provisional = !this.inFrameResult && (this.inFlight !== null || staleForPointer);
+    const reading: ReadingState = {
+      neighbors,
+      sightings: 0,
+      evidence: analysis,
+      gone: false,
+      goneLooks: 0,
+      at: { ...this.pointerAt! },
+      atFrom: analysis,
+      provisional,
+    };
     return { card, misses: 0, seenAt: this.deps.now(), area: card.box, reading };
   }
 
@@ -1574,6 +1607,10 @@ interface ReadingState {
    *  neighbor that analysis listed is moved onto from outside its box. */
   at: { x: number; y: number };
   atFrom: FrameAnalysis | null;
+  /** True when the hold began from a pre-move cached analysis (while a newer capture was already
+   *  in flight or the playing video had moved past that frame's time): the very first fresh
+   *  analysis may supersede it with the card actually under the pointer now, then clears it. */
+  provisional: boolean;
 }
 
 /** The rectangle enclosing both boxes. */

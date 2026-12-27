@@ -794,13 +794,16 @@ Test: `session-core.test.ts:285`, `session-core.test.ts:298`, `scheduler.test.ts
 
 Under the reading hold, a shown card stays while the pointer stays on the area it was seen in, with
 no time limit, after the card moves or is covered. A cut does not end it. Leaving the area or the
-picture, a seek, a new source or a stopped worker end it.
+picture, a seek, a new source or a stopped worker end it. When a hold begins provisionally from a
+previously cached frame on a playing video (or while a newer look is already in flight), the first
+fresh analysis that arrives may supersede that stale card with the card now under the pointer, then
+locks onto it.
 
 Example: the pointer rests on a card; a player picks it up 3 s later: the tooltip stays until the
 pointer leaves that spot.
 
 Test: `session-core.test.ts:698`, `session-core.test.ts:836`, `session-core.test.ts:851`,
-`session-core.test.ts:858`, `session-core.test.ts:1364`; harness check move-off-clears
+`session-core.test.ts:858`, `session-core.test.ts:1364`, `session-core.test.ts:3140`; harness check move-off-clears
 
 ### S-W5 — Under the reading hold, moving onto an overlapping card shows it
 
