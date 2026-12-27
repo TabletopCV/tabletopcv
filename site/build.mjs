@@ -816,6 +816,7 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
   <div class="demo-footer-links">
     <a href="/inspect/">Replay inspector</a>
     <a href="/packs/">Build a game pack</a>
+    <a href="https://discord.gg/dsmmyU6RTG" target="_blank" rel="noopener noreferrer">Discord</a>
     <a href="/notices.txt">Third-party notices</a>
     <a href="/privacy/">Privacy</a>
   </div>

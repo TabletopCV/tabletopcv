@@ -15,7 +15,15 @@ const THEME_STORE = "color-scheme";
 // Opt-in community projects built on TabletopCV.
 // Add one entry after receiving explicit permission from the author:
 // { name: "Project", game: "Game", blurb: "One-line summary", url: "https://...", author: "@handle" }
-const COMMUNITY_PROJECTS = [];
+const COMMUNITY_PROJECTS = [
+  {
+    name: "Scryframe",
+    game: "Magic: The Gathering",
+    blurb: "MTG hover extension with Scryfall previews",
+    url: "https://chromewebstore.google.com/detail/scryframe/mlmogdcgfhbhanmnhimogapcipponohj",
+    author: "Yureeh",
+  },
+];
 
 const FALLBACK_GAMES = {
   riftbound: {

@@ -563,6 +563,7 @@ function renderDocsShell({
         <a href="/inspect/">Replay inspector</a>
         <a href="/docs/">Docs</a>
         <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://discord.gg/dsmmyU6RTG" target="_blank" rel="noopener noreferrer">Discord</a>
         <a href="https://pypi.org/project/tabletopcv/" target="_blank" rel="noopener noreferrer">PyPI (v${escapeHtml(version)})</a>
         <a href="https://www.npmjs.com/package/@tabletopcv/core" target="_blank" rel="noopener noreferrer">npm (@tabletopcv/core)</a>
         <a href="/privacy/">Privacy</a>
