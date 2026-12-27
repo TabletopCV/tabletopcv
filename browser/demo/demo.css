@@ -25,31 +25,32 @@ a.quiet:hover { color: var(--accent-soft); }
 /* The hosted page's links, one under the other, where the local page has its one link. */
 .page-links { display: grid; justify-items: end; gap: var(--space-1); white-space: nowrap; padding-top: var(--space-2); }
 
-main { display: grid; gap: var(--space-3); }
+main { display: grid; gap: var(--space-3); min-width: 0; }
 
 /* The game picker of a hosted build with games: the choices in a row, and what the chosen game is
    under them. A third game takes a place in the row like the others. */
 .games {
   display: grid; gap: var(--space-3); padding: var(--space-4); border: var(--line) solid var(--border);
-  border-radius: var(--radius-lg); background: var(--panel);
+  border-radius: var(--radius-lg); background: var(--panel); min-width: 0;
 }
-.choices { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; border: 0; }
+.choices { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; border: 0; min-width: 0; }
 .choices legend { padding: 0; margin-bottom: var(--space-2); font-weight: 600; color: var(--ink-strong); }
 .choice {
-  display: inline-flex; gap: var(--space-2); align-items: center; padding: var(--space-2) var(--space-4);
+  display: inline-flex; gap: var(--space-2); align-items: center; max-width: 100%; padding: var(--space-2) var(--space-4);
   border: var(--line) solid var(--border-strong); border-radius: var(--radius-md); background: var(--raised);
   color: var(--ink-strong); font-weight: 600; cursor: pointer;
 }
 .choice:has(input:checked) { border-color: var(--accent); background: var(--wash-accent); }
 .choice:has(input:focus-visible) { outline: var(--focus-ring); outline-offset: var(--line-strong); }
 .choice input { accent-color: var(--accent-strong); margin: 0; }
-.game-state { font-size: var(--text); }
+.game-state { font-size: var(--text); overflow-wrap: anywhere; }
 /* A model that is downloading or being prepared: the mark pulses, so the page never looks stuck. */
 .state[data-tone="busy"] .mark { animation: busy 1.2s ease-in-out infinite; }
 @keyframes busy { 50% { opacity: 0.3; } }
 @media (prefers-reduced-motion: reduce) { .state[data-tone="busy"] .mark { animation: none; } }
-.game-about { display: grid; gap: var(--space-2); }
-.game-notes { display: grid; gap: var(--space-1); max-width: 80ch; }
+.game-about { display: grid; gap: var(--space-2); min-width: 0; }
+.game-notes { display: grid; gap: var(--space-1); max-width: 80ch; overflow-wrap: anywhere; }
+.game-about p { overflow-wrap: anywhere; }
 .examples { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 
 /* Controls. */
@@ -93,7 +94,7 @@ progress { accent-color: var(--accent); width: 100%; }
 
 /* The stage: a drop zone until it holds a file. */
 .stage {
-  position: relative; display: grid; place-items: center; min-height: var(--stage-min-height);
+  position: relative; display: grid; place-items: center; min-width: 0; min-height: var(--stage-min-height);
   border: var(--line) solid var(--border); border-radius: var(--radius-xl); background: var(--bg-deep); overflow: hidden;
 }
 .stage[data-holds="drop"], .stage[data-holds="opening"]:has(.dropzone:not([hidden])) {
@@ -126,10 +127,11 @@ main[data-step="model"] .stage[data-holds="drop"] { aspect-ratio: auto; border-c
 #tooltip-id { color: var(--muted); font-size: var(--text-small); }
 
 /* Under the stage: the file, the model, the state. */
-.bar { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); align-items: center; }
+.bar { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); align-items: center; min-width: 0; }
 .file-name { font-weight: 600; color: var(--ink-strong); overflow-wrap: anywhere; }
 .bar .check { margin-left: auto; }
-.model { display: grid; gap: var(--space-3); }
+.model { display: grid; gap: var(--space-3); min-width: 0; }
+.model p { overflow-wrap: anywhere; }
 main[data-step="model"] .model { padding: var(--space-5); border: var(--line) solid var(--border-strong); border-radius: var(--radius-xl); background: var(--panel); }
 /* A release folder on this computer: two folder buttons, and what was found in the folder. */
 .local-release { display: grid; gap: var(--space-2); }
@@ -262,4 +264,9 @@ tr[data-kind="other"] .result { color: var(--muted); }
   main { gap: var(--space-2); }
   .fields { grid-template-columns: 1fr; gap: var(--space-2); }
   .steps > li { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .page-head { flex-direction: column; gap: var(--space-2); }
+  .page-links { justify-items: start; white-space: normal; padding-top: 0; }
+  .bar .check { margin-left: 0; }
 }

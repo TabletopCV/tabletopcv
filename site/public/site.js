@@ -50,6 +50,14 @@ const FALLBACK_GAMES = {
       rotated: { name: "Mew ex", id: "MEW-151", state: "rotated", meta: "Pokémon · Rotated" },
     },
   },
+  vanguard: {
+    label: "Vanguard",
+    cards: {
+      locked: { name: "Valgrowth of Expansive Summer", id: "DZ-BT12-038EN", state: "locked", meta: "Vanguard · Zero-shot lock" },
+      held: { name: "Varga Dragres", id: "DZ-BT01-001", state: "held", meta: "Vanguard · Held under hand" },
+      rotated: { name: "Blaze Maiden, Parama", id: "D-BT01-040", state: "rotated", meta: "Vanguard · Rested" },
+    },
+  },
 };
 
 function safeMediaUrl(rel) {
@@ -125,15 +133,19 @@ function initFallbackStage() {
   const hitBtns = Array.from(hitsEl.querySelectorAll(".hit-card"));
   const cardGroups = Array.from(fallbackGroup.querySelectorAll(".ph-selectable"));
 
-  let currentGame = "pokemon";
+  let currentGame = "riftbound";
   let currentSlot = "locked";
 
   function sync() {
-    const game = FALLBACK_GAMES[currentGame] || FALLBACK_GAMES.pokemon;
+    const game = FALLBACK_GAMES[currentGame] || FALLBACK_GAMES.riftbound;
     const card = game.cards[currentSlot] || game.cards.locked;
 
     for (const tab of gameTabs) {
-      tab.setAttribute("aria-selected", String(tab.getAttribute("data-game") === currentGame));
+      const isSelected = tab.getAttribute("data-game") === currentGame;
+      tab.setAttribute("aria-selected", String(isSelected));
+      if (isSelected && typeof tab.scrollIntoView === "function") {
+        tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     }
     for (const btn of hitBtns) {
       btn.setAttribute("aria-pressed", String(btn.getAttribute("data-ph-card") === currentSlot));
@@ -273,7 +285,11 @@ function initRealMediaStage(manifest) {
     activeCardIdx = typeof game.defaultCard === "number" && cards[game.defaultCard] ? game.defaultCard : 0;
 
     for (let i = 0; i < gameTabs.length; i += 1) {
-      gameTabs[i].setAttribute("aria-selected", String(i === gameIdx));
+      const isSelected = i === gameIdx;
+      gameTabs[i].setAttribute("aria-selected", String(isSelected));
+      if (isSelected && typeof gameTabs[i].scrollIntoView === "function") {
+        gameTabs[i].scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     }
 
     const stillUrl = safeMediaUrl(game.still);
@@ -487,6 +503,7 @@ function initPathTabs() {
     for (let i = 0; i < tabs.length; i += 1) {
       const isSelected = tabs[i] === selected;
       tabs[i].setAttribute("aria-selected", String(isSelected));
+      tabs[i].toggleAttribute("focusgroupstart", isSelected);
       tabs[i].tabIndex = isSelected ? 0 : -1;
       if (isSelected) {
         panels[i].removeAttribute("hidden");
@@ -506,6 +523,21 @@ function initPathTabs() {
   for (let i = 0; i < panels.length; i += 1) {
     panels[i].addEventListener("beforematch", () => activate(tabs[i]));
   }
+
+  // Deep-link hash support (#watch, #create, #build) so links like /#create open the walkthrough tab directly.
+  const activateFromHash = () => {
+    const slug = location.hash.replace(/^#/, "").toLowerCase();
+    if (!slug) return;
+    const match = tabs.find((tab) => tab.id === `tab-${slug}`);
+    if (!match) return;
+    activate(match);
+    const section = document.getElementById("start");
+    if (section && typeof section.scrollIntoView === "function") {
+      section.scrollIntoView({ block: "start" });
+    }
+  };
+  activateFromHash();
+  window.addEventListener("hashchange", activateFromHash);
 
   wireArrowNavigation(tablist, tabs, (tab) => activate(tab, true));
 }

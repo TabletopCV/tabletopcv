@@ -69,7 +69,6 @@ let resvgInitPromise = null;
 
 function darkBrandHeader(activeRoute, repoUrl) {
   const demoCurrent = activeRoute === "demo" ? ' aria-current="page"' : "";
-  const inspectCurrent = activeRoute === "inspect" ? ' aria-current="page"' : "";
   return `<header class="tcv-header tcv-header--dark">
   <div class="tcv-header-inner">
     <a class="tcv-brand" href="/" aria-label="TabletopCV home">
@@ -84,9 +83,7 @@ function darkBrandHeader(activeRoute, repoUrl) {
     </a>
     <nav class="tcv-nav" aria-label="Primary">
       <a href="/demo/"${demoCurrent}>Demo</a>
-      <a href="/packs/">Packs</a>
       <a href="/docs/">Docs</a>
-      <a class="tcv-wide" href="/inspect/"${inspectCurrent}>Inspector</a>
       <a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
     </nav>
   </div>
@@ -265,6 +262,8 @@ function bundleDeployMedia(mediaDir, out) {
   const rewritten = {
     ...(raw.reel ? { reel: copySafeMediaFile(mediaDir, raw.reel, outMediaDir) } : {}),
     ...(raw.reelPoster ? { reelPoster: copySafeMediaFile(mediaDir, raw.reelPoster, outMediaDir) } : {}),
+    ...(raw.walkthrough ? { walkthrough: copySafeMediaFile(mediaDir, raw.walkthrough, outMediaDir) } : {}),
+    ...(raw.walkthroughPoster ? { walkthroughPoster: copySafeMediaFile(mediaDir, raw.walkthroughPoster, outMediaDir) } : {}),
     defaultGame: typeof raw.defaultGame === "string" ? raw.defaultGame : raw.games[0].id,
     games: raw.games.map((game) => {
       const still = copySafeMediaFile(mediaDir, game.still, outMediaDir);
@@ -284,7 +283,15 @@ function bundleDeployMedia(mediaDir, out) {
 
   const defaultGame = rewritten.games.find((g) => g.id === rewritten.defaultGame) ?? rewritten.games[0];
   const defaultCard = defaultGame.cards[defaultGame.defaultCard ?? 0] ?? defaultGame.cards[0] ?? null;
-  return { rewritten, defaultGame, defaultCard };
+  const rawOnePiece = raw.games.find((g) => g.id === "onepiece");
+  const onePieceSampleFile =
+    rawOnePiece && typeof rawOnePiece.still === "string" && existsSync(resolve(mediaDir, rawOnePiece.still.replace(/^\/+/, "")))
+      ? resolve(mediaDir, rawOnePiece.still.replace(/^\/+/, ""))
+      : null;
+  const walkthroughMedia = rewritten.walkthrough
+    ? { src: rewritten.walkthrough, poster: rewritten.walkthroughPoster ?? null }
+    : null;
+  return { rewritten, defaultGame, defaultCard, onePieceSampleFile, walkthroughMedia };
 }
 
 function sha256Hex(buf) {
@@ -560,17 +567,25 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
     fontNotices.push(`${"-".repeat(78)}\n${font.label}\nPackage: ${font.pkg}\n\n${licenseText}\n`);
   }
 
-  // 2. Copy showcase landing page (/), /packs/, /privacy/, /docs/ assets, shared brand.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
-  for (const name of ["brand.css", "site.css", "site.js", "docs.css", "docs.js", "theme-init.js"]) {
+  // 2. Copy showcase landing page (/), /packs/, /privacy/, /docs/ assets, shared brand.css, demo-hosted.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
+  for (const name of ["brand.css", "site.css", "site.js", "docs.css", "docs.js", "demo-hosted.css", "theme-init.js"]) {
     copyFileSync(join(publicDir, name), join(out, name));
   }
   copyFileSync(join(publicDir, "packs", "index.html"), join(out, "packs", "index.html"));
   copyFileSync(join(publicDir, "privacy", "index.html"), join(out, "privacy", "index.html"));
   const toyPackResult = buildHostedToyPack({ toy, toyPackDir: toyPack, out });
-  const docsResult = await buildDocs({ repoRoot, outDir: out, repoUrl: pages.REPOSITORY_URL });
+
+  const mediaBundle = media ? bundleDeployMedia(media, out) : null;
+  const docsResult = await buildDocs({
+    repoRoot,
+    outDir: out,
+    repoUrl: pages.REPOSITORY_URL,
+    walkthroughMedia: mediaBundle?.walkthroughMedia ?? null,
+  });
+
   let indexHtml = readFileSync(join(publicDir, "index.html"), "utf-8");
-  if (media) {
-    const { defaultGame, defaultCard } = bundleDeployMedia(media, out);
+  if (mediaBundle) {
+    const { defaultGame, defaultCard, walkthroughMedia } = mediaBundle;
     indexHtml = replaceOnce(
       indexHtml,
       "<!-- TABLETOPCV_MEDIA_META -->",
@@ -599,21 +614,36 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
         : "",
       "index.html",
     );
+    indexHtml = replaceOnce(
+      indexHtml,
+      "<!-- TABLETOPCV_WALKTHROUGH_MEDIA -->",
+      walkthroughMedia
+        ? `<div class="path-video-wrap"><video class="path-video" controls playsinline loading="lazy" preload="none" width="1280" height="720"${walkthroughMedia.poster ? ` poster="${escapeAttr(walkthroughMedia.poster)}"` : ""} src="${escapeAttr(walkthroughMedia.src)}"></video><p class="path-video-cap">0:33 walkthrough: from card list &amp; match clip to live hovers.</p></div>`
+        : "",
+      "index.html",
+    );
   } else {
     indexHtml = replaceOnce(indexHtml, "  <!-- TABLETOPCV_MEDIA_META -->\n", "", "index.html");
     indexHtml = replaceOnce(indexHtml, "                <!-- TABLETOPCV_HERO_STILL -->\n", "", "index.html");
     indexHtml = replaceOnce(indexHtml, "                <!-- TABLETOPCV_HERO_THUMB -->\n", "", "index.html");
+    indexHtml = replaceOnce(indexHtml, "                  <!-- TABLETOPCV_WALKTHROUGH_MEDIA -->\n", "", "index.html");
   }
   writeFileSync(join(out, "index.html"), indexHtml, "utf-8");
   writeFileSync(join(out, "favicon.svg"), FAVICON_SVG, "utf-8");
   writeFileSync(join(out, "og-image.png"), await renderOgPng(browserRequire));
   writeFileSync(join(out, "notices.txt"), `${notices.noticesFor(browserRoot).trimEnd()}\n\n${fontNotices.join("\n")}`, "utf-8");
 
-  // 3. Build hosted /demo/ reusing browser/scripts/pages.mjs with real One Piece models FIRST.
+  // 3. Build hosted /demo/ reusing browser/scripts/pages.mjs with Kenbunshoku One Piece + local pack loader
+  //    (no Toy practice radio on tabletop.cv/demo/) and preloaded One Piece sample frame when --media is provided.
   const demoDir = join(out, "demo");
-  await pages.buildPages({ games: "one-piece,local,toy", toy, out: demoDir });
+  const onePieceSampleFile = mediaBundle?.onePieceSampleFile ?? null;
+  await pages.buildPages({
+    games: "one-piece,local",
+    ...(onePieceSampleFile ? { sampleOnePiece: onePieceSampleFile } : {}),
+    out: demoDir,
+  });
 
-  // Unify /demo/index.html on the shared brand header, self-hosted fonts, and favicon.
+  // Unify /demo/index.html on the shared 3-item brand header, 2-column stage+rail layout, self-hosted fonts, and favicon.
   let demoHtml = readFileSync(join(demoDir, "index.html"), "utf-8");
   demoHtml = replaceOnce(demoHtml, "<title>Card recognition demo</title>", "<title>Live demo | TabletopCV</title>", "demo/index.html");
   demoHtml = replaceOnce(
@@ -624,20 +654,133 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
   );
   demoHtml = replaceOnce(
     demoHtml,
-    '<link rel="icon" href="data:,">\n<link rel="stylesheet" href="theme.css">',
-    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="stylesheet" href="/brand.css">\n<link rel="stylesheet" href="theme.css">',
+    '<link rel="icon" href="data:,">\n<link rel="stylesheet" href="theme.css">\n<link rel="stylesheet" href="demo.css">',
+    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="stylesheet" href="/brand.css">\n<link rel="stylesheet" href="theme.css">\n<link rel="stylesheet" href="demo.css">\n<link rel="stylesheet" href="/demo-hosted.css">',
+    "demo/index.html",
+  );
+  const demoHeadNeedle = `<body>
+<header class="page-head">
+  <div>
+    <h1>Card recognition demo</h1>
+    <p class="lede">Drop a video or screenshot of a game, then hover a card to see its name. Nothing leaves this computer.</p>
+    <p id="hosted-note" class="lede" hidden></p>
+  </div>
+  ${pages.HOSTED_LINKS}
+</header>
+
+<main id="page" data-step="file">`;
+  const hasSampleLead = onePieceSampleFile
+    ? `A real One Piece match frame is already loaded. <span class="tcv-hov">Hover or click a card</span><span class="tcv-tap">Tap a card</span> to see its name. Nothing leaves this computer.`
+    : `Drop a video or screenshot of a One Piece match, then <span class="tcv-hov">hover or click a card</span><span class="tcv-tap">tap a card</span> to see its name. Nothing leaves this computer.`;
+  demoHtml = replaceOnce(
+    demoHtml,
+    demoHeadNeedle,
+    `<body class="tcv-demo-page">
+${darkBrandHeader("demo", pages.REPOSITORY_URL)}
+<div class="tcv-demo-wrap">
+<header class="tcv-demo-head">
+  <h1>Card recognition demo</h1>
+  <p class="lede">${hasSampleLead}</p>
+  <p id="hosted-note" class="lede" hidden></p>
+</header>
+
+<div class="demo-game-bar" role="group" aria-label="Active game model">
+  <span id="active-game-chip" class="demo-game-chip">Kenbunshoku (One Piece Card Game)</span>
+  <button id="local-toggle" class="demo-local-toggle" type="button" aria-expanded="false" hidden>Built a pack for another game? Load it from this computer</button>
+</div>
+
+<main id="page" data-step="file">`,
+    "demo/index.html",
+  );
+  // Wrap the stage + right control rail cleanly inside `.demo-workbench` and move `#all-boxes` into the rail.
+  demoHtml = replaceOnce(
+    demoHtml,
+    `  <!-- The file step. The stage is the drop zone: choosing or dropping a file starts. -->
+  <section id="stage" class="stage" data-holds="drop" aria-label="The file">`,
+    `  <div class="demo-workbench">
+  <div class="demo-stage-col">
+  <section id="stage" class="stage" data-holds="drop" aria-label="Match frame stage">`,
     "demo/index.html",
   );
   demoHtml = replaceOnce(
     demoHtml,
-    "<body>\n<header class=\"page-head\">",
-    `<body>\n${darkBrandHeader("demo", pages.REPOSITORY_URL)}\n<header class="page-head">`,
+    `      <p id="hint" class="hint" hidden>Move over a face-up card</p>
+    </div>`,
+    `      <span id="stage-badge" class="demo-stage-badge" hidden>Sample match frame</span>
+      <p id="hint" class="hint" hidden><span class="tcv-hov">Hover or click a card</span><span class="tcv-tap">Tap a card</span></p>
+    </div>`,
     "demo/index.html",
   );
   demoHtml = replaceOnce(
     demoHtml,
-    pages.HOSTED_LINKS,
-    `<span class="page-links"><a class="quiet" href="/inspect/">Replay inspector</a><a class="quiet" href="/notices.txt">Third-party notices</a></span>`,
+    `  <div id="file-bar" class="bar" hidden>
+    <span id="file-name" class="file-name"></span>
+    <span id="file-note" class="quiet"></span>
+    <button id="change-file" class="button" type="button">Change file</button>
+    <label class="check"><input id="all-boxes" type="checkbox"> Show detected boxes</label>
+  </div>`,
+    `  <div id="file-bar" class="bar" hidden>
+    <span id="file-name" class="file-name"></span>
+    <span id="file-note" class="quiet"></span>
+    <button id="change-file" class="button" type="button">Change file</button>
+  </div>
+  </div>
+
+  <aside id="demo-rail" class="demo-rail" aria-label="Model status and file controls">
+    <p id="rail-state" class="rail-status" data-tone="busy" role="status">
+      <i class="rail-dot" aria-hidden="true"></i>
+      <span id="rail-state-text">Loading Kenbunshoku One Piece models (~10 MB)...</span>
+      <span id="rail-progress" class="rail-progress"></span>
+    </p>
+    <div class="rail-actions">
+      <button id="rail-choose-clip" class="rail-btn rail-btn--primary" type="button">Use your own clip</button>
+      <button id="rail-back-sample" class="rail-btn" type="button" hidden>Back to sample</button>
+    </div>
+    <p class="rail-help">A screenshot works too. You can also drop a file anywhere on the frame.</p>
+    <label class="rail-boxes"><input id="all-boxes" type="checkbox"> Show detected boxes</label>
+    <ul id="rail-facts" class="rail-facts">
+      <li>Names only: no card image is shown or downloaded.</li>
+      <li>Unofficial fan project, not affiliated with Bandai.</li>
+      <li><a href="${pages.ONE_PIECE_PAGE}" target="_blank" rel="noopener noreferrer">Models: Kenbunshoku One Piece lightweight ~10 MB release B2.1 (Apache-2.0)</a></li>
+    </ul>
+  </aside>
+  </div>`,
+    "demo/index.html",
+  );
+  demoHtml = replaceOnce(
+    demoHtml,
+    `  <details id="options" class="disclosure">`,
+    `  <div class="demo-disclosures">\n  <details id="options" class="disclosure">`,
+    "demo/index.html",
+  );
+  demoHtml = replaceOnce(
+    demoHtml,
+    `  </details>
+</main>`,
+    `  </details>
+  </div>
+</main>
+
+<section class="demo-next" aria-labelledby="demo-next-title">
+  <h2 id="demo-next-title">Now try it on your game.</h2>
+  <ol class="demo-next-steps">
+    <li><b>1</b><span>Drop your own One Piece clip or screenshot on the frame above.</span></li>
+    <li><b>2</b><span>For any other game, put your card list and card images in a folder.</span></li>
+    <li><b>3</b><span>Point Claude Code or Codex at the repo guide to build a pack, then load it here.</span></li>
+  </ol>
+  <div class="demo-next-actions">
+    <a class="demo-cta demo-cta--primary" href="/docs/">Read the docs</a>
+    <a class="demo-cta" href="/#create">Watch the 0:33 walkthrough</a>
+  </div>
+</section>
+
+<footer class="demo-footer">
+  <a href="/inspect/">Replay inspector</a>
+  <a href="/packs/">Build a game pack</a>
+  <a href="/notices.txt">Third-party notices</a>
+  <a href="/privacy/">Privacy</a>
+</footer>
+</div>`,
     "demo/index.html",
   );
   writeFileSync(join(demoDir, "index.html"), demoHtml, "utf-8");
@@ -661,24 +804,26 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
   for (const name of ["theme.css", "demo.css", "inspect.css"]) {
     copyFileSync(join(browserRoot, "demo", name), join(out, "inspect", name));
   }
+  pages.copyToy(toy, join(out, "inspect"));
 
   const inspectPresets = [
     {
-      label: "Toy game (practice)",
-      releaseUrl: "/demo/games/toy/release/release.json",
-      imagesBase: "/demo/games/toy/images/",
-      sampleFile: "/demo/games/toy/table.png",
-      sampleName: "table.png",
+      label: "Kenbunshoku (One Piece Card Game)",
+      releaseUrl: `${pages.ONE_PIECE_PAGE}/resolve/${pages.ONE_PIECE_REVISION}/release.json`,
+      ...(onePieceSampleFile ? { sampleFile: "/demo/sample-onepiece.webp", sampleName: "sample-onepiece.webp" } : {}),
     },
     {
-      label: "One Piece (Kenbunshoku)",
-      releaseUrl: `${pages.ONE_PIECE_PAGE}/resolve/${pages.ONE_PIECE_REVISION}/release.json`,
+      label: "Toy game (practice)",
+      releaseUrl: "/inspect/games/toy/release/release.json",
+      imagesBase: "/inspect/games/toy/images/",
+      sampleFile: "/inspect/games/toy/table.png",
+      sampleName: "table.png",
     },
   ];
   let inspectHtml = readFileSync(join(browserRoot, "demo", "inspect.html"), "utf-8");
   inspectHtml = replaceOnce(
     inspectHtml,
-    "<title>Vision Debug Inspector — CardVision</title>",
+    "<title>Vision Debug Inspector | TabletopCV</title>",
     `<meta name="tabletopcv-inspect-presets" content="${escapeAttr(JSON.stringify(inspectPresets))}">\n<title>Vision Debug Inspector | TabletopCV</title>`,
     "inspect/index.html",
   );

@@ -190,15 +190,15 @@ export const HOSTED_GAMES = {
     credit: null,
   },
   "one-piece": {
-    label: "One Piece Card Game (Kenbunshoku models)",
+    label: "Kenbunshoku (One Piece Card Game)",
     models: "the One Piece models",
     bundled: false,
     release: `${ONE_PIECE_PAGE}/resolve/${ONE_PIECE_REVISION}/release.json`,
     notes: [
-      "Drop a screenshot or a video of your own game. Names only: no card image is shown or downloaded.",
+      "Names only: no card image is shown or downloaded.",
       "Unofficial fan project, not affiliated with Bandai.",
     ],
-    credit: { text: "Models: Kenbunshoku One Piece release B2.1 (Apache-2.0)", href: ONE_PIECE_PAGE },
+    credit: { text: "Models: Kenbunshoku One Piece lightweight ~10 MB release B2.1 (Apache-2.0)", href: ONE_PIECE_PAGE },
   },
   local: {
     label: "Your game (files on this computer)",
@@ -229,7 +229,7 @@ export function gameNames(text) {
  * bundled one), the folder of its card images relative to the page (or null: names only), the
  * example files a button opens, the lines that say what it is, and a credit line with a link.
  */
-export function pickerGames(names) {
+export function pickerGames(names, { sampleOnePiece = null } = {}) {
   return names.map((id) => {
     const game = HOSTED_GAMES[id];
     if (game.bundled) {
@@ -243,7 +243,10 @@ export function pickerGames(names) {
       };
     }
     if (game.local) return { id, label: game.label, models: game.models, release: null, local: true, images: null, examples: [], notes: game.notes, credit: game.credit };
-    return { id, label: game.label, models: game.models, release: game.release, images: null, examples: [], notes: game.notes, credit: game.credit };
+    const examples = id === "one-piece" && typeof sampleOnePiece === "string" && sampleOnePiece.trim() !== ""
+      ? [{ label: "Sample One Piece match frame", path: sampleOnePiece.trim(), autoLoad: true }]
+      : [];
+    return { id, label: game.label, models: game.models, release: game.release, images: null, examples, notes: game.notes, credit: game.credit };
   });
 }
 
@@ -256,7 +259,7 @@ export function gamesPolicy(games) {
     if (!checked.release) throw new Error(`game ${game.id}: ${checked.problem}`);
     return checked.release;
   });
-  return contentSecurityPolicy(remote, { images: games.some((game) => game.images !== null) });
+  return contentSecurityPolicy(remote, { images: games.some((game) => game.images !== null || game.examples.length > 0) });
 }
 
 /** A plain file name, as a release pins its files and a catalog names its images: no folder. */
@@ -341,16 +344,23 @@ export const PAGES_DIST = join(root, "dist", "pages");
  * same inputs give the same bytes. Returns the release (or null), the games (or null) and the
  * files written.
  */
-export async function buildPages({ releaseUrl, games: gamesText, toy, out = PAGES_DIST }) {
+export async function buildPages({ releaseUrl, games: gamesText, toy, sampleOnePiece = null, out = PAGES_DIST }) {
   let checked = { release: null };
   let games = null;
+  let sampleDestName = null;
   if (gamesText !== undefined) {
     if (releaseUrl !== undefined) throw new Error("give --release-url or --games, not both");
     const named = gameNames(gamesText);
     if (named.problem) throw new Error(named.problem);
     if (named.games.includes("toy") && (toy === undefined || toy === "")) throw new Error(`--games names toy: give --toy FOLDER, the toy game's folder. ${TOY_HOW}`);
     if (!named.games.includes("toy") && toy !== undefined) throw new Error("--toy is given, and --games does not name toy");
-    games = pickerGames(named.games);
+    if (sampleOnePiece) {
+      if (!named.games.includes("one-piece")) throw new Error("--sample-onepiece is given, and --games does not name one-piece");
+      if (!existsSync(sampleOnePiece)) throw new Error(`--sample-onepiece: file not found (${sampleOnePiece})`);
+      const extMatch = /\.(webp|png|jpe?g|avif)$/i.exec(sampleOnePiece);
+      sampleDestName = `sample-onepiece${extMatch ? extMatch[0].toLowerCase() : ".webp"}`;
+    }
+    games = pickerGames(named.games, { sampleOnePiece: sampleDestName });
     gamesPolicy(games);
   } else {
     checked = releaseAddress(releaseUrl);
@@ -371,5 +381,6 @@ export async function buildPages({ releaseUrl, games: gamesText, toy, out = PAGE
   if (named.size === 0) throw new Error("lib/worker.js names no ONNX Runtime file: the hosted build does not know which to copy");
   for (const name of [...named].sort()) copyFileSync(join(ortDist, name), join(out, "lib", name));
   if (games?.some((game) => game.id === "toy")) copyToy(toy, out);
+  if (sampleOnePiece && sampleDestName) copyFileSync(sampleOnePiece, join(out, sampleDestName));
   return { release: checked.release, games, files: siteFiles(out) };
 }

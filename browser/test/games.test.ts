@@ -69,15 +69,21 @@ describe("the games a hosted build can offer", () => {
     const [onePiece] = pickerGames(["one-piece"]);
     expect(onePiece).toEqual({
       id: "one-piece",
-      label: "One Piece Card Game (Kenbunshoku models)",
+      label: "Kenbunshoku (One Piece Card Game)",
       models: "the One Piece models",
       release: ONE_PIECE_RELEASE,
       images: null,
       examples: [],
       notes: [expect.stringContaining("Names only"), "Unofficial fan project, not affiliated with Bandai."],
-      credit: { text: "Models: Kenbunshoku One Piece release B2.1 (Apache-2.0)", href: ONE_PIECE_PAGE },
+      credit: { text: "Models: Kenbunshoku One Piece lightweight ~10 MB release B2.1 (Apache-2.0)", href: ONE_PIECE_PAGE },
     });
     expect(ONE_PIECE_PAGE).toBe("https://huggingface.co/ryangdev/kenbunshoku-onepiece");
+
+    const [withSample] = pickerGames(["one-piece"], { sampleOnePiece: "sample-onepiece.webp" });
+    expect(withSample?.examples).toEqual([{ label: "Sample One Piece match frame", path: "sample-onepiece.webp", autoLoad: true }]);
+    expect(gamesPolicy([withSample!])).toContain("; img-src 'self' blob: data:; ");
+    expect(parseGames(JSON.stringify([withSample]), PAGE)).toEqual([withSample]);
+    expect(parseGames(JSON.stringify([{ ...withSample, examples: [{ label: "Bad", path: "sample-onepiece.webp", autoLoad: false }] }]), PAGE)).toEqual([]);
   });
 
   it("give the visitor's own game no release address, no images and no examples: its files are chosen on this computer", () => {

@@ -477,9 +477,7 @@ function renderDocsShell({
       </a>
       <nav class="tcv-nav" aria-label="Primary">
         <a href="/demo/">Demo</a>
-        <a href="/packs/">Packs</a>
         <a href="/docs/" aria-current="page">Docs</a>
-        <a class="tcv-wide" href="/inspect/">Inspector</a>
         <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
         <button type="button" class="tcv-theme-toggle" id="theme-toggle">
           <span class="theme-opt-dark">
@@ -561,7 +559,8 @@ function renderDocsShell({
   <footer class="site-footer">
     <div class="wrap footer-row">
       <nav class="footer-links" aria-label="Footer">
-        <a href="/packs/">Packs</a>
+        <a href="/packs/">Build a game pack</a>
+        <a href="/inspect/">Replay inspector</a>
         <a href="/docs/">Docs</a>
         <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://pypi.org/project/tabletopcv/" target="_blank" rel="noopener noreferrer">PyPI (v${escapeHtml(version)})</a>
@@ -608,7 +607,7 @@ function renderDocsIndexBody(summariesBySlug) {
       badge: "Extension",
       title: "Browser Extension",
       slug: "extension",
-      blurb: "Load packs into the built-in Chrome Mode A extension or build a custom extension.",
+      blurb: "Load Game Packs into the TabletopCV extension or build a custom extension.",
     },
   ];
 
@@ -659,7 +658,7 @@ function renderDocsIndexBody(summariesBySlug) {
 }
 
 /** Compile `docs/*.md` into `<outDir>/docs/` and `<outDir>/docs/search-index.json`. */
-export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.com/ryangswe/tabletopcv" }) {
+export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.com/ryangswe/tabletopcv", walkthroughMedia = null }) {
   const browserRoot = join(repoRoot, "browser");
   const docsSrcDir = join(repoRoot, "docs");
   const docsOutDir = join(outDir, "docs");
@@ -803,7 +802,17 @@ export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.co
     };
 
     marked.use({ renderer });
-    const bodyHtml = marked.parse(rawMd);
+    let bodyHtml = marked.parse(rawMd);
+    if (slug === "start-here" && walkthroughMedia?.src) {
+      const posterAttr = walkthroughMedia.poster ? ` poster="${escapeHtml(walkthroughMedia.poster)}"` : "";
+      const walkthroughBlock = `<figure class="docs-walkthrough"><video controls playsinline preload="none" width="1280" height="720"${posterAttr} src="${escapeHtml(walkthroughMedia.src)}"></video><figcaption>0:33 walkthrough: from a card list and match video to live card hovers.</figcaption></figure>\n`;
+      const h1End = bodyHtml.indexOf("</h1>");
+      if (h1End >= 0) {
+        bodyHtml = `${bodyHtml.slice(0, h1End + 5)}\n${walkthroughBlock}${bodyHtml.slice(h1End + 5)}`;
+      } else {
+        bodyHtml = `${walkthroughBlock}${bodyHtml}`;
+      }
+    }
     const summary = extractSummary(rawMd);
     const h1Match = rawMd.match(/^#\s+(.+)$/m);
     const pageHeading = h1Match ? stripInlineMarkdown(h1Match[1]) : navTitle;

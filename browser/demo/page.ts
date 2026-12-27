@@ -123,7 +123,7 @@ export interface Game {
   /** The folder of its card images, relative to the page, or null: the tooltip shows names only. */
   images: string | null;
   /** Files bundled with the site that a button opens, as if they had been chosen. */
-  examples: { label: string; path: string }[];
+  examples: { label: string; path: string; autoLoad?: true }[];
   /** What the page says about the game when it is chosen. */
   notes: string[];
   /** Whose models these are, with a link. */
@@ -206,13 +206,13 @@ export function parseGames(text: string, pageUrl: string): Game[] {
     // The visitor's own folder: no release address, no images on the site, no examples.
     if (local === true ? release !== null || images !== null || !Array.isArray(examples) || examples.length > 0 : !(isHttps(release) || isSitePath(release, pageUrl))) continue;
     if (images !== null && !isSitePath(images, pageUrl)) continue;
-    if (!Array.isArray(examples) || !examples.every((one) => one !== null && typeof one === "object" && isText(one.label) && isSitePath(one.path, pageUrl))) continue;
+    if (!Array.isArray(examples) || !examples.every((one) => one !== null && typeof one === "object" && isText(one.label) && isSitePath(one.path, pageUrl) && (one.autoLoad === undefined || one.autoLoad === true))) continue;
     if (!Array.isArray(notes) || !notes.every(isText)) continue;
     const linked = credit !== null && typeof credit === "object" ? credit as Record<string, unknown> : null;
     if (credit !== null && !(linked && isText(linked.text) && isHttps(linked.href))) continue;
     games.push({
       id, label, models, release: release as string | null, ...(local === true ? { local } : {}), images: images as string | null,
-      examples: (examples as { label: string; path: string }[]).map(({ label, path }) => ({ label, path })),
+      examples: (examples as { label: string; path: string; autoLoad?: true }[]).map(({ label, path, autoLoad }) => ({ label, path, ...(autoLoad === true ? { autoLoad: true as const } : {}) })),
       notes: [...(notes as string[])],
       credit: linked ? { text: linked.text as string, href: linked.href as string } : null,
     });

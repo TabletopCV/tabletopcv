@@ -140,6 +140,18 @@ const imagesFolderInput = byId<HTMLInputElement>("images-folder");
 const localProblem = byId<HTMLParagraphElement>("local-problem");
 const localNote = byId<HTMLParagraphElement>("local-note");
 
+// Optional hosted tabletop.cv rail & sample elements (absent in standalone browser/demo/index.html).
+const hostedRail = document.getElementById("demo-rail");
+const railState = document.getElementById("rail-state");
+const railStateText = document.getElementById("rail-state-text");
+const railProgress = document.getElementById("rail-progress");
+const railChooseClip = document.getElementById("rail-choose-clip") as HTMLButtonElement | null;
+const railBackSample = document.getElementById("rail-back-sample") as HTMLButtonElement | null;
+const stageBadge = document.getElementById("stage-badge");
+const activeGameChip = document.getElementById("active-game-chip");
+const localToggle = document.getElementById("local-toggle") as HTMLButtonElement | null;
+const railFacts = document.getElementById("rail-facts");
+
 type Kind = "video" | "image";
 
 /** The release address in effect: what the model is loaded from. Empty when none is known. */
@@ -191,6 +203,16 @@ let localProblemText: string | null = null;
 let localChoice = 0;
 /** Where the pointer is over the picture, in viewport coordinates; null when it is elsewhere. */
 let pointer: { x: number; y: number } | null = null;
+/** Pinned card position in normalized [0..1] picture coordinates (touch tap-to-pin & desktop click). */
+let pinnedFrac: { x: number; y: number } | null = null;
+/** Auto-loaded sample example of the current hosted game (if any), and whether it is currently shown. */
+let sampleExample: Game["examples"][number] | null = null;
+let showingSample = false;
+/** Tracks whether the user manually toggled "Show detected boxes". */
+let userToggledBoxes = false;
+/** Primary non-local game and local game when running in single-preset hosted rail mode. */
+let primaryHostedGame: Game | null = null;
+let localHostedGame: Game | null = null;
 /** What Details shows now: it is written again only when it changes. */
 let detailsShown: DetailsView | null = null;
 
@@ -287,10 +309,29 @@ function draw(shown: Shown | null): void {
     else tooltipArt.removeAttribute("src");
   }
   tooltip.hidden = false;
-  const right = shown.box.left + shown.box.width + 8;
-  const fits = right + tooltip.offsetWidth <= window.innerWidth;
-  tooltip.style.left = `${Math.max(4, fits ? right : shown.box.left - tooltip.offsetWidth - 8)}px`;
-  tooltip.style.top = `${Math.max(4, Math.min(shown.box.top, window.innerHeight - tooltip.offsetHeight - 4))}px`;
+  const margin = 8;
+  const tipW = tooltip.offsetWidth;
+  const tipH = tooltip.offsetHeight;
+  const right = shown.box.left + shown.box.width + margin;
+  const left = shown.box.left - tipW - margin;
+  let tipLeft: number;
+  let tipTop: number;
+  if (right + tipW <= window.innerWidth - margin) {
+    tipLeft = right;
+    tipTop = Math.max(margin, Math.min(shown.box.top, window.innerHeight - tipH - margin));
+  } else if (left >= margin) {
+    tipLeft = left;
+    tipTop = Math.max(margin, Math.min(shown.box.top, window.innerHeight - tipH - margin));
+  } else {
+    // Narrow viewport (e.g. 390px phone): place centered above or below the card, clamped inside viewport.
+    const centered = shown.box.left + shown.box.width / 2 - tipW / 2;
+    tipLeft = Math.max(margin, Math.min(centered, window.innerWidth - tipW - margin));
+    const above = shown.box.top - tipH - margin;
+    const below = shown.box.top + shown.box.height + margin;
+    tipTop = above >= margin ? above : Math.max(margin, Math.min(below, window.innerHeight - tipH - margin));
+  }
+  tooltip.style.left = `${Math.round(tipLeft)}px`;
+  tooltip.style.top = `${Math.round(tipTop)}px`;
 }
 
 /** The outline of every detected box, when asked for. Each kind has a color and a line of its
@@ -390,26 +431,44 @@ function detailsFile(): DetailsFile | null {
   };
 }
 
+/** Current viewport client box of the active media element (image or video). */
+function activePictureArea(): { left: number; top: number; width: number; height: number } | null {
+  const element = sessionOn === "video" ? video : image;
+  const area = pictureBox(element.getBoundingClientRect(), sourceSize(element), getComputedStyle(element).objectFit);
+  return area.width > 0 && area.height > 0 ? area : null;
+}
+
+/** Card at the pinned tap/click point (if any), converted back to current viewport coordinates. */
+function shownAtPinned(): Shown | null {
+  if (!pinnedFrac || !session) return null;
+  const area = activePictureArea();
+  if (!area) return null;
+  return session.at(area.left + pinnedFrac.x * area.width, area.top + pinnedFrac.y * area.height);
+}
+
 /** Write to the page what view.ts decides for the model and the file as they are now. */
 function render(): void {
   if (session) model = modelOf(address, session.status(), game?.models, localRelease !== null);
-  const shown = model.kind === "loaded" && media.kind === "shown" ? session?.atPointer() ?? null : null;
+  const shown = model.kind === "loaded" && media.kind === "shown" ? (session?.atPointer() ?? shownAtPinned()) : null;
   if (shown) named = true;
   // The "Your game" choice has no fixed address: it speaks as the local server's page does.
   const localGame = game?.local === true;
   const view = demoView(model, media, facts(), named, refused, hosted !== null && !localGame);
 
   // The model step leads the page while there is no model: it moves above the stage.
+  // In the hosted rail layout, #model stays inside its dedicated slot below the game bar.
   if (page.dataset.step !== view.step) {
     page.dataset.step = view.step;
-    if (view.step === "model") page.insertBefore(modelBlock, stage);
-    else page.insertBefore(modelBlock, statusLine);
+    if (!hostedRail) {
+      if (view.step === "model") page.insertBefore(modelBlock, stage);
+      else page.insertBefore(modelBlock, statusLine);
+    }
   }
   const leads = view.step === "model";
   // A hosted page with a release address has nothing to ask for: it says what went wrong, and offers Retry.
   modelIntro.hidden = !leads || (hosted !== null && (hosted.release !== null || (game !== null && !localGame)));
   modelCommand.hidden = !leads || hosted !== null;
-  modelLine.hidden = view.modelLine === null;
+  modelLine.hidden = hostedRail !== null || view.modelLine === null;
   setText(modelText, view.modelLine ?? "");
   changeModel.hidden = leads || model.kind === "failed" || hosted !== null;
   say(modelProblem, view.modelProblem);
@@ -422,6 +481,9 @@ function render(): void {
   // local server's page. The hosted page's other choices have none.
   localBlock.hidden = !(localGame || (hosted === null && showForm));
   localIntro.hidden = localGame;
+  if (hostedRail) {
+    modelBlock.hidden = !localGame && model.kind !== "failed";
+  }
   say(localProblem, localProblemText);
   say(localNote, localImagesText());
   changeModel.setAttribute("aria-expanded", String(showForm));
@@ -440,7 +502,7 @@ function render(): void {
   say(fileProblem, view.fileProblem);
   say(addressProblem, view.addressProblem);
   hint.hidden = !view.hint;
-  fileBar.hidden = !placeKept;
+  fileBar.hidden = !placeKept || hostedRail !== null;
   setText(fileName, view.fileName ?? "");
   setText(fileNote, chosen?.servedAt ? `opened from this page's address (${chosen.servedAt} on the local server)` : "");
 
@@ -453,6 +515,33 @@ function render(): void {
     setText(gameStateText, view.state.text);
   }
   setText(strip, view.strip.map((part) => ` · ${part}`).join(""));
+
+  if (hostedRail && railState && railStateText) {
+    const f = facts();
+    railState.dataset.tone = view.state.tone;
+    let msg = view.state.text;
+    if (model.kind === "loading" && !localGame) {
+      msg = model.phase === "preparing"
+        ? "Preparing Kenbunshoku One Piece models..."
+        : "Loading Kenbunshoku One Piece models (~10 MB)...";
+    } else if (view.ready) {
+      const isTouch = typeof window.matchMedia === "function" && window.matchMedia("(hover: none)").matches;
+      const action = isTouch ? "Tap any outlined card." : "Hover or click any outlined card.";
+      const epNote = f.detector === "wasm" && f.recognizer === "wasm" ? " (WebAssembly)" : "";
+      msg = `Ready${epNote}. ${action}`;
+    } else if (localGame && model.kind === "none") {
+      msg = "Choose your local release folder to begin.";
+    }
+    setText(railStateText, msg);
+    if (railProgress) railProgress.hidden = view.state.tone !== "busy";
+    if (railBackSample) railBackSample.hidden = sampleExample === null || showingSample;
+    if (stageBadge) {
+      stageBadge.hidden = !placeKept;
+      if (placeKept) {
+        setText(stageBadge, showingSample ? "Sample match frame" : (view.fileName ?? "Your file"));
+      }
+    }
+  }
 
   draw(view.ready ? shown : null);
   drawOutlines(view.ready);
@@ -506,7 +595,9 @@ function startSession(kind: Kind): void {
     // A release from a folder on this computer is read from its files, and nothing is fetched.
     ...(localRelease ? { releaseUrl: RELEASE_DOCUMENT, releaseFiles: localRelease.files } : { releaseUrl: address }),
     ...(hosted ? { workerUrl: hostedWorkerUrl(), wasmPaths: new URL("lib/", location.href).href } : { workerUrl: new URL(WORKER_URL, location.href) }),
-    mode: alwaysOn.checked ? "always-on" : "pointer",
+    // On hosted static images (including the preloaded sample frame), run one automatic pass once
+    // loaded so detected card outlines appear immediately and first tap/hover responds at once.
+    mode: alwaysOn.checked || (hosted !== null && kind === "image") ? "always-on" : "pointer",
     ...(backend === null ? {} : { providers: [backend] }),
     onUpdate: () => {
       if (session !== started) return;
@@ -653,6 +744,7 @@ function closeFile(): void {
   opening?.abort();
   opening = null;
   chosen = null;
+  showingSample = false;
   media = { kind: "none" };
   empty("video");
   empty("image");
@@ -661,11 +753,14 @@ function closeFile(): void {
   placeKept = false;
   named = false;
   pointer = null;
+  pinnedFrac = null;
 }
 
 /** One choice of the picker for each game, as radio buttons with a label each. */
 function buildPicker(games: Game[]): void {
   gamesBlock.hidden = false;
+  primaryHostedGame = games.find((g) => g.local !== true) ?? null;
+  localHostedGame = games.find((g) => g.local === true) ?? null;
   for (const one of games) {
     const label = document.createElement("label");
     label.className = "choice";
@@ -682,10 +777,17 @@ function buildPicker(games: Game[]): void {
     label.append(input, text);
     gameChoices.append(label);
   }
+  if (localToggle && primaryHostedGame && localHostedGame) {
+    localToggle.hidden = false;
+    localToggle.addEventListener("click", () => {
+      if (game?.local) chooseGame(primaryHostedGame!);
+      else chooseGame(localHostedGame!);
+    });
+  }
 }
 
 /** Open an example file of the game, from the site, as if it had been chosen. */
-async function openExample(example: Game["examples"][number]): Promise<void> {
+async function openExample(example: Game["examples"][number], isSample = false): Promise<void> {
   const name = example.path.split("/").pop() ?? example.path;
   const request = exampleRequest.start();
   let blob: Blob;
@@ -696,12 +798,15 @@ async function openExample(example: Game["examples"][number]): Promise<void> {
   } catch (error) {
     // A request that was ended says nothing: what is on the page now is not its business.
     if (!request.current()) return;
+    showingSample = false;
     chosen = { blob: new Blob(), name, servedAt: null };
     media = { kind: "unfetched", name, reason: error instanceof Error ? error.message : String(error) };
     render();
     return;
   }
   if (!request.current()) return;
+  showingSample = isSample;
+  pinnedFrac = null;
   openFile({ blob, name, servedAt: null });
 }
 
@@ -714,6 +819,17 @@ function chooseGame(chosenGame: Game): void {
   forgetLocal();
   const radio = document.getElementById(`game-${chosenGame.id}`) as HTMLInputElement | null;
   if (radio) radio.checked = true;
+  if (activeGameChip) setText(activeGameChip, chosenGame.label);
+  if (localToggle && primaryHostedGame && localHostedGame) {
+    const inLocal = chosenGame.local === true;
+    localToggle.setAttribute("aria-expanded", String(inLocal));
+    setText(
+      localToggle,
+      inLocal
+        ? `Back to ${primaryHostedGame.label}`
+        : "Built a pack for another game? Load it from this computer",
+    );
+  }
   gameSourceLine.hidden = chosenGame.release === null;
   setText(gameSourceLine, chosenGame.release === null ? "" : gameSource(chosenGame.release, location.href));
   if (chosenGame.local) {
@@ -729,16 +845,37 @@ function chooseGame(chosenGame: Game): void {
   setText(gameCreditLink, chosenGame.credit?.text ?? "");
   if (chosenGame.credit) gameCreditLink.href = chosenGame.credit.href;
   else gameCreditLink.removeAttribute("href");
-  gameExamples.replaceChildren(...chosenGame.examples.map((example) => {
+  if (railFacts) {
+    const items: HTMLLIElement[] = [];
+    for (const note of chosenGame.notes) {
+      const li = document.createElement("li");
+      li.textContent = note;
+      items.push(li);
+    }
+    if (chosenGame.credit) {
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.href = chosenGame.credit.href;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = chosenGame.credit.text;
+      li.append(a);
+      items.push(li);
+    }
+    railFacts.replaceChildren(...items);
+  }
+  const manualExamples = chosenGame.examples.filter((example) => example.autoLoad !== true);
+  gameExamples.replaceChildren(...manualExamples.map((example) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "button";
     button.dataset.example = example.path;
     button.textContent = example.label;
-    button.addEventListener("click", () => void openExample(example));
+    button.addEventListener("click", () => void openExample(example, false));
     return button;
   }));
-  gameExamples.hidden = chosenGame.examples.length === 0;
+  gameExamples.hidden = manualExamples.length === 0;
+  sampleExample = chosenGame.examples.find((example) => example.autoLoad === true) ?? null;
   session?.stop();
   session = null;
   closeFile();
@@ -749,7 +886,13 @@ function chooseGame(chosenGame: Game): void {
   address = chosenGame.release === null ? "" : new URL(chosenGame.release, location.href).href;
   releaseInput.value = address;
   formOpen = false;
+  if (sampleExample && !userToggledBoxes) {
+    allBoxes.checked = true;
+  }
   startSession("image");
+  if (sampleExample) {
+    void openExample(sampleExample, true);
+  }
 }
 
 /** What the model step says on the "Your game" choice, before a folder is chosen. */
@@ -810,10 +953,16 @@ fileInput.addEventListener("change", () => {
   fileInput.value = "";
   if (file) {
     exampleRequest.cancel();
+    showingSample = false;
+    pinnedFrac = null;
     openFile({ blob: file, name: file.name, servedAt: null });
   }
 });
 changeFile.addEventListener("click", () => fileInput.click());
+railChooseClip?.addEventListener("click", () => fileInput.click());
+railBackSample?.addEventListener("click", () => {
+  if (sampleExample) void openExample(sampleExample, true);
+});
 
 // The stage is the drop zone, with or without a file on show. A file dropped beside it is not
 // opened by the browser in place of this page.
@@ -830,6 +979,8 @@ stage.addEventListener("drop", (event) => {
   const file = event.dataTransfer?.files[0];
   if (file) {
     exampleRequest.cancel();
+    showingSample = false;
+    pinnedFrac = null;
     openFile({ blob: file, name: file.name, servedAt: null });
   }
 });
@@ -871,7 +1022,10 @@ changeModel.addEventListener("click", () => {
 });
 backendSelect.addEventListener("change", restart);
 alwaysOn.addEventListener("change", restart);
-allBoxes.addEventListener("change", render);
+allBoxes.addEventListener("change", () => {
+  userToggledBoxes = true;
+  render();
+});
 imageBaseInput.addEventListener("change", () => {
   flatImages = false;
   // An image base typed takes the place of an image folder chosen.
@@ -905,16 +1059,45 @@ tooltipArt.addEventListener("load", () => {
   say(imageNote, null);
 });
 
-// The pointer over the picture, for the row of the box under it in Details.
+// The pointer over the picture, for desktop hover + touch/click tap-to-pin + Details row highlight.
 for (const element of [video, image] as HTMLElement[]) {
   element.addEventListener("pointermove", (event) => {
-    pointer = { x: event.clientX, y: event.clientY };
+    if (event.pointerType === "mouse") {
+      pinnedFrac = null;
+      pointer = { x: event.clientX, y: event.clientY };
+    }
   });
-  element.addEventListener("pointerleave", () => {
-    pointer = null;
+  element.addEventListener("pointerleave", (event) => {
+    if (event.pointerType === "mouse") {
+      pointer = null;
+      render();
+    }
+  });
+  element.addEventListener("click", (event) => {
+    const area = activePictureArea();
+    if (!area || !session) return;
+    const hit = session.at(event.clientX, event.clientY);
+    if (hit) {
+      pinnedFrac = {
+        x: (event.clientX - area.left) / area.width,
+        y: (event.clientY - area.top) / area.height,
+      };
+      pointer = { x: event.clientX, y: event.clientY };
+    } else {
+      pinnedFrac = null;
+      pointer = null;
+    }
     render();
   });
 }
+document.addEventListener("click", (event) => {
+  if (pinnedFrac === null) return;
+  const target = event.target;
+  if (target instanceof Node && picture.contains(target)) return;
+  pinnedFrac = null;
+  pointer = null;
+  render();
+});
 
 // Copy diagnostics copies the text panel, whole, for a bug report. Where the browser refuses
 // the clipboard, the text is opened and selected, to copy by hand.

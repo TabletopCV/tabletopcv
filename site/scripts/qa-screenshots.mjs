@@ -42,6 +42,7 @@ const MIME = {
 
 const QA_ROUTES = [
   { slug: "home", path: "/" },
+  { slug: "demo", path: "/demo/" },
   { slug: "packs", path: "/packs/" },
   { slug: "privacy", path: "/privacy/" },
   { slug: "docs-hover-spec", path: "/docs/hover-spec/" },

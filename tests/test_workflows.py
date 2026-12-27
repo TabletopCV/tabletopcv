@@ -399,7 +399,7 @@ def test_the_pages_steps_write_the_toy_game_and_build_the_site_with_the_game_pic
     assert not (site / "score.html").exists()
     assert (site / "games" / "toy" / "release" / "release.json").is_file() and (site / "games" / "toy" / "table.png").is_file()
     assert len(list((site / "games" / "toy" / "images").glob("*.png"))) == 20
-    assert "game toy: Toy game (practice)" in done.stdout and "game one-piece: One Piece Card Game (Kenbunshoku models)" in done.stdout
+    assert "game toy: Toy game (practice)" in done.stdout and "game one-piece: Kenbunshoku (One Piece Card Game)" in done.stdout
     assert "game local: Your game (files on this computer), its model from a folder the visitor chooses" in done.stdout
 
 

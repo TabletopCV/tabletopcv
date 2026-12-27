@@ -1,0 +1,546 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Hosted https://tabletop.cv/demo/ layout polish (loaded alongside /brand.css, theme.css, demo.css).
+   CSP-pure external stylesheet: zero inline styles, zero horizontal overflow down to 320px. */
+
+body.tcv-demo-page {
+  --demo-ink-dark: #14121b;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  background: var(--stage);
+  color: var(--stage-ink);
+  font-family: var(--body);
+  overflow-x: clip;
+}
+
+body.tcv-demo-page .tcv-header--dark {
+  margin: 0;
+}
+
+body.tcv-demo-page .tcv-header--dark .tcv-header-inner {
+  width: min(100% - 48px, 1160px);
+  max-width: none;
+  padding-inline: 0;
+}
+
+.tcv-demo-wrap {
+  width: min(100% - 48px, 1160px);
+  margin-inline: auto;
+  padding: 28px 0 56px;
+}
+
+/* ---- Page intro & active game bar ----------------------------------------- */
+.tcv-demo-head {
+  margin-bottom: 18px;
+}
+
+.tcv-demo-head h1 {
+  margin: 0;
+  color: var(--stage-ink);
+  font-family: var(--display);
+  font-weight: 800;
+  font-size: clamp(1.65rem, 1.2rem + 1.5vw, 2.25rem);
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+}
+
+.tcv-demo-head .lede {
+  margin-top: 8px;
+  color: var(--stage-muted);
+  font-size: 1rem;
+  line-height: 1.5;
+  max-width: 64ch;
+}
+
+.tcv-tap {
+  display: none;
+}
+
+@media (hover: none) {
+  .tcv-hov {
+    display: none;
+  }
+  .tcv-tap {
+    display: inline;
+  }
+}
+
+.demo-game-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  margin-bottom: 16px;
+  min-width: 0;
+}
+
+.demo-game-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-block-size: 40px;
+  max-width: 100%;
+  padding: 6px 16px;
+  border: 1px solid var(--lock);
+  border-radius: 999px;
+  background: rgba(196, 181, 253, 0.12);
+  color: var(--stage-ink);
+  font-size: 0.90625rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.demo-game-chip::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--lock);
+}
+
+.demo-local-toggle {
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--stage-muted);
+  font-family: var(--body);
+  font-size: 0.875rem;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 0.24em;
+  cursor: pointer;
+  transition: color 140ms var(--ease-out);
+}
+
+.demo-local-toggle:hover {
+  color: var(--stage-ink);
+}
+
+.demo-local-toggle:focus-visible {
+  outline: 2px solid var(--lock);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+/* Hide legacy radio picker card & duplicate status bar in hosted rail layout while keeping IDs intact. */
+body.tcv-demo-page #games,
+body.tcv-demo-page #status {
+  display: none !important;
+}
+
+/* ---- Main 2-column stage + control rail ----------------------------------- */
+.demo-workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 24px;
+  align-items: start;
+  min-width: 0;
+}
+
+.demo-stage-col {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+}
+
+body.tcv-demo-page .stage {
+  border-radius: var(--radius-stage);
+  border: 1px solid var(--stage-rule);
+  background: var(--stage-raised);
+  min-height: 220px;
+}
+
+body.tcv-demo-page .stage[data-holds="file"] {
+  min-height: 0;
+}
+
+body.tcv-demo-page .picture {
+  width: 100%;
+  max-width: 100%;
+}
+
+.demo-stage-badge {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  z-index: 3;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--scrim);
+  border: 1px solid var(--stage-rule);
+  color: var(--stage-ink);
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+body.tcv-demo-page .hint {
+  top: auto;
+  right: auto;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--stage-ink);
+  color: var(--demo-ink-dark);
+  font-family: var(--mono);
+  font-size: 0.71875rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  text-align: center;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+/* Right control rail */
+.demo-rail {
+  display: grid;
+  gap: 14px;
+  padding: 20px;
+  border: 1px solid var(--stage-rule);
+  border-radius: var(--radius-lg);
+  background: var(--stage-raised);
+  min-width: 0;
+}
+
+.rail-status {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  gap: 8px 10px;
+  align-items: start;
+  margin: 0;
+  color: var(--stage-ink);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.rail-dot {
+  width: 10px;
+  height: 10px;
+  margin-top: 0.42em;
+  border-radius: 50%;
+  background: var(--stage-muted);
+}
+
+.rail-status[data-tone="busy"] .rail-dot {
+  background: var(--lock);
+  animation: busy 1.2s ease-in-out infinite;
+}
+
+.rail-status[data-tone="ready"] .rail-dot {
+  background: var(--rot);
+}
+
+.rail-status[data-tone="problem"] .rail-dot {
+  background: var(--hold);
+}
+
+.rail-progress {
+  grid-column: 1 / -1;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--stage);
+  overflow: hidden;
+  position: relative;
+}
+
+.rail-progress::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  border-radius: 999px;
+  background: var(--lock);
+  animation: tcv-slide 1.3s ease-in-out infinite;
+}
+
+@keyframes tcv-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(340%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-status[data-tone="busy"] .rail-dot,
+  .rail-progress::after {
+    animation: none;
+  }
+  .rail-progress::after {
+    width: 65%;
+  }
+}
+
+.rail-actions {
+  display: grid;
+  gap: 8px;
+}
+
+.rail-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-block-size: 44px;
+  padding: 10px 18px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--stage-rule);
+  background: var(--stage);
+  color: var(--stage-ink);
+  font-family: var(--body);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.rail-btn:hover {
+  border-color: var(--lock);
+}
+
+.rail-btn--primary {
+  background: var(--lock);
+  border-color: var(--lock);
+  color: var(--demo-ink-dark);
+}
+
+.rail-btn--primary:hover {
+  background: var(--stage-ink);
+  border-color: var(--stage-ink);
+  color: var(--demo-ink-dark);
+}
+
+.rail-help {
+  margin: 0;
+  color: var(--stage-muted);
+  font-size: 0.84375rem;
+  line-height: 1.48;
+}
+
+.rail-boxes {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--stage-ink-2);
+  font-size: 0.84375rem;
+  cursor: pointer;
+}
+
+.rail-facts {
+  list-style: none;
+  margin: 0;
+  padding: 14px 0 0;
+  border-top: 1px solid var(--stage-rule);
+  display: grid;
+  gap: 8px;
+  color: var(--stage-muted);
+  font-size: 0.8125rem;
+  line-height: 1.48;
+}
+
+.rail-facts a {
+  color: var(--lock);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+.rail-facts a:hover {
+  color: var(--stage-ink);
+}
+
+/* Local pack drawer when user clicks "Load it from this computer" */
+body.tcv-demo-page #model {
+  padding: 20px;
+  border: 1px solid var(--stage-rule);
+  border-radius: var(--radius-lg);
+  background: var(--stage-raised);
+}
+
+body.tcv-demo-page #model h2 {
+  font-family: var(--display);
+  font-size: 1.1rem;
+  color: var(--stage-ink);
+}
+
+/* Disclosures tucked cleanly below workbench */
+.demo-disclosures {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+  min-width: 0;
+}
+
+body.tcv-demo-page .disclosure {
+  background: var(--stage-raised);
+  border-color: var(--stage-rule);
+  min-width: 0;
+}
+
+/* ---- Below-stage "Now try it on your game." 3-step strip ------------------ */
+.demo-next {
+  margin-top: 40px;
+  padding-top: 32px;
+  border-top: 1px solid var(--stage-rule);
+}
+
+.demo-next h2 {
+  margin: 0;
+  color: var(--stage-ink);
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: clamp(1.3rem, 1.05rem + 0.9vw, 1.65rem);
+  letter-spacing: -0.02em;
+}
+
+.demo-next-steps {
+  list-style: none;
+  margin: 18px 0 22px;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.demo-next-steps li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid var(--stage-rule);
+  border-radius: var(--radius-md);
+  background: var(--stage-raised);
+  color: var(--stage-ink-2);
+  font-size: 0.90625rem;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.demo-next-steps b {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--lock);
+  color: var(--demo-ink-dark);
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: 0.875rem;
+  display: grid;
+  place-items: center;
+}
+
+.demo-next-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.demo-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 44px;
+  padding: 10px 20px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--stage-rule);
+  background: transparent;
+  color: var(--stage-ink);
+  font-family: var(--body);
+  font-size: 0.90625rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.demo-cta:hover {
+  border-color: var(--lock);
+  color: var(--stage-ink);
+  text-decoration: none;
+}
+
+.demo-cta--primary {
+  background: var(--lock);
+  border-color: var(--lock);
+  color: var(--demo-ink-dark);
+}
+
+.demo-cta--primary:hover {
+  background: var(--stage-ink);
+  border-color: var(--stage-ink);
+  color: var(--demo-ink-dark);
+}
+
+/* Quiet footer */
+.demo-footer {
+  margin-top: 40px;
+  padding-top: 24px;
+  border-top: 1px solid var(--stage-rule);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  font-size: 0.84375rem;
+}
+
+.demo-footer a {
+  color: var(--stage-muted);
+  text-decoration: none;
+}
+
+.demo-footer a:hover {
+  color: var(--stage-ink);
+  text-decoration: underline;
+}
+
+/* Tooltip crispness on tabletop.cv dark stage */
+body.tcv-demo-page #tooltip {
+  border-color: var(--lock);
+  background: var(--stage);
+  max-width: min(260px, calc(100vw - 16px));
+}
+
+@media (max-width: 860px) {
+  body.tcv-demo-page .tcv-header--dark .tcv-header-inner,
+  .tcv-demo-wrap {
+    width: calc(100% - 32px);
+  }
+  .tcv-demo-wrap {
+    padding: 20px 0 44px;
+  }
+  .demo-workbench,
+  .demo-next-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .demo-workbench {
+    gap: 16px;
+  }
+  .demo-rail {
+    padding: 16px;
+  }
+  body.tcv-demo-page .stage {
+    border-radius: 12px;
+  }
+  .demo-stage-badge {
+    left: 10px;
+    top: 10px;
+    font-size: 0.625rem;
+    padding: 5px 8px;
+  }
+  body.tcv-demo-page .hint {
+    bottom: 10px;
+    padding: 6px 12px;
+    font-size: 0.65625rem;
+  }
+  .demo-cta {
+    width: 100%;
+  }
+}
