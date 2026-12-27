@@ -645,7 +645,7 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
       indexHtml,
       "<!-- TABLETOPCV_WALKTHROUGH_MEDIA -->",
       walkthroughMedia
-        ? `<div class="path-video-wrap"><video class="path-video" controls playsinline loading="lazy" preload="none" width="1280" height="720"${walkthroughMedia.poster ? ` poster="${escapeAttr(walkthroughMedia.poster)}"` : ""} src="${escapeAttr(walkthroughMedia.src)}"></video><p class="path-video-cap">0:33 walkthrough: from card list &amp; match clip to live hovers.</p></div>`
+        ? `<div class="path-video-wrap"><div class="tcv-video-shell"><video class="path-video" controls playsinline preload="metadata" width="1280" height="720"${walkthroughMedia.poster ? ` poster="${escapeAttr(walkthroughMedia.poster)}"` : ""} src="${escapeAttr(walkthroughMedia.src)}"></video><button type="button" class="tcv-video-play" aria-label="Play 0:33 walkthrough video"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></button></div><p class="path-video-cap">0:33 walkthrough: from card list &amp; match clip to live hovers.</p></div>`
         : "",
       "index.html",
     );
@@ -726,7 +726,7 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
     <button type="button" class="demo-game-tab" role="tab" aria-selected="false" data-game-id="one-piece">One Piece</button>
     <button type="button" class="demo-game-tab" role="tab" aria-selected="false" data-game-id="yugioh">Yu-Gi-Oh!</button>
   </div>
-  <button id="local-toggle" class="demo-local-toggle" type="button" aria-expanded="false" hidden>Built a pack for another game? Load it from this computer</button>
+  <button id="local-toggle" class="demo-local-toggle" type="button" aria-expanded="false" hidden>Load another game...</button>
 </div>
 
 <main id="page" data-step="file">`,
@@ -776,7 +776,7 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
       <button id="rail-choose-clip" class="rail-btn rail-btn--primary" type="button">Use your own video or image</button>
       <button id="rail-back-sample" class="rail-btn" type="button" hidden>Back to sample</button>
     </div>
-    <p class="rail-help">Drop any MP4, WebM, MOV, PNG, or JPG directly on the frame. Runs 100% locally.</p>
+    <p id="rail-help" class="rail-help">Drop any Riftbound video or screenshot on the frame. Starts recognizing live, no extra files needed.</p>
     <label class="rail-boxes"><input id="all-boxes" type="checkbox"> Show detected boxes</label>
     <ul id="rail-facts" class="rail-facts">
       <li>Names only on uploaded files: no card art is downloaded for custom clips.</li>
@@ -801,16 +801,14 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
   </div>
 </main>
 
-<section class="demo-next" aria-labelledby="demo-next-title">
-  <h2 id="demo-next-title">Now try it on your game.</h2>
-  <ol class="demo-next-steps">
-    <li><b>1</b><span>Drop your own Riftbound, One Piece, or Yu-Gi-Oh! video or screenshot on the frame above.</span></li>
-    <li><b>2</b><span>For any other game, put your card list and card images in a folder.</span></li>
-    <li><b>3</b><span>Point Claude Code or Codex at the repo guide to build a pack, then load it here.</span></li>
-  </ol>
-  <div class="demo-next-actions">
-    <a class="demo-cta demo-cta--primary" href="/docs/">Read the docs</a>
-    <a class="demo-cta" href="/#create">Watch the 0:33 walkthrough</a>
+<section class="demo-pack-banner" aria-labelledby="demo-next-title">
+  <div class="demo-pack-copy">
+    <h2 id="demo-next-title">Using a different TCG?</h2>
+    <p>Build a local pack from your card images (zero training, no GPU), then click <strong>Load another game...</strong> above.</p>
+  </div>
+  <div class="demo-pack-actions">
+    <a class="demo-cta demo-cta--primary" href="/docs/start-here/">Read the guide</a>
+    <a class="demo-cta" href="/#create">Watch 0:33 walkthrough</a>
   </div>
 </section>
 

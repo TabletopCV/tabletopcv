@@ -706,4 +706,53 @@ describe("worker host focusOnly, hover-cached, and ambient-step hooks", () => {
     await h.handle({ kind: "ambient-step", videoTimeSec: 1, envelope: { requestId: 3, mediaTimeSec: 1, generation: 0, videoKey: "v" } });
     expect((replies.at(-1) as FrameResult).error).toBe("no-pending-ambient");
   });
+
+  it("ignores duplicate loads by default, and reuses modelCache + release/spatial caches when reload: true", async () => {
+    const loadCalls: Array<{ url: string; hasModelCache: boolean }> = [];
+    const spatialCalls: string[] = [];
+    const replies: WorkerReply[] = [];
+    const fakeSpatial = { stage: { config: { reorder: true } } as never, bytes: 512, mode: "range" as const };
+    const h = createWorkerHost<FakeDevice>({
+      post: (reply) => replies.push(reply),
+      loadRelease: async (url, opts) => {
+        loadCalls.push({ url, hasModelCache: opts.modelCache !== undefined });
+        const rel = loadedRelease(makePipeline());
+        rel.release.game = url.includes("game-b") ? "game-b" : "game-a";
+        rel.stageInputs.bankSha256 = url.includes("game-b") ? "b".repeat(64) : "a".repeat(64);
+        return rel;
+      },
+      wasmPaths: "/",
+      voteDevice: async () => null,
+      openStage: async () => { throw new Error("unused"); },
+      openSpatial: async (_loaded, url) => {
+        spatialCalls.push(url);
+        return fakeSpatial;
+      },
+      releaseDevice: () => {},
+      readBitmap: () => FRAME,
+    });
+
+    // Initial load + duplicate load without reload: true -> second is ignored.
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-a/release.json", spatialUrl: "https://x/game-a/spatial.json", reload: true });
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-b/release.json" });
+    expect(loadCalls).toEqual([{ url: "https://x/game-a/release.json", hasModelCache: true }]);
+    expect(spatialCalls).toEqual(["https://x/game-a/spatial.json"]);
+
+    // Switch to Game B with reload: true -> loads Game B with the same modelCache and opens its spatial stage.
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-b/release.json", spatialUrl: "https://x/game-b/spatial.json", reload: true });
+    expect(loadCalls).toEqual([
+      { url: "https://x/game-a/release.json", hasModelCache: true },
+      { url: "https://x/game-b/release.json", hasModelCache: true },
+    ]);
+    expect(spatialCalls).toEqual(["https://x/game-a/spatial.json", "https://x/game-b/spatial.json"]);
+
+    // Switch back to Game A -> served straight from releaseCache + spatialCache with zero extra loads!
+    const beforeReplies = replies.length;
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-a/release.json", spatialUrl: "https://x/game-a/spatial.json", reload: true });
+    expect(loadCalls).toHaveLength(2);
+    expect(spatialCalls).toHaveLength(2);
+    const recent = replies.slice(beforeReplies);
+    expect(recent.find((r) => r.kind === "release-status")).toMatchObject({ ok: true, release: { game: "game-a" } });
+    expect(recent.find((r) => r.kind === "spatial-status")).toMatchObject({ state: "ready", bytes: 512, mode: "range" });
+  });
 });

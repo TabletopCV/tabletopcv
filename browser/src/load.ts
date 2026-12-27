@@ -23,9 +23,32 @@ import {
   defaultReleaseDeps,
   loadReleaseData,
   type ReleaseDeps,
+  type ReleaseDetector,
+  type ReleaseEmbedder,
   type ReleaseModelFactories,
   type VisionRelease,
 } from "./release.js";
+
+/** Reusable compiled ONNX detector/recognizer sessions keyed by exact SHA-256, size, settings,
+ *  and execution provider list. Lets multi-game pages swap banks without recompiling WebGPU graphs. */
+export interface ModelSessionCache {
+  detectors: Map<string, ReleaseDetector>;
+  embedders: Map<string, ReleaseEmbedder>;
+}
+
+/** Create an empty model session cache for a warm worker or multi-game page. */
+export function createModelSessionCache(): ModelSessionCache {
+  return { detectors: new Map(), embedders: new Map() };
+}
+
+function detectorCacheKey(release: VisionRelease, providers: readonly ExecutionProvider[]): string {
+  return JSON.stringify([release.detector.sha256, release.detector.bytes, release.detector.settings, providers]);
+}
+
+function recognizerCacheKey(release: VisionRelease, providers: readonly ExecutionProvider[]): string {
+  const r = release.recognizer;
+  return JSON.stringify([r.sha256, r.bytes, r.inputName, r.outputName, r.preprocessing, r.dim, providers]);
+}
 
 /** A release could not be loaded. `reason` says why; nothing was loaded. */
 export class ReleaseError extends Error {
@@ -54,6 +77,9 @@ export interface LoadOptions {
    *  Advisory: what it throws is ignored, and the load goes on. A load that fails before the
    *  models are prepared says no "preparing". */
   onProgress?: (progress: LoadProgress) => void;
+  /** Optional worker-local cache of compiled ONNX detector & recognizer sessions. Matching models
+   *  skip both network download and ONNX Runtime session creation/compilation. */
+  modelCache?: ModelSessionCache;
 }
 
 /** Where a load is, for a caller that shows it: downloading the release's files, whose sizes
@@ -142,7 +168,11 @@ export function filesFetch(files: Record<string, Blob>): ReleaseDeps["fetchFn"] 
 const ms = (value: number): number => Math.round(value);
 
 /** The model factories of one load, which note how long each model took to become ready. */
-function timedFactories(noted: { recognizer?: ModelLoadTimings; detector?: ModelLoadTimings }): ReleaseModelFactories {
+function timedFactories(
+  noted: { recognizer?: ModelLoadTimings; detector?: ModelLoadTimings },
+  cached?: { embedder?: ReleaseEmbedder; detector?: ReleaseDetector },
+): ReleaseModelFactories {
+  const zeroTiming: ModelLoadTimings = { createMs: 0, firstRunMs: 0, failedProvidersMs: 0, totalMs: 0 };
   const timed = (setup: SessionSetup, started: number): ModelLoadTimings => {
     const total = performance.now() - started;
     return {
@@ -154,12 +184,20 @@ function timedFactories(noted: { recognizer?: ModelLoadTimings; detector?: Model
   };
   return {
     embedder: async (bytes, settings, providers) => {
+      if (cached?.embedder) {
+        noted.recognizer = zeroTiming;
+        return cached.embedder;
+      }
       const started = performance.now();
       const model = await Embedder.create(bytes, settings, providers);
       if (model) noted.recognizer = timed(model.setup, started);
       return model;
     },
     detector: async (bytes, settings, providers) => {
+      if (cached?.detector) {
+        noted.detector = zeroTiming;
+        return cached.detector;
+      }
       const started = performance.now();
       const model = await Detector.create(bytes, settings, providers);
       if (model) noted.detector = timed(model.setup, started);
@@ -188,6 +226,7 @@ export async function loadRelease(releaseUrl: string | URL, options: LoadOptions
   const started = performance.now();
   progress({ phase: "downloading", bytes: null });
   const deps: ReleaseDeps = { ...defaultReleaseDeps, ...options.deps, ...(options.files ? { fetchFn: filesFetch(options.files) } : {}) };
+  const cache = options.modelCache;
   let fetchedAt: number | null = null;
   const loaded = await loadReleaseData(url, deps, {
     ortWeb: ortWebVersion(),
@@ -195,6 +234,12 @@ export async function loadRelease(releaseUrl: string | URL, options: LoadOptions
       fetchedAt = performance.now();
     },
     ...(options.onProgress ? { onDocument: (bytes: number) => progress({ phase: "downloading", bytes }) } : {}),
+    ...(cache
+      ? {
+          hasCachedDetector: (release) => cache.detectors.has(detectorCacheKey(release, options.providers ?? release.runtime.executionProviders)),
+          hasCachedRecognizer: (release) => cache.embedders.has(recognizerCacheKey(release, options.providers ?? release.runtime.executionProviders)),
+        }
+      : {}),
   });
   if (!loaded.ok) throw new ReleaseError(loaded.reason);
   const readAt = performance.now();
@@ -203,13 +248,33 @@ export async function loadRelease(releaseUrl: string | URL, options: LoadOptions
   const readMs = readAt - (fetchedAt ?? readAt);
   progress({ phase: "preparing" });
   const { data } = loaded;
+  const effectiveProviders = options.providers ?? data.release.runtime.executionProviders;
+  const detKey = cache ? detectorCacheKey(data.release, effectiveProviders) : null;
+  const recKey = cache ? recognizerCacheKey(data.release, effectiveProviders) : null;
+  const cachedDetector = detKey ? cache?.detectors.get(detKey) : undefined;
+  const cachedEmbedder = recKey ? cache?.embedders.get(recKey) : undefined;
   configureOrt({ wasmThreads: data.release.runtime.wasmThreads, ...(options.wasmPaths !== undefined ? { wasmPaths: options.wasmPaths } : {}) });
   takeSessionFailures();
   const noted: { recognizer?: ModelLoadTimings; detector?: ModelLoadTimings } = {};
-  const built = await buildReleasePipeline(data, timedFactories(noted), options.providers ?? data.release.runtime.executionProviders);
+  const built = await buildReleasePipeline(
+    data,
+    timedFactories(noted, {
+      ...(cachedEmbedder ? { embedder: cachedEmbedder } : {}),
+      ...(cachedDetector ? { detector: cachedDetector } : {}),
+    }),
+    effectiveProviders,
+  );
   if ("error" in built) {
+    if (cache) {
+      if (recKey) cache.embedders.delete(recKey);
+      if (detKey) cache.detectors.delete(detKey);
+    }
     const causes = takeSessionFailures();
     throw new ReleaseError(causes.length > 0 ? `${built.error} (${causes.join("; ")})` : built.error);
+  }
+  if (cache) {
+    if (recKey) cache.embedders.set(recKey, built.embedder);
+    if (detKey) cache.detectors.set(detKey, built.detector);
   }
   return {
     release: data.release,
@@ -227,6 +292,7 @@ export async function loadRelease(releaseUrl: string | URL, options: LoadOptions
       ? { timings: { startedAtMs: ms(started), filesMs: ms(filesMs), readMs: ms(readMs), recognizer: noted.recognizer, detector: noted.detector, totalMs: ms(performance.now() - started) } }
       : {}),
     dispose: async () => {
+      if (cache) return;
       await built.embedder.release?.();
       await built.detector.release?.();
     },

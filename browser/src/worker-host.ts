@@ -13,8 +13,7 @@
 // (the release's `budgetMs` of a frame, on two frames in a row).
 
 import { type GeometricStage, GeometricWatchdog } from "./geometric/stage.js";
-import type { LoadedRelease, LoadOptions } from "./load.js";
-import { ReleaseError } from "./load.js";
+import { createModelSessionCache, type LoadedRelease, type LoadOptions, ReleaseError } from "./load.js";
 import {
   ANALYSIS_FAILED,
   BUSY_ERROR,
@@ -84,6 +83,10 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
   let loaded: LoadedRelease | null = null;
   let loadedFiles: Record<string, Blob> | undefined;
   let loadStarted = false;
+  let loadEpoch = 0;
+  const modelCache = createModelSessionCache();
+  const releaseCache = new Map<string, LoadedRelease>();
+  const spatialCache = new Map<string, { stage: SpatialStage; bytes: number; mode: "range" | "eager" }>();
   /** True while a frame is being analyzed. A session keeps one frame in flight, but after giving
    *  up on a slow one it may send the next; that frame is answered at once with an error, so
    *  that two analyses never interleave in the pipeline's state. */
@@ -170,25 +173,40 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
     settingsSha256: string | undefined,
     indexSha256: string | undefined,
     lazy: boolean | undefined,
+    epoch: number,
+    cacheKey: string | null,
   ): Promise<void> {
+    if (cacheKey !== null) {
+      const cached = spatialCache.get(cacheKey);
+      if (cached) {
+        if (epoch !== loadEpoch || spatialOff) return;
+        pendingSpatial = cached.stage;
+        settleStage();
+        spatialStatus("ready", null, cached.bytes, cached.mode);
+        return;
+      }
+    }
     spatialStatus("loading");
     if (!deps.openSpatial) {
+      if (epoch !== loadEpoch) return;
       spatialOff = true;
       spatialStatus("off", "unsupported");
       return;
     }
     try {
-      const { stage, bytes, mode } = await deps.openSpatial(result, url, {
+      const opened = await deps.openSpatial(result, url, {
         ...(settingsSha256 !== undefined ? { settingsSha256 } : {}),
         ...(indexSha256 !== undefined ? { indexSha256 } : {}),
         ...(lazy !== undefined ? { lazy } : {}),
         ...(loadedFiles !== undefined ? { files: loadedFiles } : {}),
       });
-      if (spatialOff) return;
-      pendingSpatial = stage;
+      if (cacheKey !== null) spatialCache.set(cacheKey, opened);
+      if (epoch !== loadEpoch || spatialOff) return;
+      pendingSpatial = opened.stage;
       settleStage();
-      spatialStatus("ready", null, bytes, mode);
+      spatialStatus("ready", null, opened.bytes, opened.mode);
     } catch (error) {
+      if (epoch !== loadEpoch) return;
       if (!spatialOff) {
         spatialOff = true;
         spatialStatus("off", `load-failed: ${message(error)}`);
@@ -196,12 +214,16 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
     }
   }
 
-  async function loadStage(result: LoadedRelease, url: string, manifestSha256: string | undefined, debug = false): Promise<void> {
+  async function loadStage(result: LoadedRelease, url: string, manifestSha256: string | undefined, debug = false, epoch = loadEpoch): Promise<void> {
     geometricStatus("loading");
     let device: D | null = null;
     let owned = false;
     try {
       device = await deps.voteDevice();
+      if (epoch !== loadEpoch) {
+        if (device !== null) deps.releaseDevice(device);
+        return;
+      }
       if (device === null) {
         geometricOff = true;
         geometricStatus("off", "no-webgpu");
@@ -209,11 +231,11 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
       }
       void device.lost.then((info) => {
         // A device destroyed on purpose (the stage disposed of) is not a loss.
-        if (info.reason !== "destroyed") turnOff(`device-lost: ${info.message || info.reason}`);
+        if (epoch === loadEpoch && info.reason !== "destroyed") turnOff(`device-lost: ${info.message || info.reason}`);
       });
       const { stage, bytes, note } = await deps.openStage(result, url, device, manifestSha256);
       owned = true;
-      if (geometricOff) {
+      if (epoch !== loadEpoch || geometricOff) {
         stage.dispose();
         return;
       }
@@ -224,6 +246,7 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
       geometricStatus("ready", null, bytes, note);
     } catch (error) {
       if (device !== null && !owned) deps.releaseDevice(device);
+      if (epoch !== loadEpoch) return;
       if (!geometricOff) {
         geometricOff = true;
         geometricStatus("off", `load-failed: ${message(error)}`);
@@ -285,21 +308,52 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
   }
 
   function load(request: Extract<WorkerRequest, { kind: "load" }>): Promise<void> {
-    if (loadStarted) return Promise.resolve();
+    if (loadStarted && request.reload !== true) return Promise.resolve();
+    const epoch = ++loadEpoch;
     loadStarted = true;
+    loaded = null;
+    lastAnalyzedRequestId = null;
+    pendingStage?.dispose();
+    pendingStage = null;
+    geometricOff = false;
+    stageAsked = false;
+    pendingSpatial = null;
+    spatialOff = false;
+    spatialAsked = false;
+    tiltedWatchdog = null;
+    tiltedOff = false;
+    watchdog.reset();
+    spatialWatchdog.reset();
     loadedFiles = request.files;
     watchdogOn = request.geometricWatchdog !== false;
     spatialWatchdogOn = request.spatialWatchdog !== false;
     tiltedWatchdogOn = request.tiltedWatchdog !== false;
     const wasmPaths = request.wasmPaths ?? deps.wasmPaths;
-    return deps
-      .loadRelease(request.releaseUrl, {
-        wasmPaths,
-        ...(request.providers ? { providers: request.providers } : {}),
-        ...(request.files ? { files: request.files } : {}),
-        onProgress: (progress) => deps.post({ kind: "release-progress", phase: progress.phase, bytes: progress.phase === "downloading" ? progress.bytes : null }),
-      })
+    const reloadable = request.reload === true;
+    const releaseKey = reloadable && !request.files ? JSON.stringify([request.releaseUrl, request.providers ?? null, wasmPaths]) : null;
+    const cachedRelease = releaseKey !== null ? releaseCache.get(releaseKey) : undefined;
+    const loadPromise: Promise<LoadedRelease> = cachedRelease
+      ? Promise.resolve(cachedRelease).then((result) => {
+          result.pipeline.reset?.();
+          result.pipeline.setGeometric(null);
+          result.pipeline.setSpatial(null);
+          return result;
+        })
+      : deps.loadRelease(request.releaseUrl, {
+          wasmPaths,
+          ...(request.providers ? { providers: request.providers } : {}),
+          ...(request.files ? { files: request.files } : {}),
+          ...(reloadable ? { modelCache } : {}),
+          onProgress: (progress) => {
+            if (epoch === loadEpoch) {
+              deps.post({ kind: "release-progress", phase: progress.phase, bytes: progress.phase === "downloading" ? progress.bytes : null });
+            }
+          },
+        });
+    return loadPromise
       .then(async (result) => {
+        if (releaseKey !== null && !cachedRelease) releaseCache.set(releaseKey, result);
+        if (epoch !== loadEpoch) return;
         loaded = result;
         const r = result.release;
         if (r.tiltedRetry) tiltedWatchdog = deps.tiltedWatchdog ?? new GeometricWatchdog(r.tiltedRetry.budgetMs);
@@ -329,15 +383,33 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
         });
         if (request.geometricUrl !== undefined) {
           stageAsked = true;
-          await loadStage(result, request.geometricUrl, request.geometricManifestSha256, request.geometricDebug === true);
+          await loadStage(result, request.geometricUrl, request.geometricManifestSha256, request.geometricDebug === true, epoch);
         }
         if (request.spatialUrl !== undefined) {
           spatialAsked = true;
-          await loadSpatialStage(result, request.spatialUrl, request.spatialSettingsSha256, request.spatialIndexSha256, request.spatialLazy);
+          const spatialKey =
+            reloadable && !request.files
+              ? JSON.stringify([
+                  result.stageInputs.bankSha256,
+                  request.spatialUrl,
+                  request.spatialSettingsSha256 ?? null,
+                  request.spatialIndexSha256 ?? null,
+                  request.spatialLazy ?? null,
+                ])
+              : null;
+          await loadSpatialStage(
+            result,
+            request.spatialUrl,
+            request.spatialSettingsSha256,
+            request.spatialIndexSha256,
+            request.spatialLazy,
+            epoch,
+            spatialKey,
+          );
         }
       })
       .catch((error: unknown) => {
-        if (loaded) return;
+        if (epoch !== loadEpoch || loaded) return;
         deps.post(failed(error instanceof ReleaseError ? error.reason : `unexpected error while loading (${String(error)})`));
       });
   }
@@ -347,13 +419,13 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
   async function laterStage(request: Extract<WorkerRequest, { kind: "load-stage" }>): Promise<void> {
     if (!loaded || stageAsked || geometricOff) return;
     stageAsked = true;
-    await loadStage(loaded, request.geometricUrl, request.geometricManifestSha256, request.geometricDebug === true);
+    await loadStage(loaded, request.geometricUrl, request.geometricManifestSha256, request.geometricDebug === true, loadEpoch);
   }
 
   async function laterSpatial(request: Extract<WorkerRequest, { kind: "load-spatial" }>): Promise<void> {
     if (!loaded || spatialAsked || spatialOff) return;
     spatialAsked = true;
-    await loadSpatialStage(loaded, request.spatialUrl, request.spatialSettingsSha256, request.spatialIndexSha256, request.spatialLazy);
+    await loadSpatialStage(loaded, request.spatialUrl, request.spatialSettingsSha256, request.spatialIndexSha256, request.spatialLazy, loadEpoch, null);
   }
 
   function frameResult(
@@ -407,17 +479,19 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
       return;
     }
     busy = true;
+    const frameEpoch = loadEpoch;
+    const activeLoaded = loaded;
     try {
-      if (!loaded) {
+      if (!activeLoaded) {
         fail("no-release");
         return;
       }
       if (reuseOf !== undefined && reuseOf === lastAnalyzedRequestId) {
         // A repeat of the newest analyzed frame: its detections go to the tracker and the gate
         // again, if the pipeline can vouch that nothing changed an answer since.
-        const reused = loaded.pipeline.reuse(videoTimeSec);
+        const reused = activeLoaded.pipeline.reuse(videoTimeSec);
         if (reused) {
-          deps.post(frameResult(reused, { envelope, videoTimeSec, width, height, t0 }));
+          if (frameEpoch === loadEpoch) deps.post(frameResult(reused, { envelope, videoTimeSec, width, height, t0 }));
           return;
         }
       }
@@ -426,7 +500,7 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
         fail("no-2d-context");
         return;
       }
-      const analysis = await loaded.pipeline.analyze({ data: image.data, width: image.width, height: image.height }, videoTimeSec, {
+      const analysis = await activeLoaded.pipeline.analyze({ data: image.data, width: image.width, height: image.height }, videoTimeSec, {
         ...(tilted !== undefined ? { tilted } : {}),
         ...(focus !== undefined ? { focus } : {}),
         ...(geometricScope === "focus" ? { geometricScope } : {}),
@@ -445,10 +519,12 @@ export function createWorkerHost<D extends VoteDevice>(deps: WorkerHostDeps<D>):
         ...(excludeOverlap !== undefined ? { excludeOverlap } : {}),
         ...(includeDroppedBoxes === true ? { includeDroppedBoxes } : {}),
       });
+      if (frameEpoch !== loadEpoch) return;
       lastAnalyzedRequestId = envelope.requestId;
       watch(analysis);
       deps.post(frameResult(analysis, { envelope, videoTimeSec, width: image.width, height: image.height, t0 }));
     } catch (error) {
+      if (frameEpoch !== loadEpoch) return;
       lastAnalyzedRequestId = null;
       fail(`${ANALYSIS_FAILED}: ${String(error)}`);
     } finally {

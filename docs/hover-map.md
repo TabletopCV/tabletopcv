@@ -86,10 +86,10 @@ flowchart TD
 | The contract and its version | `browser/src/compute-messages.ts#computeProtocol`, `browser/src/compute-messages.ts#PROTOCOL_VERSION` | S-X2 |
 | Session core: when and what | `browser/src/session-core.ts#SessionCore`, `browser/src/session-core.ts#SessionCoreDeps`, `browser/src/session-core.ts#SessionCoreOptions` | S-X1 |
 | Worker session | `browser/src/worker-session.ts#createWorkerSession`, `browser/src/worker-session.ts#WorkerSession`, `browser/src/worker-session.ts#WORKER_RESTARTS` | S-A9 |
-| Worker | `browser/src/worker.ts#host`, `browser/src/worker-host.ts#createWorkerHost` | S-A3, S-X1 |
+| Worker | `browser/src/worker.ts#host`, `browser/src/worker-host.ts#createWorkerHost` (optional `reload: true` reuses SHA-256-matched compiled ONNX models and visited remote banks/spatial stages in one warm worker) | S-A3, S-X1 |
 | Worker messages | `browser/src/messages.ts#WorkerRequest`, `browser/src/messages.ts#WorkerReply`, `browser/src/messages.ts#FrameResult`, `browser/src/messages.ts#SpatialStatus`, `browser/src/messages.ts#BUSY_ERROR` | S-C10 |
 | Product: draws the tooltip | `browser/src/capture-control.ts#CaptureControlOptions` | S-F1 |
-| The same session in one page | `browser/src/session.ts#createSession` | S-C9 |
+| The same session in one page | `browser/src/session.ts#createSession` (supports optional `createWorker` + `reloadWorker` for pooled warm workers) | S-C9 |
 
 ### 1b. Inside the compute frame
 

@@ -805,7 +805,7 @@ export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.co
     let bodyHtml = marked.parse(rawMd);
     if (slug === "start-here" && walkthroughMedia?.src) {
       const posterAttr = walkthroughMedia.poster ? ` poster="${escapeHtml(walkthroughMedia.poster)}"` : "";
-      const walkthroughBlock = `<figure class="docs-walkthrough"><video controls playsinline preload="none" width="1280" height="720"${posterAttr} src="${escapeHtml(walkthroughMedia.src)}"></video><figcaption>0:33 walkthrough: from a card list and match video to live card hovers.</figcaption></figure>\n`;
+      const walkthroughBlock = `<figure class="docs-walkthrough"><div class="tcv-video-shell"><video controls playsinline preload="metadata" width="1280" height="720"${posterAttr} src="${escapeHtml(walkthroughMedia.src)}"></video><button type="button" class="tcv-video-play" aria-label="Play 0:33 walkthrough video"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></button></div><figcaption>0:33 walkthrough: from a card list and match video to live card hovers.</figcaption></figure>\n`;
       const h1End = bodyHtml.indexOf("</h1>");
       if (h1End >= 0) {
         bodyHtml = `${bodyHtml.slice(0, h1End + 5)}\n${walkthroughBlock}${bodyHtml.slice(h1End + 5)}`;

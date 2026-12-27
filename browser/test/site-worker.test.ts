@@ -513,8 +513,8 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(demoHtml).toContain("<title>Live demo | TabletopCV</title>");
     expect(demoHtml).toContain('href="/demo-hosted.css"');
     expect(demoHtml).toContain('id="demo-rail"');
-    expect(demoHtml).toContain("Built a pack for another game? Load it from this computer");
-    expect(demoHtml).toContain("Now try it on your game.");
+    expect(demoHtml).toContain("Load another game...");
+    expect(demoHtml).toContain("Using a different TCG?");
     expect(demoHtml).not.toContain("Toy game (practice)");
     expect(demoHtml).toContain('href="/docs/"');
     expect(demoHtml).toContain("font-src 'self'");

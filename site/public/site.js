@@ -335,7 +335,14 @@ function initRealMediaStage(manifest) {
     activeGameIdx = gameIdx;
     const game = games[gameIdx];
     if (!game) return;
-    const cards = Array.isArray(game.cards) ? game.cards : [];
+    const rawCards = Array.isArray(game.cards) ? game.cards : [];
+    // Drop any degenerate off-frame quads whose projected vertices explode far outside the frame.
+    const cards = rawCards.filter(
+      (c) =>
+        Array.isArray(c?.quad) &&
+        c.quad.length === 4 &&
+        c.quad.every(([nx, ny]) => Number.isFinite(nx) && Number.isFinite(ny) && nx >= -0.25 && nx <= 1.25 && ny >= -0.25 && ny <= 1.25),
+    );
     activeCardIdx = typeof game.defaultCard === "number" && cards[game.defaultCard] ? game.defaultCard : 0;
 
     for (let i = 0; i < gameTabs.length; i += 1) {
@@ -440,13 +447,17 @@ function initRealMediaStage(manifest) {
 
       dynamicGroup.append(g);
 
-      // Accessible bounding hit button over this card.
+      // Accessible bounding hit button over this card (clamp both ends to [0, 1] first).
       const xs = card.quad.map((p) => p[0]);
       const ys = card.quad.map((p) => p[1]);
-      const left = Math.max(0, Math.min(...xs) * 100);
-      const top = Math.max(0, Math.min(...ys) * 100);
-      const width = Math.min(100 - left, (Math.max(...xs) - Math.min(...xs)) * 100);
-      const height = Math.min(100 - top, (Math.max(...ys) - Math.min(...ys)) * 100);
+      const minX = Math.max(0, Math.min(1, Math.min(...xs)));
+      const maxX = Math.max(0, Math.min(1, Math.max(...xs)));
+      const minY = Math.max(0, Math.min(1, Math.min(...ys)));
+      const maxY = Math.max(0, Math.min(1, Math.max(...ys)));
+      const left = minX * 100;
+      const top = minY * 100;
+      const width = Math.max(0, maxX - minX) * 100;
+      const height = Math.max(0, maxY - minY) * 100;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "hit-card";
@@ -761,8 +772,43 @@ function initCommunityShowcase() {
   if (list.childElementCount > 0) row.hidden = false;
 }
 
+function initWalkthroughVideos() {
+  for (const shell of document.querySelectorAll(".tcv-video-shell")) {
+    if (shell.dataset.videoWired === "1") continue;
+    shell.dataset.videoWired = "1";
+    const video = shell.querySelector("video");
+    const playBtn = shell.querySelector(".tcv-video-play");
+    if (!(video instanceof HTMLVideoElement)) continue;
+
+    const sync = () => {
+      shell.classList.toggle("is-playing", !video.paused && !video.ended);
+    };
+    const toggle = () => {
+      if (video.paused || video.ended) void video.play().catch(() => {});
+      else video.pause();
+    };
+
+    playBtn?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggle();
+    });
+    video.addEventListener("click", (event) => {
+      // Avoid fighting the native bottom control bar (~54px tall).
+      const rect = video.getBoundingClientRect();
+      if (event.clientY >= rect.bottom - 54) return;
+      event.preventDefault();
+      toggle();
+    });
+    video.addEventListener("play", sync);
+    video.addEventListener("pause", sync);
+    video.addEventListener("ended", sync);
+    sync();
+  }
+}
+
 initThemeToggle();
 initCommunityShowcase();
 void initHeroStage();
 initPathTabs();
 initCopyButtons();
+initWalkthroughVideos();

@@ -62,6 +62,10 @@ export interface SessionOptions {
   releaseFiles?: Record<string, Blob>;
   /** URL of the worker script (the built `worker.js`). Default: `worker.js` beside this module. */
   workerUrl?: string | URL;
+  /** Optional worker factory (e.g. a shared warm worker pooled across game switches). */
+  createWorker?: () => WorkerLike;
+  /** True asks the worker to reload cleanly in place (reusing compiled ONNX sessions whose SHA-256 matches). */
+  reloadWorker?: boolean;
   /** URL of the folder that holds ONNX Runtime's `.wasm` files. Default: the worker's folder. */
   wasmPaths?: string;
   /** The execution providers to try, in order, in place of the release's own list. */
@@ -282,27 +286,40 @@ export function createSession(source: FrameSource, options: SessionOptions): Ses
   let firstError: { error: unknown } | null = null;
   const createWorker = (): WorkerLike => {
     made += 1;
-    let worker: Worker;
+    let raw: WorkerLike;
     try {
-      worker = new Worker(workerUrl, { type: "module" });
+      if (options.createWorker) {
+        raw = options.createWorker();
+      } else {
+        const worker = new Worker(workerUrl, { type: "module" });
+        raw = {
+          postMessage: (message, transfer) => worker.postMessage(message, transfer ?? []),
+          terminate: () => worker.terminate(),
+          onmessage: null,
+          onerror: null,
+        };
+        worker.onmessage = (event) => raw.onmessage?.(event);
+        worker.onerror = (event) => raw.onerror?.(event);
+      }
     } catch (error) {
       if (made === 1) firstError = { error };
       throw error;
     }
     const like: WorkerLike = {
-      postMessage: (message, transfer) => worker.postMessage(message, transfer ?? []),
-      terminate: () => worker.terminate(),
+      postMessage: (message, transfer) => raw.postMessage(message, transfer),
+      terminate: () => raw.terminate(),
       onmessage: null,
       onerror: null,
     };
-    worker.onmessage = (event) => input(() => like.onmessage?.(event));
-    worker.onerror = (event) => input(() => like.onerror?.(event));
+    raw.onmessage = (event) => input(() => like.onmessage?.(event));
+    raw.onerror = (event) => input(() => like.onerror?.(event));
     return like;
   };
 
   const loadRequest: LoadRequest = {
     kind: "load",
     releaseUrl: options.releaseFiles ? String(options.releaseUrl) : new URL(options.releaseUrl, location.href).href,
+    ...(options.reloadWorker === true ? { reload: true } : {}),
     ...(options.releaseFiles ? { files: options.releaseFiles } : {}),
     ...(options.wasmPaths !== undefined ? { wasmPaths: options.wasmPaths } : {}),
     ...(options.providers ? { providers: options.providers } : {}),

@@ -630,77 +630,84 @@ body.tcv-demo-page #model h2 {
   color: var(--demo-fg);
 }
 
-/* Disclosures tucked cleanly below workbench */
+/* Disclosures tucked cleanly as quiet utility toggles below the workbench */
 .demo-disclosures {
-  display: grid;
-  gap: 10px;
-  margin-top: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 10px;
+  margin-top: 16px;
   min-width: 0;
 }
 
 body.tcv-demo-page .disclosure {
   background: var(--demo-surface);
   border-color: var(--demo-rule);
+  border-radius: var(--radius-md);
   min-width: 0;
+  flex: 0 1 auto;
 }
 
-/* ---- Below-stage "Now try it on your game." 3-step strip ------------------ */
-.demo-next {
-  margin-top: 40px;
-  padding-top: 32px;
-  border-top: 1px solid var(--demo-rule);
+body.tcv-demo-page .disclosure[open] {
+  flex: 1 0 100%;
 }
 
-.demo-next h2 {
+body.tcv-demo-page .disclosure > summary {
+  padding: 8px 14px;
+  font-size: 0.84375rem;
+  color: var(--demo-muted);
+}
+
+body.tcv-demo-page .disclosure[open] > summary,
+body.tcv-demo-page .disclosure > summary:hover {
+  color: var(--demo-fg);
+}
+
+/* ---- Compact 1-row "Using a different TCG?" banner ------------------------ */
+.demo-pack-banner {
+  margin-top: 24px;
+  padding: 20px 22px;
+  border: 1px solid var(--demo-rule);
+  border-radius: var(--radius-lg);
+  background: var(--demo-surface);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 24px;
+}
+
+.demo-pack-copy {
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.demo-pack-copy h2 {
   margin: 0;
   color: var(--demo-fg);
   font-family: var(--display);
   font-weight: 700;
-  font-size: clamp(1.3rem, 1.05rem + 0.9vw, 1.65rem);
-  letter-spacing: -0.02em;
+  font-size: 1.0625rem;
+  letter-spacing: -0.015em;
 }
 
-.demo-next-steps {
-  list-style: none;
-  margin: 18px 0 22px;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.demo-next-steps li {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 18px;
-  border: 1px solid var(--demo-rule);
-  border-radius: var(--radius-md);
-  background: var(--demo-surface);
+.demo-pack-copy p {
+  margin: 4px 0 0;
   color: var(--demo-fg-2);
-  font-size: 0.90625rem;
-  line-height: 1.5;
-  min-width: 0;
-}
-
-.demo-next-steps b {
-  flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--lock);
-  color: var(--demo-ink-dark);
-  font-family: var(--display);
-  font-weight: 700;
   font-size: 0.875rem;
-  display: grid;
-  place-items: center;
+  line-height: 1.48;
 }
 
-.demo-next-actions {
+.demo-pack-copy strong {
+  color: var(--demo-fg);
+  font-weight: 600;
+}
+
+.demo-pack-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px;
+  flex: none;
 }
 
 .demo-cta {
@@ -802,12 +809,15 @@ body.tcv-demo-page #tooltip-art {
   .tcv-demo-wrap {
     padding: 20px 0 44px;
   }
-  .demo-workbench,
-  .demo-next-steps {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .demo-workbench {
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
+  }
+  .demo-pack-banner {
+    padding: 16px;
+  }
+  .demo-pack-actions {
+    width: 100%;
   }
   .demo-rail {
     padding: 16px;

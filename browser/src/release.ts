@@ -489,6 +489,12 @@ export interface ReleaseLoadOptions {
   /** Called once every file the release pins is fetched and its size and SHA-256 checked,
    *  before any is read. Advisory: what it throws is ignored, and the load goes on. */
   onFetched?: () => void;
+  /** True when the caller already holds a verified, compiled detector session for this exact
+   *  release detector ref, so `detector.onnx` bytes need not be fetched or hashed again. */
+  hasCachedDetector?: (release: VisionRelease) => boolean;
+  /** True when the caller already holds a verified, compiled recognizer session for this exact
+   *  release recognizer ref, so `recognizer.onnx` bytes need not be fetched or hashed again. */
+  hasCachedRecognizer?: (release: VisionRelease) => boolean;
 }
 
 /**
@@ -684,14 +690,23 @@ export async function loadReleaseData(releaseUrl: string, deps: ReleaseDeps = de
       throw new ReleaseFailure(`release: measured on onnxruntime-web ${release.runtime.ortWeb}, this build runs ${opts.ortWeb} (major and minor version must match)`);
     }
 
+    const detCached = opts.hasCachedDetector?.(release) === true;
+    const recCached = opts.hasCachedRecognizer?.(release) === true;
     try {
-      opts.onDocument?.([release.detector, release.recognizer, release.bank, release.identity.groups, release.catalog].reduce((sum, ref) => sum + ref.bytes, 0));
+      const refs = [
+        ...(detCached ? [] : [release.detector]),
+        ...(recCached ? [] : [release.recognizer]),
+        release.bank,
+        release.identity.groups,
+        release.catalog,
+      ];
+      opts.onDocument?.(refs.reduce((sum, ref) => sum + ref.bytes, 0));
     } catch {
       // Advisory: a caller's display cannot stop the load.
     }
     const [detBuf, recBuf, bankBuf, groupsBuf, catBuf] = await Promise.all([
-      fetchPinned(deps, releaseUrl, release.detector, "detector"),
-      fetchPinned(deps, releaseUrl, release.recognizer, "recognizer"),
+      detCached ? Promise.resolve(new ArrayBuffer(0)) : fetchPinned(deps, releaseUrl, release.detector, "detector"),
+      recCached ? Promise.resolve(new ArrayBuffer(0)) : fetchPinned(deps, releaseUrl, release.recognizer, "recognizer"),
       fetchPinned(deps, releaseUrl, release.bank, "bank"),
       fetchPinned(deps, releaseUrl, release.identity.groups, "identity.groups"),
       fetchPinned(deps, releaseUrl, release.catalog, "catalog"),

@@ -59,8 +59,9 @@
 // either, and nothing is uploaded.
 
 import { sourceSize } from "../src/capture.js";
-import { type FrameAnalysis, hoverAt } from "../src/pipeline.js";
+import { type BoxResult, type FrameAnalysis, hoverAt } from "../src/pipeline.js";
 import { createSession, pictureBox, type Session, type Shown } from "../src/session.js";
+import type { WorkerLike } from "../src/worker-session.js";
 import { boxAtPoint, type DetailsFile, detailsView, type DetailsView, SPARK_FRAMES } from "./details.js";
 import { renderDetails } from "./details-dom.js";
 import {
@@ -147,6 +148,7 @@ const railStateText = document.getElementById("rail-state-text");
 const railProgress = document.getElementById("rail-progress");
 const railChooseClip = document.getElementById("rail-choose-clip") as HTMLButtonElement | null;
 const railBackSample = document.getElementById("rail-back-sample") as HTMLButtonElement | null;
+const railHelp = document.getElementById("rail-help");
 const stageBadge = document.getElementById("stage-badge");
 const activeGameChip = document.getElementById("active-game-chip");
 const hostedGameTabs = document.getElementById("demo-game-tabs");
@@ -290,18 +292,54 @@ let artAll: string[] = [];
 let artBare: string | null = null;
 let artLeft: string[] = [];
 
-function draw(shown: Shown | null): void {
+/** Find the exact BoxResult in `analysis` corresponding to the hovered `shown` card. */
+function hoveredBoxOf(analysis: FrameAnalysis | null, shown: Shown | null): BoxResult | null {
+  if (!analysis || !shown) return null;
+  const fb = shown.frameBox;
+  for (const item of analysis.boxes) {
+    if (
+      item.face?.cardId === shown.cardId &&
+      Math.abs(item.box[0] - fb.x) < 1.5 &&
+      Math.abs(item.box[1] - fb.y) < 1.5 &&
+      Math.abs(item.box[2] - fb.width) < 1.5 &&
+      Math.abs(item.box[3] - fb.height) < 1.5
+    ) {
+      return item;
+    }
+  }
+  const cx = fb.x + fb.width / 2;
+  const cy = fb.y + fb.height / 2;
+  let best: BoxResult | null = null;
+  let bestDist = Infinity;
+  for (const item of analysis.boxes) {
+    if (item.face?.cardId !== shown.cardId) continue;
+    const dx = item.box[0] + item.box[2] / 2 - cx;
+    const dy = item.box[1] + item.box[3] / 2 - cy;
+    const d = dx * dx + dy * dy;
+    if (d < bestDist) {
+      bestDist = d;
+      best = item;
+    }
+  }
+  return best;
+}
+
+function draw(shown: Shown | null, hasQuadHighlight = false): void {
   if (!shown) {
     box.hidden = true;
     tooltip.hidden = true;
     shownCard = null;
     return;
   }
-  box.hidden = false;
-  box.style.left = `${shown.box.left}px`;
-  box.style.top = `${shown.box.top}px`;
-  box.style.width = `${shown.box.width}px`;
-  box.style.height = `${shown.box.height}px`;
+  // When the hovered card has a 4-corner quad, drawOutlines renders the rotated selection ring
+  // directly on the canvas so hover never shows a mismatched upright rectangle over a tilted card.
+  box.hidden = hasQuadHighlight;
+  if (!hasQuadHighlight) {
+    box.style.left = `${shown.box.left}px`;
+    box.style.top = `${shown.box.top}px`;
+    box.style.width = `${shown.box.width}px`;
+    box.style.height = `${shown.box.height}px`;
+  }
   tooltipName.textContent = shown.name;
   tooltipId.textContent = shown.cardId;
   if (shownCard !== shown.cardId) {
@@ -341,23 +379,32 @@ function draw(shown: Shown | null): void {
   tooltip.style.top = `${Math.round(tipTop)}px`;
 }
 
-/** The outline of every detected card or hand, when asked for. Draws exact 4-corner quads when
- *  the detector outputs them, falling back to rectangles for axis-aligned models. */
-function drawOutlines(ready: boolean): void {
+/** The outline of every detected card or hand (when asked for), plus the rotated 4-corner hover
+ *  selection highlight for the active card under the pointer. */
+function drawOutlines(ready: boolean, hovered: BoxResult | null = null): void {
   const area = outlines.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   outlines.width = Math.max(1, Math.round(area.width * dpr));
   outlines.height = Math.max(1, Math.round(area.height * dpr));
   const ctx = outlines.getContext("2d");
-  const analysis = ready && allBoxes.checked ? session?.analysis() : null;
-  if (!ctx || !analysis) return;
+  const analysis = ready ? session?.analysis() : null;
+  const hoveredHasQuad = hovered !== null && hovered.quad !== undefined && hovered.quad.length === 4;
+  if (!ctx || !analysis || (!allBoxes.checked && !hoveredHasQuad)) return;
   ctx.save();
   ctx.scale(dpr, dpr);
   const theme = getComputedStyle(document.documentElement);
   const color = (name: string, fallback: string): string => theme.getPropertyValue(name).trim() || fallback;
   const sx = area.width / analysis.frame.width;
   const sy = area.height / analysis.frame.height;
-  for (const item of analysis.boxes) {
+
+  const tracePts = (pts: ReadonlyArray<readonly [number, number]>): void => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0]![0], pts[0]![1]);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i]![0], pts[i]![1]);
+    ctx.closePath();
+  };
+
+  const strokeQuadItem = (item: BoxResult, highlight: boolean): void => {
     const isHand = item.className === "hand";
     const isNamed = item.face !== null && item.face.accepted;
     const isUnnamedFace = item.face !== null && !item.face.accepted;
@@ -372,48 +419,71 @@ function drawOutlines(ready: boolean): void {
 
     if (item.quad && item.quad.length === 4) {
       const pts = item.quad.map(([x, y]) => [x * sx, y * sy] as const);
-      const traceQuad = (): void => {
-        ctx.beginPath();
-        ctx.moveTo(pts[0]![0], pts[0]![1]);
-        for (let i = 1; i < 4; i += 1) ctx.lineTo(pts[i]![0], pts[i]![1]);
-        ctx.closePath();
-      };
-      // Subtle dark casing so light & dark cards keep crisp edges
+      if (highlight) {
+        // Outer bright white selection ring expanded radially by 4.5px around the exact rotated quad.
+        const cx = pts.reduce((acc, p) => acc + p[0], 0) / 4;
+        const cy = pts.reduce((acc, p) => acc + p[1], 0) / 4;
+        const ring = pts.map(([qx, qy]) => {
+          const dx = qx - cx;
+          const dy = qy - cy;
+          const len = Math.hypot(dx, dy) || 1;
+          return [qx + (dx / len) * 4.5, qy + (dy / len) * 4.5] as const;
+        });
+        ctx.setLineDash([]);
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = "rgba(8, 7, 12, 0.78)";
+        tracePts(ring);
+        ctx.stroke();
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = "#f7f4fa";
+        tracePts(ring);
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
-      ctx.lineWidth = isNamed ? 4.2 : 3;
+      ctx.lineWidth = highlight ? 4.8 : isNamed ? 4.2 : 3;
       ctx.strokeStyle = "rgba(8, 7, 12, 0.72)";
       ctx.lineJoin = "round";
-      traceQuad();
+      tracePts(pts);
       ctx.stroke();
 
       ctx.setLineDash(dash);
-      ctx.lineWidth = isNamed ? 2.2 : 1.7;
+      ctx.lineWidth = highlight ? 2.6 : isNamed ? 2.2 : 1.7;
       ctx.strokeStyle = stroke;
-      traceQuad();
+      tracePts(pts);
       ctx.stroke();
 
       if (isNamed) {
-        // Accentuated card-top edge + corner dots
         ctx.setLineDash([]);
         ctx.beginPath();
         ctx.moveTo(pts[0]![0], pts[0]![1]);
         ctx.lineTo(pts[1]![0], pts[1]![1]);
-        ctx.lineWidth = 3.4;
+        ctx.lineWidth = highlight ? 4 : 3.4;
         ctx.lineCap = "round";
         ctx.stroke();
-        ctx.fillStyle = stroke;
+        ctx.fillStyle = highlight ? "#f7f4fa" : stroke;
         for (const [px, py] of pts) {
           ctx.beginPath();
-          ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+          ctx.arc(px, py, highlight ? 3.2 : 2.8, 0, Math.PI * 2);
           ctx.fill();
         }
       }
-    } else {
+    } else if (allBoxes.checked) {
       ctx.lineWidth = 2;
       ctx.strokeStyle = stroke;
       ctx.setLineDash(dash);
       ctx.strokeRect(item.box[0] * sx, item.box[1] * sy, item.box[2] * sx, item.box[3] * sy);
     }
+  };
+
+  if (allBoxes.checked) {
+    for (const item of analysis.boxes) {
+      if (item === hovered && hoveredHasQuad) continue;
+      strokeQuadItem(item, false);
+    }
+  }
+  if (hoveredHasQuad && hovered) {
+    strokeQuadItem(hovered, true);
   }
   ctx.restore();
 }
@@ -612,8 +682,11 @@ function render(): void {
     }
   }
 
-  draw(view.ready ? shown : null);
-  drawOutlines(view.ready);
+  const activeShown = view.ready ? shown : null;
+  const hoveredBox = hoveredBoxOf(view.ready ? (session?.analysis() ?? null) : null, activeShown);
+  const hasQuadHighlight = hoveredBox !== null && hoveredBox.quad !== undefined && hoveredBox.quad.length === 4;
+  draw(activeShown, hasQuadHighlight);
+  drawOutlines(view.ready, hoveredBox);
   const file = chosen && media.kind !== "none" ? { name: chosen.name, servedAt: chosen.servedAt } : null;
   setText(panel, panelLines(view, model, file, session?.status() ?? null, view.ready ? panelFrame() : null, shown).join("\n"));
 
@@ -664,7 +737,13 @@ function startSession(kind: Kind): void {
     // A release from a folder on this computer is read from its files, and nothing is fetched.
     ...(localRelease ? { releaseUrl: RELEASE_DOCUMENT, releaseFiles: localRelease.files } : { releaseUrl: address }),
     ...(!localRelease && game?.spatial ? { spatialUrl: new URL(game.spatial, location.href).href, spatialWatchdog: false } : {}),
-    ...(hosted ? { workerUrl: hostedWorkerUrl(), wasmPaths: new URL("lib/", location.href).href } : { workerUrl: new URL(WORKER_URL, location.href) }),
+    ...(hosted
+      ? {
+          createWorker: createSharedDemoWorker,
+          reloadWorker: true,
+          wasmPaths: new URL("lib/", location.href).href,
+        }
+      : { workerUrl: new URL(WORKER_URL, location.href) }),
     // On hosted static images (including the preloaded sample frame), run one automatic pass once
     // loaded so detected card outlines appear immediately and first tap/hover responds at once.
     mode: alwaysOn.checked || (hosted !== null && kind === "image") ? "always-on" : "pointer",
@@ -682,11 +761,43 @@ function startSession(kind: Kind): void {
 }
 
 let hostedWorker: string | null = null;
+let sharedDemoWorker: Worker | null = null;
+let sharedDemoActive: WorkerLike | null = null;
 
 /** The blob: URL a hosted page starts its worker from, made once. */
 function hostedWorkerUrl(): string {
   hostedWorker ??= URL.createObjectURL(new Blob([hostedWorkerScript(location.href)], { type: "text/javascript" }));
   return hostedWorker;
+}
+
+/** Reuse one warm module Worker across hosted game switches & image->video opens so compiled
+ *  WebGPU ONNX sessions and visited game banks stay hot in memory instead of recompiling. */
+function createSharedDemoWorker(): WorkerLike {
+  if (!sharedDemoWorker) {
+    const w = new Worker(hostedWorkerUrl(), { type: "module" });
+    w.onmessage = (event) => sharedDemoActive?.onmessage?.(event);
+    w.onerror = (event) => {
+      const target = sharedDemoActive;
+      sharedDemoActive = null;
+      if (sharedDemoWorker === w) sharedDemoWorker = null;
+      w.terminate();
+      target?.onerror?.(event);
+    };
+    sharedDemoWorker = w;
+  }
+  const w = sharedDemoWorker;
+  const like: WorkerLike = {
+    postMessage: (message, transfer) => w.postMessage(message, transfer ?? []),
+    terminate: () => {
+      if (sharedDemoActive === like) sharedDemoActive = null;
+      like.onmessage = null;
+      like.onerror = null;
+    },
+    onmessage: null,
+    onerror: null,
+  };
+  sharedDemoActive = like;
+  return like;
 }
 
 /**
@@ -919,7 +1030,16 @@ function chooseGame(chosenGame: Game): void {
       localToggle,
       inLocal
         ? `Back to ${primaryHostedGame.shortLabel ?? primaryHostedGame.label}`
-        : "Built a pack for another game? Load it from this computer",
+        : "Load another game...",
+    );
+  }
+  if (railHelp) {
+    const short = chosenGame.shortLabel ?? chosenGame.label;
+    setText(
+      railHelp,
+      chosenGame.local === true
+        ? "Choose your local release folder above, then drop a video or screenshot here."
+        : `Drop any ${short} video or screenshot on the frame. Starts recognizing live, no extra files needed.`,
     );
   }
   gameSourceLine.hidden = chosenGame.release === null;
