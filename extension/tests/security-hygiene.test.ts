@@ -7,7 +7,8 @@
 //   - Pinned v0.20.0 weight hashes match cardvision/release_assets.py verbatim
 //   - Built dist/ bundles keep onnxruntime-web strictly confined to worker.js
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,6 +16,7 @@ import { validatePackManifest } from "@tabletopcv/pack";
 import { describe, expect, it } from "vitest";
 
 import { verifyModeAManifest } from "../scripts/build.mjs";
+import { buildStandinAssets } from "../scripts/build-toy-pack.mjs";
 import { WEIGHT_PINS } from "../scripts/fetch-weights.mjs";
 import { PINNED_WEIGHTS, SUPPORTED_MODEL_PROFILE } from "../src/constants.js";
 
@@ -89,6 +91,23 @@ describe("manifest & weight pin invariants", () => {
       expect(py).toContain(a.name);
       expect(py).toContain(String(a.bytes));
       expect(py).toContain(a.sha256);
+    }
+  });
+
+  it("stand-in Toy Game assets match the pinned universal recognizer dim (256)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tabletopcv-ext-standin-dim-"));
+    try {
+      buildStandinAssets(tmp);
+      const models = JSON.parse(readFileSync(join(tmp, "weights", "models.json"), "utf-8")) as {
+        recognizer: { dim: number };
+      };
+      const pack = JSON.parse(readFileSync(join(tmp, "toy", "tabletopcv-pack.json"), "utf-8")) as {
+        banks: Array<{ dim: number }>;
+      };
+      expect(models.recognizer.dim).toBe(256);
+      expect(pack.banks[0]!.dim).toBe(256);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

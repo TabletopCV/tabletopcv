@@ -41,7 +41,7 @@ const MAX_CHUNK_BYTES = 14 * 1024 * 1024;
 const TOY_PACK_BASE_URL = "https://tabletop.cv/packs/toy/";
 const UNIVERSAL_MODEL_PROFILE = "universal-v0.20";
 const UNIVERSAL_RECOGNIZER_ID = "universal-dinov2-s-spatial";
-const UNIVERSAL_DIM = 384;
+const UNIVERSAL_DIM = 256;
 const CVBANK_V1_MAGIC = Buffer.from([0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00, 0x01]);
 const FP16_ONE = 0x3c00;
 
@@ -440,7 +440,7 @@ function buildHostedToyPack({ toy, toyPackDir = null, out }) {
   const catalogSha = sha256Hex(catalogBuf);
 
   // Reuse an existing universal-v0.20 binary bank inside --toy/release/ if present; otherwise emit a
-  // deterministic 384-d CVBANK v1 bank for the universal-v0.20 profile.
+  // deterministic 256-d CVBANK v1 bank for the universal-v0.20 profile.
   let bankBuf = null;
   let recognizerId = UNIVERSAL_RECOGNIZER_ID;
   let spatialBuf = null;

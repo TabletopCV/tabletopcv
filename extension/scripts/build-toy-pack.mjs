@@ -119,7 +119,7 @@ export function buildStandinAssets(distDir) {
   mkdirSync(toyOut, { recursive: true });
 
   const recognizerId = "universal-dinov2-s-spatial";
-  const dim = 384;
+  const dim = 256;
   const catalogDoc = {
     game: "toy-game",
     locale: "en",

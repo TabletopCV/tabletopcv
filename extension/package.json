@@ -16,6 +16,7 @@
     "build": "node scripts/build.mjs",
     "build:standin": "node scripts/build.mjs --standin",
     "build:store": "node scripts/build.mjs --store",
+    "verify:real": "node scripts/verify-real-weights.mjs",
     "package": "node scripts/package-zip.mjs"
   },
   "devDependencies": {

@@ -5,7 +5,7 @@
 // route-scoped CSP & security headers, brand palette & OG/font generation, --media injection,
 // and landing page structural/copy guardrails.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -626,6 +626,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     const catRef = manifestVal.manifest!.catalog;
     const bankRef = manifestVal.manifest!.banks[0]!;
+    expect(bankRef.dim).toBe(256);
     const fetchedCat = await fetchVerifiedPackBytes(catRef.url!, "catalog", {
       maxBytes: PACK_LIMITS.catalogBytes,
       expectedBytes: catRef.bytes,
@@ -754,5 +755,63 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(cleaned).not.toMatch(/<style/i);
     expect(cleaned).not.toMatch(/\sstyle=/i);
     expect(cleaned).toContain('viewBox="-24 0 ');
+  });
+
+  it("defines every CSS var(--*) referenced without a fallback across site/public/*.css", () => {
+    const extractCssVarRefs = (css: string): Array<{ name: string; hasFallback: boolean }> => {
+      const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+      const out: Array<{ name: string; hasFallback: boolean }> = [];
+      let pos = 0;
+      while (pos < stripped.length) {
+        const idx = stripped.indexOf("var(", pos);
+        if (idx < 0) break;
+        // Walk balanced parentheses to split top-level comma (fallback) accurately, even for nested var().
+        let depth = 1;
+        let i = idx + 4;
+        let commaAt = -1;
+        while (i < stripped.length && depth > 0) {
+          const ch = stripped[i];
+          if (ch === "(") depth += 1;
+          else if (ch === ")") depth -= 1;
+          else if (ch === "," && depth === 1 && commaAt < 0) commaAt = i;
+          i += 1;
+        }
+        const rawName = (commaAt >= 0 ? stripped.slice(idx + 4, commaAt) : stripped.slice(idx + 4, i - 1)).trim();
+        if (/^--[A-Za-z0-9_-]+$/.test(rawName)) {
+          out.push({ name: rawName, hasFallback: commaAt >= 0 });
+        }
+        pos = idx + 4; // Continue inside to catch nested var(--fallback) calls too.
+      }
+      return out;
+    };
+
+    const cssFiles = readdirSync(publicDir)
+      .filter((f) => f.endsWith(".css"))
+      .sort();
+    expect(cssFiles.length).toBeGreaterThanOrEqual(3);
+
+    const defined = new Set<string>();
+    const allRefs: Array<{ file: string; name: string; hasFallback: boolean }> = [];
+    for (const file of cssFiles) {
+      const text = readFileSync(join(publicDir, file), "utf-8");
+      const stripped = text.replace(/\/\*[\s\S]*?\*\//g, "");
+      for (const m of stripped.matchAll(/(--[A-Za-z0-9_-]+)\s*:/g)) {
+        defined.add(m[1]!);
+      }
+      for (const ref of extractCssVarRefs(stripped)) {
+        allRefs.push({ file, ...ref });
+      }
+    }
+
+    expect(defined.size).toBeGreaterThan(40);
+    expect(allRefs.length).toBeGreaterThan(200);
+    const unresolved = allRefs.filter((r) => !r.hasFallback && !defined.has(r.name));
+    expect(unresolved, `Undefined CSS custom properties: ${JSON.stringify(unresolved)}`).toEqual([]);
+
+    // Sanity check: an undefined token without a fallback is caught cleanly.
+    const probe = extractCssVarRefs(".demo { gap: var(--space-7); color: var(--fg, #000); }").filter(
+      (r) => !r.hasFallback && !defined.has(r.name),
+    );
+    expect(probe.map((r) => r.name)).toEqual(["--space-7"]);
   });
 });
