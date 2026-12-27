@@ -17,7 +17,7 @@ also writes `hover-spec.json`. Do not edit it by hand; `--check` fails when it i
 
 The counts overlap: a clause with unit tests and browser checks is in both.
 
-71 clauses; 70 with unit tests; 18 with browser checks; 1 pending only; 4 partial.
+71 clauses; 70 with unit tests; 19 with browser checks; 1 pending only; 4 partial.
 
 | Clause | Title | Status | Unit tests | Browser checks | Pending |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ The counts overlap: a clause with unit tests and browser checks is in both.
 | S-C4 | Nothing is asked for while the pointer is off the picture | current | 2 | - | - |
 | S-C5 | A pointer message over a stale picture asks for a look on that message | current | 7 | - | - |
 | S-C6 | When a load ends with the pointer active, the look is asked at once | current | 6 | - | - |
-| S-C7 | A pointer on an unverified card of a playing video asks for a look at once | current | 9 | - | - |
+| S-C7 | A pointer on an unverified card of a playing video asks for a look at once | current | 9 | playing-names-each | - |
 | S-C8 | A pointer on an unverified card of a still picture asks for a look again | current | 1 | - | - |
 | S-C9 | In an in-page session, a cut under a shown card asks for a look at once | current | 2 | - | - |
 | S-C10 | A look that comes back unanswered is retried after 250, 500, 1000, then 2000 ms | current | 4 | - | - |

@@ -11,8 +11,9 @@ import { MAX_FRAME_SIDE, type ShownCard } from "../compute-messages.js";
 import type { ComputeFrameEnv } from "../compute-frame.js";
 import { hoverAt } from "../hover-at.js";
 import type { LayerCard } from "../hover-geometry.js";
-import type { FrameEnvelope, WorkerReply, WorkerRequest } from "../messages.js";
+import type { FrameEnvelope, SpatialStatus, WorkerReply, WorkerRequest } from "../messages.js";
 import type { AmbientMode, FrameAnalysis } from "../pipeline.js";
+import type { ExecutionProvider } from "../providers.js";
 import type { AmbientCard, PushBox, PushHoverCard, PushWorkerReq, PushWorkerRes } from "../push-hover.js";
 import type { LoadRequest, ReleaseDecision, RemoteReleaseChoice } from "../remote/choose.js";
 import { isTrackableRefusal, refusalRecorded } from "../remote/pointer.js";
@@ -43,10 +44,22 @@ export interface PushHostComputeEnv {
   hoverAt?: typeof hoverAt;
 }
 
+export interface PushHostComputeStatus {
+  readonly state: "loading" | "ready" | "error" | "stopped";
+  readonly error: string | null;
+  readonly backend: ExecutionProvider | null;
+  readonly frames: number;
+  readonly lastFrameError: string | null;
+  readonly lastWorkerMs: number | null;
+  readonly spatial: Omit<SpatialStatus, "kind"> | null;
+  readonly stopped: boolean;
+}
+
 export interface PushHostCompute {
   readonly bound: boolean;
   readonly parentOrigin: string | null;
   readonly release: ReleaseInEffect;
+  status(): PushHostComputeStatus;
   stop(): void;
 }
 
@@ -227,6 +240,12 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
   let trying: RemoteChoice | null = null;
   let sawPreparing = false;
   let workerReady = false;
+  let lastError: string | null = null;
+  let backend: ExecutionProvider | null = null;
+  let analyzedFrames = 0;
+  let lastFrameError: string | null = null;
+  let lastWorkerMs: number | null = null;
+  let spatialStatus: Omit<SpatialStatus, "kind"> | null = null;
   let nextRequestId = 1;
   let lastFrameSize: { width: number; height: number } | null = null;
   let lastAmbientMode: AmbientMode = "off";
@@ -258,6 +277,7 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
     worker?.terminate();
     worker = null;
     workerReady = false;
+    lastError = reason;
     trying = null;
     stageWaiting = null;
     spatialWaiting = null;
@@ -308,6 +328,7 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
         env.release?.onGeometricStatus?.(reply);
         return;
       case "spatial-status":
+        spatialStatus = { state: reply.state, reason: reply.reason, bytes: reply.bytes, ...(reply.mode !== undefined ? { mode: reply.mode } : {}) };
         env.release?.onSpatialStatus?.(reply);
         return;
       case "release-status": {
@@ -341,6 +362,9 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
           failSession(reply.error ?? "release failed to load");
           return;
         }
+        if (release.id === null && reply.release?.id) release.id = reply.release.id;
+        backend = reply.release?.detector.ep ?? null;
+        lastError = null;
         workerReady = true;
         const analysisWidth = clampAnalysisWidth(reply.release?.analysisWidth);
         postToClient({ kind: "ready", analysisWidth });
@@ -350,8 +374,11 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
         const req = pendingRequests.get(reply.envelope.requestId);
         if (!req) return;
         pendingRequests.delete(reply.envelope.requestId);
+        lastWorkerMs = Number.isFinite(reply.workerMs) ? reply.workerMs : null;
+        lastFrameError = reply.error ?? null;
         const analysis = reply.analysis;
         if (analysis) {
+          analyzedFrames += 1;
           env.observe?.onAnalysis?.(analysis);
         }
         if (req.kind === "ambient-step") {
@@ -652,6 +679,25 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
     },
     get release() {
       return { ...release };
+    },
+    status(): PushHostComputeStatus {
+      const state: PushHostComputeStatus["state"] = stopped
+        ? "stopped"
+        : lastError !== null
+          ? "error"
+          : workerReady
+            ? "ready"
+            : "loading";
+      return {
+        state,
+        error: lastError,
+        backend,
+        frames: analyzedFrames,
+        lastFrameError,
+        lastWorkerMs,
+        spatial: spatialStatus ? { ...spatialStatus } : null,
+        stopped,
+      };
     },
     stop,
   };

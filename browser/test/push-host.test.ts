@@ -918,4 +918,52 @@ describe("Push Host v2 end-to-end (content <-> MessageChannel <-> compute <-> wo
     warn.mockRestore();
     hBad.content.stop();
   });
+
+  it("preloads on trusted playing (S-A1), ignores untrusted playing, and exposes PushHostCompute.status()", async () => {
+    const h = createE2EHarness();
+    await h.flushMicrotasks();
+    // Untrusted playing does not spawn frames.
+    h.doc.fire("playing", { isTrusted: false });
+    await h.flushMicrotasks();
+    expect(h.workers).toHaveLength(0);
+
+    // Trusted playing spawns frames and boots worker with 0 analyzed frames.
+    h.doc.fire("playing", { isTrusted: true });
+    await h.flushMicrotasks();
+    expect(h.workers).toHaveLength(1);
+    const compute = h.computeHosts[0]!;
+    expect(compute.status().state).toBe("loading");
+
+    h.workers[0]!.reply({
+      kind: "release-status",
+      ok: true,
+      error: null,
+      release: {
+        id: "rel-bundled",
+        game: "test",
+        locale: "en",
+        detector: { version: "v1", ep: "webgpu" },
+        recognizer: { version: "v1", ep: "webgpu" },
+        bankCards: 10,
+        catalogCards: 10,
+        identityLevel: "name",
+        decode: { threshold: 0.3, nmsIou: 0.45, maxProposals: 80, minCropPx: 24 },
+        accept: { tau: 0.62, delta: 0.05, rotationRetry: true },
+        hoverSelection: "accepted-nms",
+        hoverMaxAgeMs: 2000,
+        analysisWidth: { min: 720, max: 1920 },
+        ortWeb: "1.29.0",
+      },
+      cards: [],
+    });
+    expect(compute.status()).toMatchObject({
+      state: "ready",
+      error: null,
+      backend: "webgpu",
+      frames: 0,
+      stopped: false,
+    });
+    expect(compute.release.id).toBe("rel-bundled");
+    h.content.stop();
+  });
 });

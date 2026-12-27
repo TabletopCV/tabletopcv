@@ -28,6 +28,7 @@ const EXPECTED_CLAUSES: Array<[string, string]> = [
   ["outline-shows", "S-F1"],
   ["move-off-clears", "S-W4"],
   ["paused-names-each", "S-C15"],
+  ["playing-names-each", "S-C7"],
   ["arrives-under-rest", "S-C14"],
   ["covered-kept", "S-W5"],
   ["held-outline-hides", "S-F4"],
@@ -87,9 +88,9 @@ describe("the clip's layer order", () => {
 
 describe("a product module's time limits and baseline margin", () => {
   it("takes known limits and a margin, and names what is wrong with others", () => {
-    expect(LIMIT_DEFAULTS).toEqual({ pausedMs: 1000, arrivalMs: 3000 });
+    expect(LIMIT_DEFAULTS).toEqual({ pausedMs: 1000, playingMs: 1000, arrivalMs: 3000 });
     expect(productProblems({ ...example, limits: { pausedMs: 3000 }, baseline: { factor: 2, slackMs: 0 } }, CHECKS)).toEqual([]);
-    expect(productProblems({ ...example, limits: { restMs: 1 } }, CHECKS)).toEqual(["limits has no restMs (it takes pausedMs, arrivalMs)"]);
+    expect(productProblems({ ...example, limits: { restMs: 1 } }, CHECKS)).toEqual(["limits has no restMs (it takes pausedMs, playingMs, arrivalMs)"]);
     expect(productProblems({ ...example, limits: { arrivalMs: 0 } }, CHECKS)).toEqual(["limits.arrivalMs is not a positive number of ms"]);
     expect(productProblems({ ...example, limits: [] }, CHECKS)).toEqual(["limits is not an object"]);
     expect(productProblems({ ...example, baseline: { factor: 0.9 } }, CHECKS)).toEqual(["baseline.factor is not a number of 1 or more"]);
@@ -113,12 +114,13 @@ describe("the run's times and the baseline comparison", () => {
       timingsOf({
         namedCard: { artVisibleMs: 300 },
         pausedMs: { A: 250, C: 260 },
+        playingMs: { A: 220, C: 240 },
         arrival: { ms: 400, restedMs: 5800 },
         secondTab: { artVisibleMs: 10_000 },
         cachedReload: { artVisibleMs: null },
         idleReloadMs: 450,
       }),
-    ).toEqual({ artVisibleMs: 300, pausedAMs: 250, pausedCMs: 260, arrivalMs: 400, secondTabMs: 10_000, idleReloadMs: 450 });
+    ).toEqual({ artVisibleMs: 300, pausedAMs: 250, pausedCMs: 260, playingAMs: 220, playingCMs: 240, arrivalMs: 400, secondTabMs: 10_000, idleReloadMs: 450 });
     expect(timingsOf({})).toEqual({});
   });
 

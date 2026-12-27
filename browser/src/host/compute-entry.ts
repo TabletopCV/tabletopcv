@@ -34,7 +34,7 @@ export {
   STANDARD_PRESET,
   type WorkerLike,
 } from "./compute.js";
-export { type PushHostCompute, type PushHostComputeEnv, startPushHostCompute } from "./push-compute.js";
+export { type PushHostCompute, type PushHostComputeEnv, type PushHostComputeStatus, startPushHostCompute } from "./push-compute.js";
 export {
   acceptPushPortHost,
   type PushComputeRuntime,

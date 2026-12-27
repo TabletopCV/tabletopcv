@@ -450,6 +450,25 @@ export function startPushHostContent(env: PushHostContentEnv): HostContent {
     if (followed && typeof target?.contains === "function" && target.contains(followed)) onLayout();
   };
 
+  function preloadIfPlaying(remakeMissing = false): void {
+    if (stopped || !enabled || unloadedIdle || doc.visibilityState === "hidden") return;
+    const policy = policyNow();
+    if (!policy.active || policy.load !== "play") return;
+    const video = followed ?? pick.current();
+    if (!video || video.paused || video.ended) return;
+    const missingCompute = computeFrame !== null && !computeFrame.isConnected;
+    const missingView = viewSlot !== null && !viewSlot.element.isConnected;
+    if (remakeMissing && (missingCompute || missingView)) {
+      controller.stop();
+      removeFrames();
+      controller.preload();
+      return;
+    }
+    if (controller.state.worker === "idle") {
+      controller.preload();
+    }
+  }
+
   const onPointer = (event: Event): void => {
     const e = event as PointerEvent;
     if (stopped || !enabled || e.isTrusted !== true) return;
@@ -464,6 +483,13 @@ export function startPushHostContent(env: PushHostContentEnv): HostContent {
     if (!frac) {
       controller.onLeave();
       return;
+    }
+    if (computeFrame !== null && !computeFrame.isConnected) {
+      controller.stop();
+      removeFrames();
+    } else if (viewSlot !== null && !viewSlot.element.isConnected) {
+      ensureView();
+      showAgain();
     }
     controller.onPointer({
       isTrusted: true,
@@ -480,11 +506,18 @@ export function startPushHostContent(env: PushHostContentEnv): HostContent {
 
   const onPlaying = (event: Event): void => {
     if (stopped || !enabled || event.isTrusted !== true) return;
-    if (policyNow().active) pick.onPlaying(event);
+    if (policyNow().active) {
+      pick.onPlaying(event);
+      preloadIfPlaying(true);
+    }
   };
 
   const onVisibility = (): void => {
-    if (doc.visibilityState === "hidden") controller.onLeave();
+    if (doc.visibilityState === "hidden") {
+      controller.onLeave();
+    } else {
+      preloadIfPlaying(false);
+    }
   };
 
   const onFullscreen = (): void => {
@@ -503,13 +536,23 @@ export function startPushHostContent(env: PushHostContentEnv): HostContent {
 
   // ------------------------------------------------------------------ switches
   function applyEnabled(on: boolean): void {
-    if (stopped || on === enabled) return;
+    if (stopped) return;
+    if (on === enabled) {
+      if (on && unloadedIdle) {
+        unloadedIdle = false;
+        preloadIfPlaying(false);
+      }
+      return;
+    }
     enabled = on;
     if (!on) {
       unloadedIdle = false;
       controller.stop();
       removeFrames();
       detachVideo();
+    } else {
+      unloadedIdle = false;
+      preloadIfPlaying(false);
     }
   }
 

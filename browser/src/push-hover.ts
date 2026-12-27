@@ -191,6 +191,9 @@ interface HoldState {
   lastSeenAt: number;
   misses: number;
   held: boolean;
+  /** True when the hold began from a stale-frame `hover-cached` reply on a playing video; the
+   *  first fresh `identify` reply may supersede it with the card now under the pointer. */
+  provisional: boolean;
 }
 
 function insideBox(p: { x: number; y: number }, b: PushBox): boolean {
@@ -207,8 +210,35 @@ function closeBitmap(bitmap: unknown): void {
   }
 }
 
-function sameBox(a: PushBox, b: PushBox): boolean {
-  return Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6 && Math.abs(a.width - b.width) < 1e-6 && Math.abs(a.height - b.height) < 1e-6;
+/** A look's box for a still card differs from the last by a few pixels; edges within 5 % of the
+ *  card's size (and tilt within 2 degrees) are treated as steady so outlines do not jitter (S-W8). */
+const STEADY_BOX = 0.05;
+const STEADY_TURN_DEG = 2;
+
+function steadyBox(a: PushBox, b: PushBox): boolean {
+  const w = Math.max(a.width, b.width) * STEADY_BOX;
+  const h = Math.max(a.height, b.height) * STEADY_BOX;
+  return (
+    Math.abs(a.x - b.x) <= w &&
+    Math.abs(a.x + a.width - (b.x + b.width)) <= w &&
+    Math.abs(a.y - b.y) <= h &&
+    Math.abs(a.y + a.height - (b.y + b.height)) <= h
+  );
+}
+
+function steadyCard(a: PushHoverCard, b: PushHoverCard): boolean {
+  if (a.cardId !== b.cardId || (a.held === true) !== (b.held === true)) return false;
+  if (!steadyBox(a.box, b.box)) return false;
+  const rotA = a.rotation ?? 0;
+  const rotB = b.rotation ?? 0;
+  let turn = rotB - rotA;
+  if (Math.abs(turn) > 45) turn -= Math.sign(turn) * 90;
+  if (Math.abs(turn) > STEADY_TURN_DEG) return false;
+  const wA = a.localWidth ?? a.box.width;
+  const wB = b.localWidth ?? b.box.width;
+  const hA = a.localHeight ?? a.box.height;
+  const hB = b.localHeight ?? b.box.height;
+  return Math.abs(wA - wB) <= Math.max(wA, wB) * STEADY_BOX && Math.abs(hA - hB) <= Math.max(hA, hB) * STEADY_BOX;
 }
 
 /**
@@ -273,6 +303,7 @@ export class PushHoverController {
   private lastAnsweredFrameId: number | null = null;
   private lastAnsweredPoint: { x: number; y: number } | null = null;
   private inFlightPoint: { x: number; y: number } | null = null;
+  private inFlightStaleCache = false;
   private currentFrameId = 0;
   private pendingAmbient = 0;
   private pointer: PointerState | null = null;
@@ -304,7 +335,16 @@ export class PushHoverController {
     if (this.holdMode === mode) return;
     this.holdMode = mode;
     this.hold = null;
+    this.lastAnsweredFrameId = null;
+    this.lastAnsweredPoint = null;
     this.publish(null);
+    this.maybePush(this.deps.now(), false);
+  }
+
+  /** Preload the worker ahead of the first pointer move (e.g. when a video starts playing, S-A1/S-A7). */
+  preload(): void {
+    this.lastActivityAt = this.deps.now();
+    this.ensureWorker();
   }
 
   /** Called from trusted pointermove / pointerdown inside the video picture. Untrusted events are ignored. */
@@ -490,6 +530,7 @@ export class PushHoverController {
       this.lastActivityAt = t;
       const point = { x: this.pointer.x, y: this.pointer.y };
       this.inFlightPoint = point;
+      this.inFlightStaleCache = frameChanged;
       this.port.post({
         kind: "hover-cached",
         seq: ++this.seq,
@@ -532,6 +573,7 @@ export class PushHoverController {
           this.currentFrameId = frame.frameId;
           const point = { x: this.pointer.x, y: this.pointer.y };
           this.inFlightPoint = point;
+          this.inFlightStaleCache = false;
           targetPort.post({
             kind: "identify",
             seq: ++this.seq,
@@ -557,6 +599,7 @@ export class PushHoverController {
     this.currentFrameId = grabbed.frameId;
     const point = { x: this.pointer.x, y: this.pointer.y };
     this.inFlightPoint = point;
+    this.inFlightStaleCache = false;
     this.port.post({
       kind: "identify",
       seq: ++this.seq,
@@ -619,14 +662,16 @@ export class PushHoverController {
     if (res.seq !== this.seq) return; // stale response after discontinuity/restart
     this.inFlight = false;
     const answeredPoint = this.inFlightPoint;
+    const staleCache = this.inFlightStaleCache;
     this.inFlightPoint = null;
+    this.inFlightStaleCache = false;
     this.workerCachedFrameId = res.frameId;
     this.lastAnsweredFrameId = res.frameId;
     this.lastAnsweredPoint = answeredPoint;
     this.pendingAmbient = Math.max(0, res.pendingAmbient ?? 0);
 
     // Phase-1 tooltip publication always completes before any Phase-2 ambient work.
-    this.applyAnswer(res.card, res.boxAtPoint, t);
+    this.applyAnswer(res.card, res.boxAtPoint, t, staleCache);
     if (this.ambientMode !== "off" && res.ambientBoxes !== undefined) {
       this.deps.onAmbientBoxes?.(res.ambientBoxes);
     }
@@ -670,7 +715,7 @@ export class PushHoverController {
     }
   }
 
-  private applyAnswer(fresh: PushHoverCard | null, boxAtPoint: boolean, t: number): void {
+  private applyAnswer(fresh: PushHoverCard | null, boxAtPoint: boolean, t: number, staleCache: boolean): void {
     if (!this.pointer) {
       this.hold = null;
       this.publish(null);
@@ -682,7 +727,7 @@ export class PushHoverController {
     }
     if (this.holdMode === "shown") {
       if (fresh) {
-        this.hold = { card: fresh, area: [fresh.box], lastSeenAt: t, misses: 0, held: false };
+        this.hold = { card: fresh, area: [fresh.box], lastSeenAt: t, misses: 0, held: false, provisional: false };
         this.publish(fresh);
         return;
       }
@@ -698,7 +743,18 @@ export class PushHoverController {
       return;
     }
     // READING_HOLD: keep card while pointer stays in union of seen boxes; mark `held` after 2 misses.
+    // A hold begun from a stale-frame `hover-cached` reply on a playing video is provisional until
+    // the first fresh `identify` arrives, so rapid A -> B -> C re-entry replaces stale B on the
+    // first hover instead of locking onto it (S-W4).
     if (this.hold && this.hold.area.some((b) => insideBox(this.pointer!, b))) {
+      if (!staleCache && this.hold.provisional) {
+        if (fresh && fresh.cardId !== this.hold.card.cardId) {
+          this.hold = { card: fresh, area: [fresh.box], lastSeenAt: t, misses: 0, held: false, provisional: false };
+          this.publish(fresh);
+          return;
+        }
+        this.hold.provisional = false;
+      }
       if (fresh && fresh.cardId === this.hold.card.cardId) {
         this.hold.card = fresh;
         this.hold.area.push(fresh.box);
@@ -714,7 +770,7 @@ export class PushHoverController {
       return;
     }
     if (fresh) {
-      this.hold = { card: fresh, area: [fresh.box], lastSeenAt: t, misses: 0, held: false };
+      this.hold = { card: fresh, area: [fresh.box], lastSeenAt: t, misses: 0, held: false, provisional: staleCache };
       this.publish(fresh);
     } else {
       this.hold = null;
@@ -735,12 +791,7 @@ export class PushHoverController {
     const t = this.deps.now();
     if (card !== null) this.lastShownAt = t;
     const prev = this.shown;
-    if (
-      prev?.cardId === card?.cardId &&
-      prev?.held === card?.held &&
-      prev?.rotation === card?.rotation &&
-      (prev === null || card === null || sameBox(prev.box, card.box))
-    ) {
+    if (prev === null ? card === null : card !== null && steadyCard(prev, card)) {
       return;
     }
     this.shown = card;

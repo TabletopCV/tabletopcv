@@ -501,7 +501,7 @@ the look is asked at 500 ms after the last start, on the next pointer message or
 
 Test: `relook-playing.test.ts:180`, `relook-playing.test.ts:201`, `relook-playing.test.ts:226`,
 `relook-playing.test.ts:249`, `relook-playing.test.ts:276`, `relook-playing.test.ts:294`,
-`relook-playing.test.ts:307`, `relook-playing.test.ts:331`, `slow-clock.test.ts:254`
+`relook-playing.test.ts:307`, `relook-playing.test.ts:331`, `slow-clock.test.ts:254`; harness check playing-names-each
 
 ### S-C8 — A pointer on an unverified card of a still picture asks for a look again
 

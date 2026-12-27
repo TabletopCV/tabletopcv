@@ -420,6 +420,83 @@ describe("PushHoverController", () => {
     expect(h.spawns).toBe(1);
     expect(h.ctrl.state.shown).toBeNull();
   });
+
+  it("makes stale playing-video hover-cached reading holds provisional so A -> B -> C updates on first re-entry", () => {
+    const CARD_C: PushHoverCard = { cardId: "C-3", name: "Card C", box: { x: 0.1, y: 0.1, width: 0.2, height: 0.3 }, others: [] };
+    const CARD_D: PushHoverCard = { cardId: "D-4", name: "Card D", box: { x: 0.1, y: 0.1, width: 0.2, height: 0.3 }, others: [] };
+    const h = harness({ hold: "reading" });
+    // 1. Frame 1 identifies Card A at (0.2, 0.2) -> firmly held.
+    h.ctrl.onPointer({ isTrusted: true, x: 0.2, y: 0.2, touch: false });
+    h.emit({ kind: "ready" });
+    const req1 = h.sent.at(-1)!;
+    expect(req1.kind).toBe("identify");
+    h.emit({ kind: "answer", seq: req1.seq, frameId: 1, card: CARD_A, boxAtPoint: true });
+    expect(h.ctrl.state.shown?.cardId).toBe(CARD_A.cardId);
+
+    // 2. Frame 2 arrives 600 ms later with Card B cached on worker (while Card A stays held).
+    h.advance(600);
+    h.setFrame(2);
+    const req2 = h.sent.at(-1)!;
+    expect(req2.kind).toBe("identify");
+    h.emit({ kind: "answer", seq: req2.seq, frameId: 2, card: CARD_B, boxAtPoint: true });
+    expect(h.ctrl.state.shown?.cardId).toBe(CARD_A.cardId);
+
+    // 3. Video advances to frame 3 (Card C is now on screen) within cadenceMs; user leaves and re-enters ONCE.
+    h.advance(100);
+    h.setFrame(3);
+    h.ctrl.onPointer({ isTrusted: true, x: 0.9, y: 0.9, touch: false });
+    expect(h.ctrl.state.shown).toBeNull();
+    const leaveReq = h.sent.at(-1)!;
+    expect(leaveReq.kind).toBe("hover-cached");
+    h.emit({ kind: "answer", seq: leaveReq.seq, frameId: 2, card: null, boxAtPoint: false });
+
+    h.advance(50);
+    h.ctrl.onPointer({ isTrusted: true, x: 0.2, y: 0.2, touch: false });
+    const reenterReq = h.sent.at(-1)!;
+    expect(reenterReq.kind).toBe("hover-cached");
+    // Stale frame 2 returns Card B provisionally.
+    h.emit({ kind: "answer", seq: reenterReq.seq, frameId: 2, card: CARD_B, boxAtPoint: true });
+    expect(h.ctrl.state.shown?.cardId).toBe(CARD_B.cardId);
+
+    // 4. Once cadenceMs passes, fresh identify on frame 3 returns Card C -> supersedes provisional Card B!
+    h.advance(500);
+    h.setFrame(4);
+    const freshReq = h.sent.at(-1)!;
+    expect(freshReq.kind).toBe("identify");
+    h.emit({ kind: "answer", seq: freshReq.seq, frameId: 4, card: CARD_C, boxAtPoint: true });
+    expect(h.ctrl.state.shown?.cardId).toBe("C-3");
+
+    // 5. Now Card C is firmly held: a subsequent Card D on frame 5 does not replace it.
+    h.advance(600);
+    h.setFrame(5);
+    const laterReq = h.sent.at(-1)!;
+    h.emit({ kind: "answer", seq: laterReq.seq, frameId: 5, card: CARD_D, boxAtPoint: true });
+    expect(h.ctrl.state.shown?.cardId).toBe("C-3");
+  });
+
+  it("preload() boots the worker ahead of pointer events and steadyCard suppresses minor box wobble", () => {
+    const h = harness({ hold: "shown" });
+    expect(h.spawns).toBe(0);
+    h.ctrl.preload();
+    expect(h.spawns).toBe(1);
+    expect(h.ctrl.state.worker).toBe("loading");
+    h.emit({ kind: "ready" });
+    expect(h.ctrl.state.worker).toBe("ready");
+    expect(h.sent).toHaveLength(0);
+
+    h.ctrl.onPointer({ isTrusted: true, x: 0.2, y: 0.2, touch: false });
+    const r1 = h.sent.at(-1)!;
+    h.emit({ kind: "answer", seq: r1.seq, frameId: 1, card: CARD_A, boxAtPoint: true });
+    expect(h.shownLog).toHaveLength(1);
+
+    // 2% box wobble stays steady (no duplicate publish).
+    h.advance(600);
+    h.setFrame(2);
+    const r2 = h.sent.at(-1)!;
+    const wobble: PushHoverCard = { ...CARD_A, box: { x: 0.102, y: 0.102, width: 0.199, height: 0.301 } };
+    h.emit({ kind: "answer", seq: r2.seq, frameId: 2, card: wobble, boxAtPoint: true });
+    expect(h.shownLog).toHaveLength(1);
+  });
 });
 
 describe("attachVideoFrameCounter", () => {
