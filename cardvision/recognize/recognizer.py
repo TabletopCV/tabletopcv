@@ -665,19 +665,16 @@ class Recognizer:
             geometric=outcome,
         )
 
-    def _spatial_recognition(
+    def _fuse_spatial_look(
         self,
-        choice: Choice,
+        raw_look: Look,
         row: np.ndarray,
         spatial_chw: np.ndarray,
         *,
         visibility_mask: np.ndarray | None = None,
-        top_k: int | None = None,
-        boost_context: tuple[np.ndarray, float] | None = None,
-    ) -> Recognition:
-        """Fuse ``SpatialStage`` local-neighborhood MaxSim evidence into the chosen look's scores."""
+    ) -> tuple[Look, np.ndarray, Any]:
+        """Compute the fused look, fused similarity row and stage result for one look."""
         assert self.spatial is not None
-        before = self._recognition(choice, row, top_k=top_k, boost_context=boost_context)
         order = [int(c) for c in np.argsort(-row, kind="stable") if np.isfinite(row[c])]
         ranked = list(dict.fromkeys(self.ids[column] for column in order))
         best = {card_id: float(row[self._columns[card_id]].max()) for card_id in ranked}
@@ -695,12 +692,28 @@ class Recognizer:
             look = score_look(fused, self.column_identity)
         else:
             finite = np.isfinite(fused)
-            same = finite & (self.column_identity == self.column_identity[choice.look.top])
+            same = finite & (self.column_identity == self.column_identity[raw_look.top])
             masked = np.where(same, fused, -np.inf)
             top = int(np.argmax(masked))
             other_mask = finite & (~same)
             other = float(fused[other_mask].max()) if other_mask.any() else NO_OTHER_IDENTITY
             look = Look(top=top, score=float(fused[top]), margin=float(fused[top]) - other)
+        return look, fused, result
+
+    def _spatial_recognition(
+        self,
+        choice: Choice,
+        row: np.ndarray,
+        spatial_chw: np.ndarray,
+        *,
+        visibility_mask: np.ndarray | None = None,
+        top_k: int | None = None,
+        boost_context: tuple[np.ndarray, float] | None = None,
+    ) -> Recognition:
+        """Fuse ``SpatialStage`` local-neighborhood MaxSim evidence into the chosen look's scores."""
+        assert self.spatial is not None
+        before = self._recognition(choice, row, top_k=top_k, boost_context=boost_context)
+        look, fused, result = self._fuse_spatial_look(choice.look, row, spatial_chw, visibility_mask=visibility_mask)
         fused_choice = Choice(orientation=choice.orientation, look=look, retried=choice.retried,
                               tau_passed=self.rule.passes_tau(look), accepted=self.rule.accepts(look))
         from cardvision.spatial.stage import SpatialOutcome
@@ -711,6 +724,119 @@ class Recognizer:
             self._recognition(fused_choice, fused, first=True, top_k=top_k, boost_context=boost_context),
             geometric=outcome,
         )
+
+    def spatial_looks(
+        self,
+        crops: Sequence[np.ndarray],
+        *,
+        source_type: str | None = None,
+        face_geoms: Sequence[tuple[Box, Any]] | None = None,
+        occluders: Sequence[tuple[Box, Any]] | None = None,
+    ) -> list[tuple[tuple[Look, ...], tuple[Look | None, ...] | None]]:
+        """The raw and spatially-fused looks of each crop, upright first, before any threshold.
+
+        Like ``looks``, this runs the recognizer and spatial stage once per crop so that
+        ``decide_spatial`` can score any number of ``(tau, delta)`` pairs with the same
+        results as ``recognize``. When the spatial stage's source gate excludes
+        ``source_type``, the fused entry is ``None`` and spatial verification is skipped.
+        """
+        if self.geometric is not None:
+            raise ValueError("Recognizer.spatial_looks works without a geometric stage")
+        if self.tilted is not None:
+            raise ValueError("Recognizer.spatial_looks works without the tilted retry")
+        if self.spatial is None:
+            raise ValueError("Recognizer.spatial_looks needs a spatial stage; use looks without one")
+        if face_geoms is not None and len(face_geoms) != len(crops):
+            raise ValueError("spatial_looks: face_geoms must match the number of crops")
+        if len(crops) == 0:
+            return []
+
+        tensors = [self.preprocess(crop) for crop in crops]
+        run_spatial = self.spatial.applies(source_type, accepted=False)
+        if run_spatial:
+            upright_embs, upright_spatial = run_batched_with_spatial(self.session, tensors)
+            upright_rows = similarities(upright_embs, self._bank_t)
+        else:
+            upright_spatial = None
+            upright_rows = similarities(run_batched(self.session, tensors), self._bank_t)
+        uprights = [score_look(row, self.column_identity) for row in upright_rows]
+
+        if self.rule.rotation_retry:
+            turned_rows, turned_spatial = self._turned_rows(tensors, range(len(tensors)))
+        else:
+            turned_rows, turned_spatial = None, None
+
+        from cardvision.spatial.mask import compute_hand_visibility_mask
+
+        out: list[tuple[tuple[Look, ...], tuple[Look | None, ...] | None]] = []
+        for i, upright in enumerate(uprights):
+            if self.rule.rotation_retry and turned_rows is not None:
+                rows_i = (upright_rows[i], turned_rows[i][0], turned_rows[i][1], turned_rows[i][2])
+                raw_i = (upright, *(score_look(r, self.column_identity) for r in turned_rows[i]))
+            else:
+                rows_i = (upright_rows[i],)
+                raw_i = (upright,)
+            if not run_spatial or upright_spatial is None:
+                out.append((raw_i, None))
+                continue
+            sp_maps_i = (
+                (upright_spatial[i], turned_spatial[i][0], turned_spatial[i][1], turned_spatial[i][2])
+                if self.rule.rotation_retry and turned_spatial is not None
+                else (upright_spatial[i],)
+            )
+            fused_i: list[Look | None] = []
+            for orientation, (raw_lk, row, sp_map) in enumerate(zip(raw_i, rows_i, sp_maps_i)):
+                if raw_lk.top < 0:
+                    fused_i.append(None)
+                    continue
+                vis_mask: np.ndarray | None = None
+                if occluders and face_geoms is not None:
+                    f_box, f_quad = face_geoms[i]
+                    vis_mask = compute_hand_visibility_mask(
+                        f_box,
+                        occluders,
+                        int(sp_map.shape[1]),
+                        int(sp_map.shape[2]),
+                        face_quad=f_quad,
+                        orientation=orientation,
+                    )
+                fused_lk, _, _ = self._fuse_spatial_look(raw_lk, row, sp_map, visibility_mask=vis_mask)
+                fused_i.append(fused_lk)
+            out.append((raw_i, tuple(fused_i)))
+        return out
+
+    def decide_spatial(
+        self,
+        raw_looks: Sequence[Look],
+        fused_looks: Sequence[Look | None] | None,
+        rule: AcceptRule | None = None,
+        *,
+        source_type: str | None = None,
+    ) -> Recognition:
+        """What ``recognize`` concludes about a crop with precomputed raw and spatially-fused
+        looks under ``rule`` (this recognizer's own when omitted).
+
+        Mirrors ``recognize``: ``choose_look`` picks the orientation and raw acceptance on
+        ``raw_looks``; if the spatial stage's gate applies (checking ``source_type`` and
+        ``belowAccept`` against the raw acceptance), the precomputed fused look for that
+        orientation is evaluated under ``rule``. The result carries no candidates.
+        """
+        if self.geometric is not None or self.tilted is not None or self.spatial is None:
+            raise ValueError("Recognizer.decide_spatial needs a spatial stage without geometric or tilted stages")
+        active = self.rule if rule is None else rule
+        choice = choose_look(raw_looks[0], lambda: raw_looks[1:], active)
+        if choice.look.top >= 0 and fused_looks is not None and self.spatial.applies(source_type, choice.accepted):
+            fused_look = fused_looks[choice.orientation]
+            if fused_look is not None:
+                fused_choice = Choice(
+                    orientation=choice.orientation,
+                    look=fused_look,
+                    retried=choice.retried,
+                    tau_passed=active.passes_tau(fused_look),
+                    accepted=active.accepts(fused_look),
+                )
+                return self._recognition(fused_choice, first=True)
+        return self._recognition(choice)
 
     def looks(self, crops: Sequence[np.ndarray]) -> list[tuple[Look, ...]]:
         """The looks of each ``(H, W, 3)`` uint8 RGB crop, upright first, before any threshold.

@@ -451,6 +451,12 @@ one under a limit that you set.
 - Calibrate on recordings that are **not** in your evaluation set. The command reads the
   manifest's `train` rows unless you name another role. It refuses the `evaluation` rows
   unless you add `--allow-evaluation-rows`, and then the report carries a warning.
+- Large catalogs (thousands of cards) have a higher false-match tail than a few-hundred-card
+  set, so always calibrate `tau` and `delta` on your own bank rather than reusing the small-set
+  defaults.
+- When your recognizer ships with a compact spatial stage (`spatial.json` / `spatial.bin`),
+  pass `--spatial FILE` so the grid scores the exact post-spatial accept decisions (including
+  `belowAccept` and `sources` gates) that `cardvision evaluate hover --spatial FILE` runs.
 - Then score the evaluation set once with the values you chose.
 
 The toy set of step 3 has one training row, which shows nothing. The test suite can write a
@@ -854,10 +860,11 @@ cardvision evaluate compare --release release.json --manifest FILE --frames DIR 
 ```
 
 **The stage changes what the accept rule means.** `tau` and `delta` were calibrated on cosines
-and a fused score is not one: with the stage on, `minInliers` and `weight` decide in practice
-what is named. Choose them on data you do not test on, under a bar on wrong names you write
-down first and measure on real negatives (off-card positions, card backs), and check with
-`evaluate compare` as above. `cardvision calibrate` does not cover the stage.
+and a fused score is not one: with the OpenCV geometric stage on, `minInliers` and `weight`
+decide in practice what is named. Choose them on data you do not test on, under a bar on wrong
+names you write down first and measure on real negatives (off-card positions, card backs), and
+check with `evaluate compare` as above. `cardvision calibrate` does not cover the OpenCV geometric
+stage (use `cardvision calibrate --spatial FILE` for the zero-OpenCV spatial stage).
 
 **Keep it where it helps.** If it helps one kind of footage and not another, gate it:
 `"gate": {"sources": ["physical/*"]}` runs it only on rows of those source types, and

@@ -5,8 +5,8 @@
 
     cardvision calibrate --manifest FILE [FILE ...] --frames DIR
         (--release R.json | --detector X --recognizer Y --bank B --catalog C [--accept A])
-        [--role train] [--tau LIST] [--delta LIST] [--max-wrong RATE] [--out DIR]
-        [--bootstrap N] [--seed S]
+        [--spatial S.json] [--role train] [--tau LIST] [--delta LIST] [--max-wrong RATE]
+        [--out DIR] [--bootstrap N] [--seed S]
 
 The inputs are those of ``cardvision evaluate hover``. Each frame is analyzed once, and every
 pair of the grid is then scored on the same looks (``cardvision.calibrate.grid``). The Markdown
@@ -51,6 +51,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--accept", metavar="A.json",
                         help="the accept rule to start from (without --release): its rotationRetry is kept, and "
                              "its tau and delta are added to the grid; the published model's rule when omitted")
+    parser.add_argument("--spatial", metavar="S.json",
+                        help="the spatial stage's settings JSON or spatial.bin file (zero-OpenCV mid-layer patch "
+                             "verification; requires a recognizer exposing its 'spatial' output)")
     parser.add_argument("--role", default="train", choices=ROLES,
                         help="the role of the rows to calibrate on (default train). Never the rows you report "
                              "figures on")
@@ -108,6 +111,8 @@ def _run(args: argparse.Namespace) -> int:
         report.refuse_existing_accept(args.out)
 
     spec = spec_from_arguments(args.release, args.detector, args.recognizer, args.bank, args.catalog, args.accept)
+    if args.spatial:
+        spec = spec.replacing(spatial=args.spatial)
     rules = grid.grid_rules(taus, deltas, spec.rule)
     rows, account = read_rows(args.manifest, args.role)
     config = open_configuration(spec)

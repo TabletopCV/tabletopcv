@@ -130,8 +130,15 @@ class HoverAnalysis:
         self._identities = config.catalog.identities()
         self._selection = config.selection
         self._retry = config.pipeline.recognizer.rule.rotation_retry
-        self._looks = [[look for index in sorted(item.looks.looks) for look in item.looks.looks[index]]
-                       for item in self.rows]
+        self._looks = []
+        for item in self.rows:
+            row_looks = [look for index in sorted(item.looks.looks) for look in item.looks.looks[index]]
+            if item.looks.spatial_looks is not None:
+                for index in sorted(item.looks.spatial_looks):
+                    fused = item.looks.spatial_looks[index]
+                    if fused is not None:
+                        row_looks.extend(look for look in fused if look is not None)
+            self._looks.append(row_looks)
         self._scored: list[dict[tuple[tuple[bool, bool], ...], list[Scored]]] = [{} for _ in self.rows]
 
     def score(self, rule: AcceptRule) -> list[Scored]:
@@ -163,7 +170,7 @@ def analyze_hover(rows: Sequence[Row], frames: FrameStore | str | Path, config: 
     analyzed: list[AnalyzedRow] = []
     for row, rgb in scorable_rows(rows, frames, account, _event_labels(names)):
         events = row_events(row, names, account.labels_skipped)
-        analyzed.append(AnalyzedRow(row, tuple(events), config.pipeline.analyze_looks(rgb)))
+        analyzed.append(AnalyzedRow(row, tuple(events), config.pipeline.analyze_looks(rgb, **source_of(config, row))))
         if progress is not None:
             progress(len(analyzed))
     return HoverAnalysis(config, analyzed)

@@ -323,28 +323,49 @@ class FrameLooks:
         looks: for each face, by its ``Card.index``, its looks, upright first: all four, or
             the upright one alone when the recognizer's rule does not try the turned looks.
         recognizer: the recognizer that made the looks, which turns them into a recognition.
+        spatial_looks: when the recognizer has a spatial stage, the precomputed fused looks per
+            face (``None`` for a face when the stage's source gate excludes the frame).
+        source_type: the frame's source type when known (used by the spatial stage's source gate).
     """
 
     frame: FrameResult
     looks: Mapping[int, tuple[Look, ...]]
     recognizer: Recognizer = field(repr=False)
+    spatial_looks: Mapping[int, tuple[Look | None, ...] | None] | None = None
+    source_type: str | None = None
 
     def under(self, rule: AcceptRule) -> FrameResult:
         """The frame as ``Pipeline.analyze`` reports it when the recognizer holds ``rule``.
 
-        Each face's recognition comes from ``Recognizer.decide``: the same orientation rule and
-        the same accept rule, applied to looks that are already known. ``rule`` may differ from
-        the recognizer's own in ``tau`` and ``delta``; its ``rotation_retry`` must be the same,
-        because that decided which looks were computed. The recognitions carry no candidates
-        and the cards no crop.
+        Each face's recognition comes from ``Recognizer.decide`` (or ``Recognizer.decide_spatial``
+        when the recognizer has a spatial stage): the same orientation rule and the same accept
+        rule, applied to looks that are already known. ``rule`` may differ from the recognizer's
+        own in ``tau`` and ``delta``; its ``rotation_retry`` must be the same, because that
+        decided which looks were computed. The recognitions carry no candidates and the cards
+        no crop.
         """
         if rule.rotation_retry != self.recognizer.rule.rotation_retry:
             raise ValueError("the looks were computed for a rule with another rotation_retry setting")
-        cards = tuple(
-            dataclasses.replace(card, recognition=self.recognizer.decide(self.looks[card.index], rule))
-            if card.index in self.looks else card
-            for card in self.frame.cards
-        )
+        if self.spatial_looks is not None:
+            cards = tuple(
+                dataclasses.replace(
+                    card,
+                    recognition=self.recognizer.decide_spatial(
+                        self.looks[card.index],
+                        self.spatial_looks.get(card.index),
+                        rule,
+                        source_type=self.source_type,
+                    ),
+                )
+                if card.index in self.looks else card
+                for card in self.frame.cards
+            )
+        else:
+            cards = tuple(
+                dataclasses.replace(card, recognition=self.recognizer.decide(self.looks[card.index], rule))
+                if card.index in self.looks else card
+                for card in self.frame.cards
+            )
         return dataclasses.replace(self.frame, cards=cards)
 
 
@@ -562,9 +583,17 @@ class Pipeline:
         recognitions = dict(zip(cut.crops, found))
         return cut.result(recognitions, cut.crops, name, source, t, started)
 
-    def analyze_looks(self, rgb: np.ndarray, name: str = "", source: str = "", t: float = 0.0) -> FrameLooks:
+    def analyze_looks(
+        self,
+        rgb: np.ndarray,
+        name: str = "",
+        source: str = "",
+        t: float = 0.0,
+        *,
+        source_type: str | None = None,
+    ) -> FrameLooks:
         """``analyze`` up to the two thresholds: the frame's boxes, and the looks of each face
-        (``Recognizer.looks``).
+        (``Recognizer.looks``, or ``Recognizer.spatial_looks`` when a spatial stage is set).
 
         ``FrameLooks.under(rule)`` then gives the frame as ``analyze`` reports it under that
         rule, so one run of the models serves any number of pairs of ``tau`` and ``delta``.
@@ -572,6 +601,28 @@ class Pipeline:
         """
         started = time.perf_counter()
         cut = self._cut(rgb)
+        if getattr(self.recognizer, "spatial", None) is not None:
+            hand_occluders = [
+                (frame_box(d, 1.0, 1.0, cut.analysis_width, cut.analysis_height), d.quad)
+                for d in cut.detections
+                if d.cls == DETECTOR_HAND_CLASS
+            ]
+            face_geoms = [(cut.boxes[i], cut.detections[i].quad) for i in cut.crops] if hand_occluders else None
+            pairs = self.recognizer.spatial_looks(
+                list(cut.crops.values()),
+                source_type=source_type,
+                face_geoms=face_geoms,
+                occluders=hand_occluders or None,
+            )
+            raw_map = {idx: raw for idx, (raw, _) in zip(cut.crops, pairs)}
+            fused_map = {idx: fused for idx, (_, fused) in zip(cut.crops, pairs)}
+            return FrameLooks(
+                cut.result({}, {}, name, source, t, started),
+                raw_map,
+                self.recognizer,
+                spatial_looks=fused_map,
+                source_type=source_type,
+            )
         looks = dict(zip(cut.crops, self.recognizer.looks(list(cut.crops.values()))))
         return FrameLooks(cut.result({}, {}, name, source, t, started), looks, self.recognizer)
 

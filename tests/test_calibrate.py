@@ -594,4 +594,148 @@ def test_the_help_states_the_defaults_and_that_there_is_no_default_limit(capsys)
         cli.main(["calibrate", "--help"])
     text = " ".join(capsys.readouterr().out.split())
     assert "(default 0.40:0.90:0.02)" in text and "(default 0.00:0.10:0.01)" in text and "(default train)" in text
-    assert "There is no default" in text and "--allow-evaluation-rows" in text
+    assert "There is no default" in text and "--allow-evaluation-rows" in text and "--spatial" in text
+
+
+@pytest.mark.parametrize(
+    "below_accept, reorder, retry, sources",
+    [
+        (True, False, True, None),
+        (False, True, True, None),
+        (True, False, False, ["physical/*"]),
+    ],
+)
+def test_calibrate_with_spatial_matches_evaluate_hover_for_every_pair(
+    below_accept, reorder, retry, sources, setup, toy, capsys, tmp_path
+):
+    """With ``--spatial``, every calibrated ``(tau, delta)`` pair produces the exact same counts,
+    rates, intervals and per-event decisions as ``cardvision evaluate hover --spatial``."""
+    import hashlib
+
+    from cardvision.spatial.index import build_spatial_index
+    from cardvision.spatial.model import expose_spatial_output
+    from cardvision.spatial.stage import SpatialConfig
+    from test_spatial import _make_conv_recognizer
+
+    work = tmp_path / "spatial"
+    work.mkdir()
+    base_rec = _make_conv_recognizer(work / "rec-base.onnx", with_8x8=True, dim=16)
+    sp_rec = work / "recognizer.onnx"
+    expose_spatial_output(base_rec, sp_rec)
+
+    catalog = load_catalog(setup.catalog)
+    bank = bank_build.build_bank(catalog, toy[1], create_session(sp_rec), model="toy-spatial").bank
+    bank_path = work / "bank.json"
+    bank_build.write_bank(bank, catalog, bank_path)
+
+    sp_bytes, _ = build_spatial_index(sp_rec, catalog, toy[1], bank_path=bank_path, bits=1)
+    spatial_bin = work / "spatial.bin"
+    spatial_bin.write_bytes(sp_bytes)
+    spatial_json = work / "spatial.json"
+    sp_cfg = SpatialConfig(
+        min_evidence=0.0,
+        full_evidence=0.05,
+        weight=0.25,
+        penalty=0.08,
+        min_raw_score=0.0,
+        reorder=reorder,
+        below_accept=below_accept,
+        sources=tuple(sources) if sources is not None else None,
+        index_path=Path(spatial_bin.name),
+        index_sha256=hashlib.sha256(sp_bytes).hexdigest(),
+    )
+    spatial_json.write_text(json.dumps(sp_cfg.to_json(), indent=2) + "\n", encoding="utf-8")
+
+    start = accept_file(work, 0.55, 0.02, retry)
+    taus = (0.35, 0.55, 0.75, 0.90)
+    deltas = (0.0, 0.04, 0.10)
+    common = [
+        "--manifest", str(setup.manifest),
+        "--frames", str(setup.frames),
+        "--detector", str(setup.detector),
+        "--recognizer", str(sp_rec),
+        "--bank", str(bank_path),
+        "--catalog", str(setup.catalog),
+        "--spatial", str(spatial_json),
+    ]
+    out = work / "cal-out"
+    code, printed, err = run(
+        capsys, "calibrate", *common, "--accept", str(start),
+        "--tau", lists(taus), "--delta", lists(deltas), "--out", str(out), *BOOTSTRAP,
+    )
+    assert code == 0, err
+    assert "spatialIndex" in printed or "spatial.bin" in printed
+    result = json.loads((out / "calibrate.json").read_text())
+    assert "spatial" in result["configuration"]
+    assert len(result["points"]) == len(taus) * len(deltas) + 1
+
+    # Verify every pair in the calibration grid matches `evaluate hover --spatial` bit-for-bit.
+    rows, account = read_rows([setup.manifest], "train")
+    spec = spec_from_paths(setup.detector, sp_rec, bank_path, setup.catalog, start).replacing(spatial=spatial_json)
+    analysis = analyze_hover(rows, setup.frames, open_configuration(spec), account)
+    for point in result["points"]:
+        tau, delta = point["tau"], point["delta"]
+        acc = accept_file(work, tau, delta, retry)
+        ev_out = work / f"ev-{tau}-{delta}"
+        code, _, err = run(
+            capsys, "evaluate", "hover", "--role", "train", *common,
+            "--accept", str(acc), "--out", str(ev_out), *BOOTSTRAP,
+        )
+        assert code == 0, err
+        evaluated = json.loads((ev_out / "evaluate-hover.json").read_text())
+        overall = evaluated["results"]["overall"]
+        assert point == {"tau": tau, "delta": delta, **without_exact_bounds(overall)}, (tau, delta)
+        if (tau, delta) == (0.55, 0.02):
+            assert result["startedFrom"] == {"tau": tau, "delta": delta, **overall}
+        events = [json.loads(line) for line in (ev_out / "evaluate-hover-events.jsonl").read_text().splitlines()]
+        rule = AcceptRule(tau=tau, delta=delta, rotation_retry=retry)
+        assert [item.to_json() for item in analysis.score(rule)] == events
+
+
+def test_calibrate_release_with_spatial_matches_evaluate_hover(setup, toy, capsys, tmp_path):
+    """``--release`` combined with ``--spatial`` pins the release and runs the spatial stage."""
+    import hashlib
+
+    from cardvision.spatial.index import build_spatial_index
+    from cardvision.spatial.model import expose_spatial_output
+    from cardvision.spatial.stage import SpatialConfig
+    from test_spatial import _make_conv_recognizer
+
+    root = tmp_path / "rel-spatial"
+    root.mkdir()
+    shutil.copy(setup.catalog, root / "catalog.json")
+    base_rec = _make_conv_recognizer(tmp_path / "rec-base.onnx", with_8x8=True, dim=16)
+    expose_spatial_output(base_rec, root / "recognizer.onnx")
+    rows = np.zeros((release_module.yolox_anchor_count(INPUT_WIDTH, INPUT_HEIGHT), 7), dtype=np.float32)
+    rows[:8] = detector_rows(support.PLACES, [0.9 - 0.05 * i for i in range(8)], [0] * 8)
+    build_detector(root / "detector.onnx", rows)
+    catalog = load_catalog(root / "catalog.json")
+    bank = bank_build.build_bank(catalog, toy[1], create_session(root / "recognizer.onnx"), model="toy-sp").bank
+    bank_build.write_bank(bank, catalog, root / "bank.json")
+    release_module.build_release(
+        root / "release.json", detector=root / "detector.onnx", recognizer=root / "recognizer.onnx",
+        bank=root / "bank.json", catalog=root / "catalog.json",
+        accept={"tau": 0.62, "delta": 0.05, "rotationRetry": True},
+    )
+    sp_bytes, _ = build_spatial_index(root / "recognizer.onnx", catalog, toy[1], bank_path=root / "bank.json", bits=1)
+    (root / "spatial.bin").write_bytes(sp_bytes)
+    sp_cfg = SpatialConfig(
+        min_evidence=0.0, full_evidence=0.05, weight=0.2, penalty=0.05,
+        index_path=Path("spatial.bin"), index_sha256=hashlib.sha256(sp_bytes).hexdigest(),
+    )
+    (root / "spatial.json").write_text(json.dumps(sp_cfg.to_json(), indent=2) + "\n", encoding="utf-8")
+
+    base = [
+        "--manifest", str(setup.manifest), "--frames", str(setup.frames),
+        "--release", str(root / "release.json"), "--spatial", str(root / "spatial.json"),
+    ]
+    out = tmp_path / "cal"
+    code, _, err = run(capsys, "calibrate", *base, "--tau", "0.55,0.80", "--delta", "0.02,0.06", "--out", str(out), *BOOTSTRAP)
+    assert code == 0, err
+    result = json.loads((out / "calibrate.json").read_text())
+    assert result["configuration"]["release"] and "spatial" in result["configuration"]
+    ev_out = tmp_path / "ev"
+    code, _, err = run(capsys, "evaluate", "hover", "--role", "train", *base, "--out", str(ev_out), *BOOTSTRAP)
+    assert code == 0, err
+    overall = json.loads((ev_out / "evaluate-hover.json").read_text())["results"]["overall"]
+    assert result["startedFrom"] == {"tau": 0.62, "delta": 0.05, **overall}
