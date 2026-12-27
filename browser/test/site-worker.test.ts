@@ -506,9 +506,44 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const howItWorksHtml = readFileSync(join(out, "docs", "how-it-works", "index.html"), "utf-8");
     expect(howItWorksHtml).toContain("Accept rule:");
     expect(howItWorksHtml).not.toContain(">ACC<");
+    expect(howItWorksHtml).toContain("data-diagram-expand");
+    expect(howItWorksHtml).toContain("data-diagram-newtab");
     const startHereHtml = readFileSync(join(out, "docs", "start-here", "index.html"), "utf-8");
     expect(startHereHtml).not.toContain(">M1<");
     expect(startHereHtml).not.toContain(">F<");
+
+    // Dense specs filter ON THIS PAGE TOC to h2 sections only while keeping all h2+h3 clauses in search-index.json.
+    const hoverSpecSearch = searchIndex.find((e) => e.slug === "hover-spec");
+    expect(hoverSpecSearch?.headings.length).toBeGreaterThan(70);
+    expect(hoverSpecSearch?.headings.some((h) => h.text.includes("S-B3"))).toBe(true);
+    const hoverSpecHtml = readFileSync(join(out, "docs", "hover-spec", "index.html"), "utf-8");
+    const hoverSpecToc = hoverSpecHtml.match(/<aside class="docs-toc"[\s\S]*?<\/aside>/)?.[0] ?? "";
+    expect(hoverSpecToc.match(/class="toc-l2"/g)?.length).toBe(10);
+    expect(hoverSpecToc).not.toContain('class="toc-l3"');
+    expect(hoverSpecToc).toContain('title="');
+
+    const extSessionHtml = readFileSync(join(out, "docs", "extension-session", "index.html"), "utf-8");
+    const extSessionToc = extSessionHtml.match(/<aside class="docs-toc"[\s\S]*?<\/aside>/)?.[0] ?? "";
+    expect(extSessionToc.match(/class="toc-l2"/g)?.length).toBe(14);
+    expect(extSessionToc).not.toContain('class="toc-l3"');
+
+    const hoverMapHtml = readFileSync(join(out, "docs", "hover-map", "index.html"), "utf-8");
+    const hoverMapToc = hoverMapHtml.match(/<aside class="docs-toc"[\s\S]*?<\/aside>/)?.[0] ?? "";
+    expect(hoverMapToc).toContain('class="toc-l3"');
+    const methodHtml = readFileSync(join(out, "docs", "method", "index.html"), "utf-8");
+    const methodToc = methodHtml.match(/<aside class="docs-toc"[\s\S]*?<\/aside>/)?.[0] ?? "";
+    expect(methodToc).toContain('class="toc-l3"');
+
+    // Verify CSP-pure lightbox styling, scrollbar styling, and zero el.style.* mutations in docs.js.
+    const docsCssText = readFileSync(join(publicDir, "docs.css"), "utf-8");
+    expect(docsCssText).toContain("dialog:modal");
+    expect(docsCssText).toContain("overscroll-behavior: contain");
+    expect(docsCssText).toContain(".docs-lightbox[open]");
+    expect(docsCssText).toContain("scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track)");
+    expect(docsCssText).toContain("@supports not (scrollbar-color: auto)");
+    const docsJsText = readFileSync(join(publicDir, "docs.js"), "utf-8");
+    expect(docsJsText).not.toMatch(/\.style\./);
+    expect(docsJsText).toContain('closedBy" in HTMLDialogElement.prototype');
 
     const docsHtmlFiles = built.files.filter((f) => f.rel.startsWith("docs/") && f.rel.endsWith(".html"));
     expect(docsHtmlFiles.length).toBe(32); // /docs/index.html + 30 sidebar pages + unlisted /docs/overview/
@@ -524,10 +559,17 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       expect(title, `${file.rel} title must not contain em dash`).not.toContain("—");
       expect(docHtml, `${file.rel} header must highlight /docs/`).toContain('<a href="/docs/" aria-current="page">Docs</a>');
       expect(docHtml, `${file.rel} footer must link /privacy/`).toContain('<a href="/privacy/">Privacy</a>');
+      expect(docHtml, `${file.rel} must include native modal lightbox dialog`).toContain(
+        '<dialog class="docs-lightbox" id="docs-lightbox" closedby="any" aria-labelledby="docs-lightbox-title">',
+      );
+      expect(docHtml, `${file.rel} modal dialog must not set redundant role/aria-modal`).not.toContain('role="dialog"');
+      expect(docHtml, `${file.rel} modal dialog must not set redundant aria-modal`).not.toContain("aria-modal");
       const mmdMatches = docHtml.match(/class="mmd-svg"/g) ?? [];
       totalRenderedMermaid += mmdMatches.length;
       if (mmdMatches.length > 0) {
         expect(docHtml, `${file.rel} Mermaid viewBox must include horizontal breathing room`).toContain('viewBox="-24 ');
+        expect(docHtml.match(/data-diagram-expand/g)?.length, `${file.rel} expand button per diagram`).toBe(mmdMatches.length);
+        expect(docHtml.match(/data-diagram-newtab/g)?.length, `${file.rel} newtab button per diagram`).toBe(mmdMatches.length);
       }
 
       const ids = Array.from(docHtml.matchAll(/\sid="([^"]+)"/g), (m) => m[1]!);

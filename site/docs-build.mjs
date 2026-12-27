@@ -301,6 +301,10 @@ const CHECK_SVG = `<svg class="icon-check" viewBox="0 0 24 24" fill="none" strok
 const MENU_SVG = svgIcon('<path d="M4 6h16M4 12h16M4 18h16"/>');
 const CLOSE_SVG = svgIcon('<path d="M6 6l12 12M18 6 6 18"/>');
 const SEARCH_SVG = svgIcon('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>');
+const EXPAND_SVG = svgIcon('<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>');
+const NEWTAB_SVG = svgIcon('<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>');
+const ZOOM_IN_SVG = svgIcon('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M11 8v6M8 11h6"/>');
+const ZOOM_OUT_SVG = svgIcon('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M8 11h6"/>');
 
 function rewriteHref(rawHref, { repoRoot, repoUrl, emittedSlugs, sourceSlug, recordedInternalLinks }) {
   const href = String(rawHref ?? "").trim();
@@ -370,12 +374,23 @@ function renderSidebarNav(activeSlug) {
       </nav>`;
 }
 
+/** Filter right-rail "On this page" TOC entries: dense specs show h2 sections only while search keeps all clauses. */
+export function selectTocHeadings(headings) {
+  const h2Count = headings.filter((h) => h.depth === 2).length;
+  const h3Count = headings.filter((h) => h.depth === 3).length;
+  if (h2Count >= 4 && (headings.length > 18 || h3Count > 12)) {
+    return headings.filter((h) => h.depth === 2);
+  }
+  return headings;
+}
+
 function renderToc(headings) {
-  if (headings.length === 0) return "";
-  const items = headings
+  const visible = selectTocHeadings(headings);
+  if (visible.length === 0) return "";
+  const items = visible
     .map(
       (h) =>
-        `<li class="toc-l${h.depth}"><a href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a></li>`,
+        `<li class="toc-l${h.depth}"><a href="#${escapeHtml(h.id)}" title="${escapeHtml(h.text)}">${escapeHtml(h.text)}</a></li>`,
     )
     .join("\n          ");
   return `<aside class="docs-toc" aria-label="On this page">
@@ -497,6 +512,23 @@ function renderDocsShell({
         </button>
       </div>
       <div class="docs-drawer-body" id="docs-drawer-body"></div>
+    </div>
+  </dialog>
+
+  <dialog class="docs-lightbox" id="docs-lightbox" closedby="any" aria-labelledby="docs-lightbox-title">
+    <div class="docs-lightbox-shell">
+      <header class="docs-lightbox-head">
+        <h1 class="docs-lightbox-title" id="docs-lightbox-title">Diagram</h1>
+        <div class="docs-lightbox-controls" role="toolbar" aria-label="Diagram zoom controls">
+          <button type="button" class="docs-diagram-btn docs-diagram-btn--icon" id="docs-lightbox-zoom-out" aria-label="Zoom out">${ZOOM_OUT_SVG}</button>
+          <span class="docs-lightbox-zoom-pill" id="docs-lightbox-zoom-pill" role="status" aria-live="polite">Fit</span>
+          <button type="button" class="docs-diagram-btn docs-diagram-btn--icon" id="docs-lightbox-zoom-in" aria-label="Zoom in">${ZOOM_IN_SVG}</button>
+          <button type="button" class="docs-diagram-btn" id="docs-lightbox-fit">Fit</button>
+          <button type="button" class="docs-diagram-btn" id="docs-lightbox-newtab">${NEWTAB_SVG}<span>New tab</span></button>
+          <button type="button" class="docs-diagram-btn docs-lightbox-close" id="docs-lightbox-close" aria-label="Close diagram viewer" autofocus>${CLOSE_SVG}<span>Close</span></button>
+        </div>
+      </header>
+      <div class="docs-lightbox-stage" id="docs-lightbox-stage" data-zoom="fit" tabindex="0"></div>
     </div>
   </dialog>
 
@@ -674,6 +706,8 @@ export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.co
     const slugCounts = new Map();
     const pageAnchors = new Set();
     const tocHeadings = [];
+    const headingDiagramCounts = new Map();
+    let currentSectionHeading = "";
     let codeBlockIdx = 0;
     let diagramIdx = 0;
 
@@ -689,6 +723,7 @@ export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.co
         pageAnchors.add(id);
         if (depth === 2 || depth === 3) {
           tocHeadings.push({ depth, id, text: plain });
+          currentSectionHeading = plain;
         }
         if (depth === 1) {
           return `<h1 id="${escapeHtml(id)}">${renderedInline}</h1>\n`;
@@ -702,7 +737,13 @@ export async function buildDocs({ repoRoot, outDir, repoUrl = "https://github.co
           const cleanSvg = renderMermaidClean(renderMermaidSVG, text, diagramIdx);
           diagramIdx += 1;
           mermaidCount += 1;
-          return `<figure class="docs-mermaid" role="group" aria-label="Diagram ${diagramIdx}"><div class="docs-mermaid-scroll" tabindex="0">${cleanSvg}</div></figure>\n`;
+          let diagramLabel = `Diagram ${diagramIdx}`;
+          if (currentSectionHeading && currentSectionHeading.length <= 64) {
+            const count = headingDiagramCounts.get(currentSectionHeading) ?? 0;
+            headingDiagramCounts.set(currentSectionHeading, count + 1);
+            diagramLabel = count === 0 ? currentSectionHeading : `${currentSectionHeading} (${count + 1})`;
+          }
+          return `<figure class="docs-mermaid" data-diagram-label="${escapeHtml(diagramLabel)}" role="group" aria-label="${escapeHtml(diagramLabel)}"><figcaption class="docs-mermaid-bar"><span class="docs-mermaid-label">${escapeHtml(diagramLabel)}</span><span class="docs-mermaid-actions"><button type="button" class="docs-diagram-btn" data-diagram-expand aria-label="Expand ${escapeHtml(diagramLabel)}">${EXPAND_SVG}<span>Expand</span></button><button type="button" class="docs-diagram-btn" data-diagram-newtab aria-label="Open ${escapeHtml(diagramLabel)} in new tab">${NEWTAB_SVG}<span>New tab</span></button></span></figcaption><div class="docs-mermaid-scroll" tabindex="0">${cleanSvg}</div></figure>\n`;
         }
         const id = `doc-code-${codeBlockIdx++}`;
         const langAttr = cleanLang ? ` class="language-${escapeHtml(cleanLang)}"` : "";
