@@ -965,7 +965,7 @@ export interface FetchVerifiedPackOptions {
 }
 
 /** Stream-fetch a remote pack asset, enforcing HTTPS-only redirects, decoded byte caps,
- *  optional `Access-Control-Allow-Origin: *`, exact byte length, and SHA-256 before returning. */
+ *  CORS validation (`mode: "cors"`), exact byte length, and SHA-256 before returning. */
 export async function fetchVerifiedPackBytes(
   url: string,
   path: string,
@@ -977,10 +977,35 @@ export async function fetchVerifiedPackBytes(
   const fetchImpl = opts.fetchFn ?? fetch;
   let resp: Response;
   try {
-    resp = await fetchImpl(url, { redirect: "follow", credentials: "omit", referrerPolicy: "no-referrer" });
+    resp = await fetchImpl(url, {
+      mode: "cors",
+      redirect: "follow",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+    });
   } catch (err) {
-    return { ok: false, issue: { code: "FETCH_ERROR", path, message: `fetch failed: ${String(err)}` } };
+    return {
+      ok: false,
+      issue: { code: "FETCH_ERROR", path, message: `fetch failed (network error or blocked by CORS): ${String(err)}` },
+    };
   }
+
+  if (opts.requireCorsWildcard && (resp.type === "opaque" || resp.type === "opaqueredirect")) {
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    return {
+      ok: false,
+      issue: {
+        code: "CORS_MISSING",
+        path,
+        message: `received ${resp.type} response; remote pack host must send Access-Control-Allow-Origin: *`,
+      },
+    };
+  }
+
   if (!resp.ok) {
     return { ok: false, issue: { code: "FETCH_ERROR", path, message: `HTTP ${resp.status}` } };
   }
@@ -998,8 +1023,28 @@ export async function fetchVerifiedPackBytes(
   }
 
   if (opts.requireCorsWildcard) {
-    const acao = resp.headers?.get("access-control-allow-origin")?.trim();
-    if (acao !== "*") {
+    const acao = resp.headers?.get("access-control-allow-origin")?.trim() || null;
+    if (acao !== null) {
+      if (acao !== "*") {
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        return {
+          ok: false,
+          issue: {
+            code: "CORS_MISSING",
+            path,
+            message: `expected Access-Control-Allow-Origin: * (got ${JSON.stringify(acao)})`,
+          },
+        };
+      }
+    } else if (resp.type !== "cors") {
+      // Per the Fetch Living Standard, Access-Control-Allow-Origin is not a CORS-safelisted
+      // response header, so browsers strip it from JS resp.headers after enforcing CORS natively
+      // on cross-origin mode:"cors" fetches (resp.type === "cors"). Non-browser / same-origin
+      // responses ("default" / "basic") must expose Access-Control-Allow-Origin: * explicitly.
       try {
         await resp.body?.cancel();
       } catch {
@@ -1010,7 +1055,7 @@ export async function fetchVerifiedPackBytes(
         issue: {
           code: "CORS_MISSING",
           path,
-          message: `expected Access-Control-Allow-Origin: * (got ${JSON.stringify(acao ?? null)})`,
+          message: `expected Access-Control-Allow-Origin: * (got null; response type ${JSON.stringify(resp.type ?? null)})`,
         },
       };
     }

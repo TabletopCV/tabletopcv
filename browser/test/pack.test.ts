@@ -355,31 +355,77 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     const payload = new Uint8Array([1, 2, 3, 4, 5, 6]);
     const sha = sha256HexSync(payload);
 
-    const makeResp = (finalUrl: string, chunks: Uint8Array[], headers: Record<string, string> = { "access-control-allow-origin": "*" }): Response => {
+    const makeResp = (
+      finalUrl: string,
+      chunks: Uint8Array[],
+      headers: Record<string, string> = { "access-control-allow-origin": "*" },
+      type?: ResponseType,
+      status = 200,
+    ): Response => {
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           for (const ch of chunks) controller.enqueue(ch);
           controller.close();
         },
       });
-      const resp = new Response(stream, { status: 200, headers });
+      const resp = new Response(stream, { status, headers });
       Object.defineProperty(resp, "url", { value: finalUrl });
+      if (type !== undefined) Object.defineProperty(resp, "type", { value: type });
       return resp;
     };
 
-    // Valid Hugging Face resolve -> us.aws.cdn.hf.co redirect.
+    // Valid Hugging Face resolve -> us.aws.cdn.hf.co redirect; verifies mode: "cors" is sent.
+    let seenMode: RequestMode | undefined;
     const ok = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/bank.bin", "bank", {
       maxBytes: PACK_LIMITS.bankBytes,
       expectedBytes: payload.byteLength,
       expectedSha256: sha,
       requireCorsWildcard: true,
-      fetchFn: async () => makeResp("https://us.aws.cdn.hf.co/blobs/abc", [payload.subarray(0, 3), payload.subarray(3)]),
+      fetchFn: async (_url, init) => {
+        seenMode = init?.mode;
+        return makeResp("https://us.aws.cdn.hf.co/blobs/abc", [payload.subarray(0, 3), payload.subarray(3)]);
+      },
     });
+    expect(seenMode).toBe("cors");
     expect(ok.ok).toBe(true);
     if (ok.ok) {
       expect(ok.finalUrl).toBe("https://us.aws.cdn.hf.co/blobs/abc");
       expect(ok.bytes).toEqual(payload);
     }
+
+    // Browser CORS-filtered response (type: "cors", ACAO stripped per Fetch spec) is accepted.
+    const browserCorsOk = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
+      maxBytes: PACK_LIMITS.bankBytes,
+      expectedBytes: payload.byteLength,
+      expectedSha256: sha,
+      requireCorsWildcard: true,
+      fetchFn: async () => makeResp("https://cdn.example.com/bank.bin", [payload], {}, "cors"),
+    });
+    expect(browserCorsOk.ok).toBe(true);
+
+    // Browser CORS response with an explicit non-wildcard ACAO is rejected.
+    const wrongOrigin = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
+      maxBytes: PACK_LIMITS.bankBytes,
+      requireCorsWildcard: true,
+      fetchFn: async () =>
+        makeResp("https://cdn.example.com/bank.bin", [payload], { "access-control-allow-origin": "https://other.example" }, "cors"),
+    });
+    expect(wrongOrigin.ok).toBe(false);
+    if (!wrongOrigin.ok) expect(wrongOrigin.issue.code).toBe("CORS_MISSING");
+
+    // Opaque responses (even with status 0) are rejected with CORS_MISSING.
+    const opaqueResp = Object.assign(new Response(null, { status: 200 }), {});
+    Object.defineProperty(opaqueResp, "type", { value: "opaque" });
+    Object.defineProperty(opaqueResp, "ok", { value: false });
+    Object.defineProperty(opaqueResp, "status", { value: 0 });
+    Object.defineProperty(opaqueResp, "url", { value: "" });
+    const opaque = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
+      maxBytes: PACK_LIMITS.bankBytes,
+      requireCorsWildcard: true,
+      fetchFn: async () => opaqueResp,
+    });
+    expect(opaque.ok).toBe(false);
+    if (!opaque.ok) expect(opaque.issue.code).toBe("CORS_MISSING");
 
     // Unsafe redirect downgrade to http: or 127.0.0.1 is rejected before reading.
     const ssrf = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/bank.bin", "bank", {
@@ -389,11 +435,11 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     expect(ssrf.ok).toBe(false);
     if (!ssrf.ok) expect(ssrf.issue.code).toBe("UNSAFE_URL");
 
-    // Missing Access-Control-Allow-Origin: * fails when requireCorsWildcard is true.
+    // Node/default response (type: "default") missing Access-Control-Allow-Origin: * fails.
     const noCors = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
       maxBytes: PACK_LIMITS.bankBytes,
       requireCorsWildcard: true,
-      fetchFn: async () => makeResp("https://cdn.example.com/bank.bin", [payload], {}),
+      fetchFn: async () => makeResp("https://cdn.example.com/bank.bin", [payload], {}, "default"),
     });
     expect(noCors.ok).toBe(false);
     if (!noCors.ok) expect(noCors.issue.code).toBe("CORS_MISSING");

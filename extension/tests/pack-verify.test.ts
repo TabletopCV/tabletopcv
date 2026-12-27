@@ -22,7 +22,7 @@ function sha256(bytes: Uint8Array): string {
 
 function makeStreamingResponse(
   chunks: Uint8Array[],
-  opts: { url: string; status?: number; acao?: string | null; contentLength?: string } = { url: "https://cdn.example.com/file" },
+  opts: { url: string; status?: number; acao?: string | null; contentLength?: string; type?: ResponseType } = { url: "https://cdn.example.com/file" },
 ): Response {
   const headers = new Headers();
   if (opts.acao !== null) headers.set("access-control-allow-origin", opts.acao ?? "*");
@@ -39,6 +39,7 @@ function makeStreamingResponse(
   });
   const resp = new Response(body, { status: opts.status ?? 200, headers });
   Object.defineProperty(resp, "url", { value: opts.url });
+  if (opts.type !== undefined) Object.defineProperty(resp, "type", { value: opts.type });
   return resp;
 }
 
@@ -158,15 +159,69 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     }
   });
 
-  it("refuses responses missing Access-Control-Allow-Origin: *", async () => {
-    const fakeFetch: typeof fetch = async () =>
-      makeStreamingResponse([new TextEncoder().encode("{}")], {
-        url: "https://cdn.example.com/tabletopcv-pack.json",
-        acao: "https://other.example.com",
+  it("refuses responses missing Access-Control-Allow-Origin: * unless browser CORS-filtered (type: cors)", async () => {
+    // Explicit wrong origin on a CORS response is rejected.
+    const wrongOrigin = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", {
+      fetchFn: async () =>
+        makeStreamingResponse([new TextEncoder().encode("{}")], {
+          url: "https://cdn.example.com/tabletopcv-pack.json",
+          acao: "https://other.example.com",
+          type: "cors",
+        }),
+    });
+    expect(wrongOrigin.ok).toBe(false);
+    if (!wrongOrigin.ok) expect(wrongOrigin.issues[0]?.code).toBe("CORS_MISSING");
+
+    // Non-browser/default response omitting ACAO is rejected.
+    const defaultMissing = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", {
+      fetchFn: async () =>
+        makeStreamingResponse([new TextEncoder().encode("{}")], {
+          url: "https://cdn.example.com/tabletopcv-pack.json",
+          acao: null,
+          type: "default",
+        }),
+    });
+    expect(defaultMissing.ok).toBe(false);
+    if (!defaultMissing.ok) expect(defaultMissing.issues[0]?.code).toBe("CORS_MISSING");
+
+    // Opaque response is rejected with CORS_MISSING.
+    const opaqueResp = new Response(null, { status: 200 });
+    Object.defineProperty(opaqueResp, "type", { value: "opaque" });
+    Object.defineProperty(opaqueResp, "ok", { value: false });
+    Object.defineProperty(opaqueResp, "status", { value: 0 });
+    Object.defineProperty(opaqueResp, "url", { value: "" });
+    const opaqueRes = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", {
+      fetchFn: async () => opaqueResp,
+    });
+    expect(opaqueRes.ok).toBe(false);
+    if (!opaqueRes.ok) expect(opaqueRes.issues[0]?.code).toBe("CORS_MISSING");
+
+    // Real browser cross-origin CORS response (type: "cors", ACAO stripped per Fetch spec) is accepted.
+    const catBytes = new TextEncoder().encode(JSON.stringify({ game: "demo", locale: "en", cards: [{ id: "D-1", name: "Card", art: null }] }));
+    const bankBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(makeValidRemoteManifest(catBytes, bankBytes)));
+    const browserCorsOk = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", {
+      fetchFn: async () =>
+        makeStreamingResponse([manifestBytes], {
+          url: "https://cdn.example.com/tabletopcv-pack.json",
+          acao: null,
+          type: "cors",
+        }),
+    });
+    expect(browserCorsOk.ok).toBe(true);
+    if (browserCorsOk.ok) {
+      const dlOk = await downloadRemotePackAssets(browserCorsOk.manifest, browserCorsOk.bank, {
+        fetchFn: async (input) => {
+          const u = String(input);
+          return makeStreamingResponse([u.includes("catalog.json") ? catBytes : bankBytes], {
+            url: u,
+            acao: null,
+            type: "cors",
+          });
+        },
       });
-    const res = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", { fetchFn: fakeFetch });
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.issues[0]?.code).toBe("CORS_MISSING");
+      expect(dlOk.ok).toBe(true);
+    }
   });
 
   it("H2+H3: allows HTTPS Hugging Face redirect, surfaces redirected origin, and catches SHA-256 tampering", async () => {
