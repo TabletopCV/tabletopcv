@@ -45,6 +45,12 @@ async function defaultSha256Hex(bytes: ArrayBuffer): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** Extension-packaged URLs (`chrome-extension://`, `moz-extension://`): Chrome honors `Range`
+ *  requests on extension files by slicing the body while still reporting HTTP status 200. */
+function isExtensionUrl(url: string): boolean {
+  return /^(?:chrome|moz)-extension:\/\//i.test(url);
+}
+
 /** Parse total file length from an HTTP Content-Range header (`bytes START-END/TOTAL`). */
 function parseContentRangeTotal(header: string | null): number | null {
   if (!header) return null;
@@ -234,8 +240,35 @@ export class LazyRangeSpatialIndex implements SpatialCardStore {
     const firstBuf = await readResponseBytes(firstRes);
     const firstBytes = new Uint8Array(firstBuf);
 
+    // Extension protocols (`chrome-extension://`, `moz-extension://`) can honor `Range` with a sliced
+    // body while returning status 200 instead of 206. Distinguish a sliced extension 200 from a true
+    // full-file 200 OK by checking CVSPAT framing; remote http(s) 200 responses always go through
+    // full-file SHA-256 verification and fail closed if truncated.
+    let firstIsSlicedExtension200 = false;
+    let cachedProbeMeta: SpatialHeader | null = null;
+    if (
+      firstRes.status === 200 &&
+      isExtensionUrl(href) &&
+      firstBytes.byteLength === initialProbeBytes &&
+      firstBytes.byteLength >= 12 &&
+      isSpatialIndex(firstBytes)
+    ) {
+      const probeHeaderLen = new DataView(firstBytes.buffer, firstBytes.byteOffset, firstBytes.byteLength).getUint32(8, true);
+      if (probeHeaderLen <= MAX_HEADER_BYTES) {
+        const probePayloadOffset = 12 + probeHeaderLen;
+        if (firstBytes.byteLength < probePayloadOffset) {
+          firstIsSlicedExtension200 = true;
+        } else {
+          cachedProbeMeta = parseSpatialHeader(firstBytes);
+          if (firstBytes.byteLength < cachedProbeMeta.totalBytes) {
+            firstIsSlicedExtension200 = true;
+          }
+        }
+      }
+    }
+
     // Server ignored Range and returned the full file (200 OK): verify SHA-256 and parse eagerly.
-    if (firstRes.status === 200) {
+    if (firstRes.status === 200 && !firstIsSlicedExtension200) {
       if (options.expectedSha256 !== undefined) {
         const actual = await sha256Hex(firstBuf);
         if (actual !== options.expectedSha256) {
@@ -256,7 +289,7 @@ export class LazyRangeSpatialIndex implements SpatialCardStore {
       });
     }
 
-    if (firstRes.status !== 206) {
+    if (firstRes.status !== 206 && !firstIsSlicedExtension200) {
       throw new Error(`spatial index expected HTTP 206 or 200, got ${firstRes.status}`);
     }
 
@@ -273,6 +306,7 @@ export class LazyRangeSpatialIndex implements SpatialCardStore {
     let rangeReqs = 1;
 
     if (headerChunk.byteLength < payloadOffset) {
+      const restExpectedLen = payloadOffset - headerChunk.byteLength;
       const restRes = await requestSpan(headerChunk.byteLength, payloadOffset);
       if (restRes.status !== 206 && restRes.status !== 200) {
         throw new Error(`spatial index header continuation failed with HTTP ${restRes.status}`);
@@ -280,7 +314,9 @@ export class LazyRangeSpatialIndex implements SpatialCardStore {
       const restBuf = await readResponseBytes(restRes);
       const restBytes = new Uint8Array(restBuf);
       fetched += restBytes.byteLength;
-      if (restRes.status === 200) {
+      const restIsSlicedExtension200 =
+        restRes.status === 200 && isExtensionUrl(href) && restBytes.byteLength === restExpectedLen;
+      if (restRes.status === 200 && !restIsSlicedExtension200) {
         if (options.expectedSha256 !== undefined) {
           const actual = await sha256Hex(restBuf);
           if (actual !== options.expectedSha256) throw new Error("spatial index SHA-256 mismatch");
@@ -298,11 +334,14 @@ export class LazyRangeSpatialIndex implements SpatialCardStore {
           maxCacheCards,
         });
       }
+      if (restBytes.byteLength !== restExpectedLen) {
+        throw new Error(`spatial index header continuation returned ${restBytes.byteLength} bytes, expected ${restExpectedLen}`);
+      }
       rangeReqs += 1;
       headerChunk = concatBytes(headerChunk, restBytes);
     }
 
-    const meta = parseSpatialHeader(headerChunk);
+    const meta = headerChunk === firstBytes && cachedProbeMeta !== null ? cachedProbeMeta : parseSpatialHeader(headerChunk);
     const totalFromServer = parseContentRangeTotal(firstRes.headers?.get?.("content-range") ?? null);
     if (totalFromServer !== null && totalFromServer !== meta.totalBytes) {
       throw new Error(`spatial index Content-Range total ${totalFromServer} != expected ${meta.totalBytes}`);
@@ -349,25 +388,26 @@ export class LazyRangeSpatialIndex implements SpatialCardStore {
     await Promise.all(
       spans.map(async (span) => {
         if (this.eagerPayload !== null) return;
+        const expectedLen = span.end - span.start;
         const res = await this.fetchRange(span.start, span.end);
-        if (res.status === 200) {
-          const fullBuf = await readResponseBytes(res);
-          this._fetchedBytes += fullBuf.byteLength;
-          if (this.expectedSha256 !== undefined) {
-            const actual = await this.sha256Hex(fullBuf);
-            if (actual !== this.expectedSha256) throw new Error("spatial index SHA-256 mismatch on 200 fallback");
-          }
-          const parsed = parseSpatialIndex(new Uint8Array(fullBuf));
-          this.eagerPayload = parsed.payload;
-          this._mode = "eager";
-          return;
-        }
-        if (res.status !== 206) {
+        if (res.status !== 206 && res.status !== 200) {
           throw new Error(`spatial index Range fetch failed with HTTP ${res.status}`);
         }
         const buf = await readResponseBytes(res);
         const bytes = new Uint8Array(buf);
-        const expectedLen = span.end - span.start;
+        const isSlicedExtension200 =
+          res.status === 200 && isExtensionUrl(this.url) && bytes.byteLength === expectedLen && bytes.byteLength < this.totalBytes;
+        if (res.status === 200 && !isSlicedExtension200) {
+          this._fetchedBytes += buf.byteLength;
+          if (this.expectedSha256 !== undefined) {
+            const actual = await this.sha256Hex(buf);
+            if (actual !== this.expectedSha256) throw new Error("spatial index SHA-256 mismatch on 200 fallback");
+          }
+          const parsed = parseSpatialIndex(bytes);
+          this.eagerPayload = parsed.payload;
+          this._mode = "eager";
+          return;
+        }
         if (bytes.byteLength !== expectedLen) {
           throw new Error(`spatial index Range fetch returned ${bytes.byteLength} bytes, expected ${expectedLen}`);
         }

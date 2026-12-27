@@ -341,6 +341,125 @@ describe("LazyRangeSpatialIndex, loadSpatial, worker-host, and SessionCore/host-
     expect(lazy.rangeRequests).toBe(reqsBefore);
   });
 
+  it("handles chrome-extension:// sliced HTTP 200 responses (including multi-chunk headers) while failing closed on truncated https:// 200", async () => {
+    const channels = 16;
+    // Large enough header (> 4096 bytes) so the initial 4096-byte probe triggers the header continuation path too.
+    const ids = Array.from({ length: 320 }, (_, i) => `CARD-LONG-IDENTIFIER-${String(i).padStart(4, "0")}`);
+    const feats = ids.map((_, i) => makeFeatureMap(3000 + i * 13, channels, 8, 8));
+    const bin = buildSpatialBin(ids, feats, 8, 8, channels, 2);
+    const bankSha = "c".repeat(64);
+    const meta = parseSpatialHeader(bin);
+    expect(meta.payloadOffset).toBeGreaterThan(4096);
+    const hdrJson = new TextEncoder().encode(JSON.stringify({ ...meta.header, bankSha256: bankSha }));
+    const boundBin = new Uint8Array(12 + hdrJson.byteLength + ids.length * meta.stride);
+    boundBin.set(bin.subarray(0, 8), 0);
+    new DataView(boundBin.buffer).setUint32(8, hdrJson.byteLength, true);
+    boundBin.set(hdrJson, 12);
+    boundBin.set(bin.subarray(meta.payloadOffset), 12 + hdrJson.byteLength);
+
+    // Simulates Chrome's chrome-extension:// protocol: honors Range byte slice but returns HTTP 200 without Content-Range.
+    const sliced200Fetch: typeof fetch = async (_input, init) => {
+      const range = (init?.headers as Record<string, string> | undefined)?.Range;
+      if (!range) return new Response(Buffer.from(boundBin), { status: 200 });
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+      const start = Number(m[1]);
+      const end = Math.min(boundBin.byteLength - 1, Number(m[2]));
+      return new Response(Buffer.from(boundBin.subarray(start, end + 1)), { status: 200 });
+    };
+
+    const extUrl = "chrome-extension://abcdefghijklmnop/dist/vision/local/spatial.bin";
+    const lazyExt = await LazyRangeSpatialIndex.open(extUrl, {
+      fetchFn: sliced200Fetch,
+      sha256Hex: async (b) => sha256Hex(b),
+      expectedSha256: sha256Hex(boundBin),
+      bankSha256: bankSha,
+      bankIds: ids,
+      initialProbeBytes: 4096,
+    });
+    expect(lazyExt.mode).toBe("range");
+    expect(lazyExt.fetchedBytes).toBeLessThan(boundBin.byteLength);
+
+    const eager = parseSpatialIndex(boundBin);
+    const eagerStage = new SpatialStage(eager);
+    const lazyStage = new SpatialStage(lazyExt);
+    const ranked = [
+      { cardId: ids[250]!, cosine: 0.57 },
+      { cardId: ids[10]!, cosine: 0.50 },
+      { cardId: ids[300]!, cosine: 0.48 },
+    ];
+    const eagerRes = eagerStage.verifyFeatures(feats[250]!, ranked);
+    const lazyRes = await lazyStage.verifyFeaturesAsync(feats[250]!, ranked);
+    expect(lazyRes.candidates).toEqual(eagerRes.candidates);
+    const eagerRange = spatialCardByteRange(eager, 250);
+    expect(lazyExt.cardPayload(250)).toEqual(eager.payload.subarray(eagerRange.start - eager.payloadOffset, eagerRange.end - eager.payloadOffset));
+
+    // A full-file 200 response on chrome-extension:// still verifies SHA-256 and opens in eager mode.
+    const lazyExtFull = await LazyRangeSpatialIndex.open(extUrl, {
+      fetchFn: async () => new Response(Buffer.from(boundBin), { status: 200 }),
+      sha256Hex: async (b) => sha256Hex(b),
+      expectedSha256: sha256Hex(boundBin),
+      bankSha256: bankSha,
+      bankIds: ids,
+      initialProbeBytes: 4096,
+    });
+    expect(lazyExtFull.mode).toBe("eager");
+
+    // The exact same sliced 200 response over remote https:// MUST still fail closed.
+    await expect(
+      LazyRangeSpatialIndex.open("https://cdn.example/vision/releases/0123456789abcdef/spatial.bin", {
+        fetchFn: sliced200Fetch,
+        sha256Hex: async (b) => sha256Hex(b),
+        expectedSha256: sha256Hex(boundBin),
+        bankSha256: bankSha,
+        bankIds: ids,
+        initialProbeBytes: 4096,
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/);
+
+    // moz-extension:// sliced 200 also works; truncated extension 200 (expected - 1) fails closed.
+    const lazyMoz = await LazyRangeSpatialIndex.open("moz-extension://11111111-2222-3333-4444-555555555555/dist/spatial.bin", {
+      fetchFn: sliced200Fetch,
+      sha256Hex: async (b) => sha256Hex(b),
+      expectedSha256: sha256Hex(boundBin),
+      bankSha256: bankSha,
+      bankIds: ids,
+      initialProbeBytes: 4096,
+    });
+    expect(lazyMoz.mode).toBe("range");
+    await lazyMoz.ensurePositions([250]);
+    expect(lazyMoz.cardPayload(250)).toEqual(lazyExt.cardPayload(250));
+
+    await expect(
+      LazyRangeSpatialIndex.open(extUrl, {
+        fetchFn: async () => new Response(Buffer.from(boundBin.subarray(0, 4095)), { status: 200 }),
+        sha256Hex: async (b) => sha256Hex(b),
+        expectedSha256: sha256Hex(boundBin),
+        bankSha256: bankSha,
+        bankIds: ids,
+        initialProbeBytes: 4096,
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/);
+
+    // Remote https:// truncated 200 on card-slice path (after 206 header succeeds) MUST still fail closed.
+    const remote206ThenBad200: typeof fetch = async (_input, init) => {
+      const range = (init?.headers as Record<string, string> | undefined)?.Range!;
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+      const start = Number(m[1]);
+      const end = Math.min(boundBin.byteLength - 1, Number(m[2]));
+      const status = start < eager.payloadOffset ? 206 : 200;
+      return new Response(Buffer.from(boundBin.subarray(start, end + 1)), { status });
+    };
+    const lazyRemoteBadCard = await LazyRangeSpatialIndex.open("https://cdn.example/vision/releases/0123456789abcdef/spatial.bin", {
+      fetchFn: remote206ThenBad200,
+      sha256Hex: async (b) => sha256Hex(b),
+      expectedSha256: sha256Hex(boundBin),
+      bankSha256: bankSha,
+      bankIds: ids,
+      initialProbeBytes: 4096,
+    });
+    await expect(lazyRemoteBadCard.ensurePositions([250])).rejects.toThrow(/SHA-256 mismatch/);
+  });
+
   it("falls back transparently to SHA-256-verified 200 OK and fails closed on SHA or shape mismatch", async () => {
     const channels = 16;
     const ids = ["C0", "C1", "C2"];
