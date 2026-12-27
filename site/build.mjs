@@ -2,6 +2,8 @@
 // Build the complete https://tabletop.cv Cloudflare Workers Static Assets bundle into `site/dist/`:
 //   /             — TabletopCV showcase landing page (`site/public/`, Holo Violet + Rose brand palette)
 //   /packs/       — Portable Game Pack v1 directory & 1-command CLI workflow (`site/public/packs/`)
+//   /packs/toy/   — Verified Apache-2.0 synthetic Toy Game Pack v1 derived from `--toy` (CORS `*`)
+//   /privacy/     — Privacy policy for tabletop.cv and the local-only Chrome extension (`site/public/privacy/`)
 //   /docs/        — Native static docs compiled from `docs/*.md` with build-time Mermaid SVGs & search
 //   /brand.css    — Shared brand tokens, self-hosted variable @font-face rules, and top nav bar
 //   /fonts/*      — Self-hosted Latin variable .woff2 fonts (Bricolage Grotesque, Inter, Martian Mono)
@@ -35,6 +37,13 @@ const publicDir = join(siteRoot, "public");
 export const CLOUDFLARE_MAX_ASSET_BYTES = 25 * 1024 * 1024;
 const SPLIT_THRESHOLD_BYTES = 20 * 1024 * 1024;
 const MAX_CHUNK_BYTES = 14 * 1024 * 1024;
+
+const TOY_PACK_BASE_URL = "https://tabletop.cv/packs/toy/";
+const UNIVERSAL_MODEL_PROFILE = "universal-v0.20";
+const UNIVERSAL_RECOGNIZER_ID = "universal-dinov2-s-spatial";
+const UNIVERSAL_DIM = 384;
+const CVBANK_V1_MAGIC = Buffer.from([0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00, 0x01]);
+const FP16_ONE = 0x3c00;
 
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="TabletopCV"><title>TabletopCV</title><rect width="64" height="64" rx="14" fill="#14121B"/><path d="M22 12 48 17 43 53 14 46Z" fill="#C4B5FD" stroke="#C4B5FD" stroke-width="5" stroke-linejoin="round"/><g fill="#F7F4FA" stroke="#14121B" stroke-width="2.5"><circle cx="22" cy="12" r="5"/><circle cx="48" cy="17" r="5"/><circle cx="43" cy="53" r="5"/><circle cx="14" cy="46" r="5"/></g></svg>\n`;
 
@@ -278,7 +287,253 @@ function bundleDeployMedia(mediaDir, out) {
   return { rewritten, defaultGame, defaultCard };
 }
 
-export async function buildSite({ toy, media = null, out = join(siteRoot, "dist") }) {
+function sha256Hex(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function parseBinaryBankHeader(buf) {
+  if (buf.byteLength < 12 || !buf.subarray(0, 8).equals(CVBANK_V1_MAGIC)) return null;
+  const headerLen = buf.readUInt32LE(8);
+  if (headerLen <= 0 || headerLen > buf.byteLength - 12) return null;
+  try {
+    const hdr = JSON.parse(buf.subarray(12, 12 + headerLen).toString("utf-8"));
+    return hdr && typeof hdr === "object" && !Array.isArray(hdr) ? hdr : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildToyBinaryBank(cardIds, locale, dim = UNIVERSAL_DIM, modelName = UNIVERSAL_RECOGNIZER_ID) {
+  const headerObj = {
+    schemaVersion: 1,
+    kind: "embedding-bank",
+    game: "toy-game",
+    locale,
+    version: 1,
+    model: modelName,
+    dim,
+    preprocessing: "dinov2_224",
+    dtype: "fp16",
+    cardCount: cardIds.length,
+    entryCount: cardIds.length,
+    cardIds,
+  };
+  const headerBytes = Buffer.from(JSON.stringify(headerObj), "utf-8");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32LE(headerBytes.byteLength, 0);
+  const payload = Buffer.alloc(cardIds.length * dim * 2);
+  for (let i = 0; i < cardIds.length; i += 1) {
+    // Deterministic unit-length fp16 basis vector per synthetic card.
+    const axis = i % dim;
+    payload.writeUInt16LE(FP16_ONE, (i * dim + axis) * 2);
+  }
+  return Buffer.concat([CVBANK_V1_MAGIC, lenBuf, headerBytes, payload]);
+}
+
+function assertSafePackBasename(name, label) {
+  if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name) || name.includes("..")) {
+    throw new Error(`Invalid pack asset filename for ${label}: ${JSON.stringify(name)}`);
+  }
+  return name;
+}
+
+function buildHostedToyPack({ toy, toyPackDir = null, out }) {
+  const toyPackOut = join(out, "packs", "toy");
+  mkdirSync(toyPackOut, { recursive: true });
+
+  if (toyPackDir) {
+    const srcManifestPath = join(toyPackDir, "tabletopcv-pack.json");
+    if (!existsSync(srcManifestPath)) {
+      throw new Error(`--toy-pack ${toyPackDir}: missing tabletopcv-pack.json`);
+    }
+    const srcManifest = JSON.parse(readFileSync(srcManifestPath, "utf-8"));
+    const catName = assertSafePackBasename(srcManifest.catalog?.path ?? "catalog.json", "catalog.path");
+    const bankEntry = (srcManifest.banks ?? []).find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE) ?? srcManifest.banks?.[0];
+    if (!bankEntry) {
+      throw new Error(`--toy-pack ${toyPackDir}: manifest has no banks[] entry`);
+    }
+    const bankName = assertSafePackBasename(bankEntry.path ?? "bank.bin", "banks[0].path");
+    const catBuf = readFileSync(join(toyPackDir, catName));
+    const bankBuf = readFileSync(join(toyPackDir, bankName));
+    writeFileSync(join(toyPackOut, catName), catBuf);
+    writeFileSync(join(toyPackOut, bankName), bankBuf);
+
+    const emittedFiles = [catName, bankName, "tabletopcv-pack.json"];
+    const remoteBank = {
+      modelProfile: bankEntry.modelProfile,
+      recognizerId: bankEntry.recognizerId,
+      dim: bankEntry.dim,
+      url: `${TOY_PACK_BASE_URL}${bankName}`,
+      sha256: sha256Hex(bankBuf),
+      bytes: bankBuf.byteLength,
+      acceptTau: bankEntry.acceptTau,
+      acceptDelta: bankEntry.acceptDelta,
+      rotationRetry: bankEntry.rotationRetry ?? true,
+    };
+    if (bankEntry.spatialPath) {
+      const spName = assertSafePackBasename(bankEntry.spatialPath, "banks[0].spatialPath");
+      const spBuf = readFileSync(join(toyPackDir, spName));
+      writeFileSync(join(toyPackOut, spName), spBuf);
+      remoteBank.spatialUrl = `${TOY_PACK_BASE_URL}${spName}`;
+      remoteBank.spatialSha256 = sha256Hex(spBuf);
+      remoteBank.spatialBytes = spBuf.byteLength;
+      emittedFiles.push(spName);
+    }
+
+    const remoteManifest = {
+      schemaVersion: 1,
+      packId: "toy-game",
+      displayName: "Toy Card Game",
+      shortName: "Toy Game",
+      version: srcManifest.version || `1.0.0+${remoteBank.sha256.slice(0, 8)}`,
+      cardFormat: srcManifest.cardFormat || "standard",
+      languages: Array.isArray(srcManifest.languages) && srcManifest.languages.length > 0 ? srcManifest.languages : ["en"],
+      catalog: {
+        url: `${TOY_PACK_BASE_URL}${catName}`,
+        sha256: sha256Hex(catBuf),
+        bytes: catBuf.byteLength,
+        ...(srcManifest.catalog?.cardCount ? { cardCount: srcManifest.catalog.cardCount } : {}),
+      },
+      banks: [remoteBank],
+      art: { mode: "namesOnly" },
+      streamMatchers: { twitchCategories: [], youtubeTitlePatterns: [] },
+      homepage: "https://tabletop.cv/packs/",
+      license: "Apache-2.0",
+    };
+    writeFileSync(join(toyPackOut, "tabletopcv-pack.json"), `${JSON.stringify(remoteManifest, null, 2)}\n`, "utf-8");
+    return {
+      manifestUrl: `${TOY_PACK_BASE_URL}tabletopcv-pack.json`,
+      packId: remoteManifest.packId,
+      cardCount: remoteManifest.catalog.cardCount ?? null,
+      files: emittedFiles.sort(),
+    };
+  }
+
+  // Derive strictly from `--toy` (release/catalog.json + optional universal v0.20 bank.bin/spatial.bin).
+  const releaseDir = existsSync(join(toy, "release")) ? join(toy, "release") : toy;
+  const srcCatalogPath = join(releaseDir, "catalog.json");
+  if (!existsSync(srcCatalogPath)) {
+    throw new Error(`--toy ${toy}: missing catalog.json under ${releaseDir}`);
+  }
+  const rawCat = JSON.parse(readFileSync(srcCatalogPath, "utf-8"));
+  if (!rawCat || !Array.isArray(rawCat.cards) || rawCat.cards.length === 0) {
+    throw new Error(`--toy ${toy}: catalog.json must contain a non-empty cards[] array`);
+  }
+  const locale = typeof rawCat.locale === "string" && rawCat.locale.trim() ? rawCat.locale.trim() : "en";
+  const cleanCatalog = {
+    game: "toy-game",
+    locale,
+    ...(rawCat.identity ? { identity: rawCat.identity } : {}),
+    ...(rawCat.facets ? { facets: rawCat.facets } : {}),
+    cards: rawCat.cards.map((card) => ({
+      id: String(card.id),
+      name: String(card.name),
+      ...(card.kind !== undefined ? { kind: card.kind } : {}),
+      printingOf: card.printingOf ?? null,
+      art: null,
+      ...(card.facets !== undefined ? { facets: card.facets } : {}),
+      ...(card.extra !== undefined ? { extra: card.extra } : {}),
+    })),
+  };
+  const cardIds = cleanCatalog.cards.map((c) => c.id);
+  const catalogBuf = Buffer.from(`${JSON.stringify(cleanCatalog, null, 2)}\n`, "utf-8");
+  const catalogSha = sha256Hex(catalogBuf);
+
+  // Reuse an existing universal-v0.20 binary bank inside --toy/release/ if present; otherwise emit a
+  // deterministic 384-d CVBANK v1 bank for the universal-v0.20 profile.
+  let bankBuf = null;
+  let recognizerId = UNIVERSAL_RECOGNIZER_ID;
+  let spatialBuf = null;
+  const candidateBankPath = join(releaseDir, "bank.bin");
+  if (existsSync(candidateBankPath)) {
+    const existing = readFileSync(candidateBankPath);
+    const hdr = parseBinaryBankHeader(existing);
+    if (hdr && hdr.dim === UNIVERSAL_DIM && (hdr.preprocessing === "dinov2_224" || hdr.preprocessing?.id === "dinov2_224")) {
+      bankBuf = existing;
+      if (typeof hdr.model === "string" && hdr.model.trim()) {
+        recognizerId = hdr.model.trim();
+      }
+      const candidateSpatial = join(releaseDir, "spatial.bin");
+      if (existsSync(candidateSpatial)) {
+        spatialBuf = readFileSync(candidateSpatial);
+      }
+    }
+  }
+  if (!bankBuf) {
+    bankBuf = buildToyBinaryBank(cardIds, locale, UNIVERSAL_DIM, recognizerId);
+  }
+  const bankSha = sha256Hex(bankBuf);
+
+  let releaseId = bankSha.slice(0, 8);
+  const releaseJsonPath = join(releaseDir, "release.json");
+  if (existsSync(releaseJsonPath)) {
+    try {
+      const rel = JSON.parse(readFileSync(releaseJsonPath, "utf-8"));
+      if (typeof rel?.id === "string" && /^[A-Za-z0-9]{4,16}$/.test(rel.id)) {
+        releaseId = rel.id.slice(0, 8);
+      }
+    } catch {
+      // Fall back to bank hash prefix.
+    }
+  }
+
+  writeFileSync(join(toyPackOut, "catalog.json"), catalogBuf);
+  writeFileSync(join(toyPackOut, "bank.bin"), bankBuf);
+  const emittedFiles = ["bank.bin", "catalog.json", "tabletopcv-pack.json"];
+
+  const bankEntry = {
+    modelProfile: UNIVERSAL_MODEL_PROFILE,
+    recognizerId,
+    dim: UNIVERSAL_DIM,
+    url: `${TOY_PACK_BASE_URL}bank.bin`,
+    sha256: bankSha,
+    bytes: bankBuf.byteLength,
+    acceptTau: 0.56,
+    acceptDelta: 0.05,
+    rotationRetry: true,
+  };
+  if (spatialBuf) {
+    writeFileSync(join(toyPackOut, "spatial.bin"), spatialBuf);
+    bankEntry.spatialUrl = `${TOY_PACK_BASE_URL}spatial.bin`;
+    bankEntry.spatialSha256 = sha256Hex(spatialBuf);
+    bankEntry.spatialBytes = spatialBuf.byteLength;
+    emittedFiles.push("spatial.bin");
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    packId: "toy-game",
+    displayName: "Toy Card Game",
+    shortName: "Toy Game",
+    version: `1.0.0+${releaseId}`,
+    cardFormat: "standard",
+    languages: [locale],
+    catalog: {
+      url: `${TOY_PACK_BASE_URL}catalog.json`,
+      sha256: catalogSha,
+      bytes: catalogBuf.byteLength,
+      cardCount: cardIds.length,
+    },
+    banks: [bankEntry],
+    art: { mode: "namesOnly" },
+    streamMatchers: {
+      twitchCategories: [],
+      youtubeTitlePatterns: [],
+    },
+    homepage: "https://tabletop.cv/packs/",
+    license: "Apache-2.0",
+  };
+  writeFileSync(join(toyPackOut, "tabletopcv-pack.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
+
+  return {
+    manifestUrl: `${TOY_PACK_BASE_URL}tabletopcv-pack.json`,
+    packId: manifest.packId,
+    cardCount: cardIds.length,
+    files: emittedFiles.sort(),
+  };
+}
+
+export async function buildSite({ toy, toyPack = null, media = null, out = join(siteRoot, "dist") }) {
   if (!toy) {
     throw new Error("--toy FOLDER is required (generate with: python tests/test_browser_fixtures.py --demo /tmp/tabletopcv-toy)");
   }
@@ -293,6 +548,7 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
   mkdirSync(join(out, "_chunks"), { recursive: true });
   mkdirSync(join(out, "fonts"), { recursive: true });
   mkdirSync(join(out, "packs"), { recursive: true });
+  mkdirSync(join(out, "privacy"), { recursive: true });
   mkdirSync(join(out, "inspect"), { recursive: true });
 
   // 1. Copy self-hosted variable Latin .woff2 fonts & collect SIL OFL 1.1 notices.
@@ -304,11 +560,13 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
     fontNotices.push(`${"-".repeat(78)}\n${font.label}\nPackage: ${font.pkg}\n\n${licenseText}\n`);
   }
 
-  // 2. Copy showcase landing page (/), /packs/, /docs/ assets, shared brand.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
+  // 2. Copy showcase landing page (/), /packs/, /privacy/, /docs/ assets, shared brand.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
   for (const name of ["brand.css", "site.css", "site.js", "docs.css", "docs.js", "theme-init.js"]) {
     copyFileSync(join(publicDir, name), join(out, name));
   }
   copyFileSync(join(publicDir, "packs", "index.html"), join(out, "packs", "index.html"));
+  copyFileSync(join(publicDir, "privacy", "index.html"), join(out, "privacy", "index.html"));
+  const toyPackResult = buildHostedToyPack({ toy, toyPackDir: toyPack, out });
   const docsResult = await buildDocs({ repoRoot, outDir: out, repoUrl: pages.REPOSITORY_URL });
   let indexHtml = readFileSync(join(publicDir, "index.html"), "utf-8");
   if (media) {
@@ -499,7 +757,7 @@ export async function buildSite({ toy, media = null, out = join(siteRoot, "dist"
     );
   }
 
-  return { out, files: allFiles, chunkManifest, docs: docsResult };
+  return { out, files: allFiles, chunkManifest, docs: docsResult, toyPack: toyPackResult };
 }
 
 function parseArgs(argv) {
@@ -507,6 +765,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i];
     if (tok === "--toy" && argv[i + 1]) args.toy = argv[++i];
+    else if (tok === "--toy-pack" && argv[i + 1]) args.toyPack = argv[++i];
     else if (tok === "--media" && argv[i + 1]) args.media = argv[++i];
     else if (tok === "--out" && argv[i + 1]) args.out = argv[++i];
     else throw new Error(`Unknown or incomplete argument: ${tok}`);

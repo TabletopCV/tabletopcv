@@ -1277,6 +1277,7 @@ h2 {
   font-size: 0.86em;
 }
 
+.packs-directory .code-block code,
 .packs-workflow .code-block code {
   padding: 0;
   border: 0;
@@ -1394,6 +1395,102 @@ h2 {
   flex-wrap: wrap;
   gap: 10px;
   padding-top: 4px;
+}
+
+.pack-url-group {
+  margin-top: 16px;
+}
+
+.pack-url-group .code-block pre {
+  padding: 12px 52px 12px 14px;
+  font-size: 0.78125rem;
+}
+
+/* ---- Privacy Policy page (/privacy/) -------------------------------------- */
+.privacy-hero {
+  padding-bottom: 44px;
+}
+
+.privacy-updated {
+  margin: 14px 0 0;
+  color: var(--fg-3);
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+}
+
+.privacy-summary {
+  padding: 52px 0 60px;
+}
+
+.privacy-pillars {
+  margin-top: 16px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.privacy-section {
+  padding: 56px 0 64px;
+}
+
+.privacy-prose {
+  max-width: 72ch;
+}
+
+.privacy-prose h2 {
+  text-wrap: balance;
+}
+
+.privacy-prose p {
+  margin: 0 0 16px;
+  color: var(--fg-2);
+  font-size: 0.96875rem;
+  line-height: 1.65;
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+}
+
+.privacy-prose a {
+  color: var(--link);
+  font-weight: 600;
+}
+
+.privacy-prose code {
+  padding: 0.1em 0.36em;
+  border-radius: 5px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+}
+
+.privacy-list {
+  margin: 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--fg-2);
+  font-size: 0.96875rem;
+  line-height: 1.65;
+}
+
+.privacy-list li {
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+}
+
+.privacy-list strong {
+  color: var(--fg);
+}
+
+.privacy-list ul {
+  margin: 8px 0 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .code-group {

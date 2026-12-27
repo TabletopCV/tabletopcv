@@ -15,6 +15,15 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { CANONICAL_HOST, cspForPath, handleRequest, redirectTarget, type AssetsBinding, type WorkerExecutionContext } from "../../site/worker/handler.js";
 import * as workerEntrypoint from "../../site/worker/index.js";
+import {
+  fetchVerifiedPackBytes,
+  PACK_LIMITS,
+  packOrigins,
+  UNIVERSAL_MODEL_PROFILE,
+  validatePackBankBytes,
+  validatePackCatalog,
+  validatePackManifest,
+} from "../src/pack.js";
 
 const browserRoot = fileURLToPath(new URL("..", import.meta.url));
 const repoRoot = dirname(browserRoot);
@@ -149,10 +158,13 @@ describe("tabletop.cv Cloudflare Worker", () => {
     }
   });
 
-  it("applies strict route-scoped CSP (including font-src 'self') and security headers on /, /packs/, /demo/, and /inspect/", async () => {
+  it("applies strict route-scoped CSP (including font-src 'self') and security headers on /, /packs/, /privacy/, /demo/, and /inspect/, plus CORS * on /packs/toy/*", async () => {
     const assets = makeMemoryAssets({
       "/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/packs/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
+      "/packs/toy/tabletopcv-pack.json": { body: "{}", contentType: "application/json; charset=utf-8" },
+      "/packs/toy/bank.bin": { body: new Uint8Array([1, 2, 3]), contentType: "application/octet-stream" },
+      "/privacy/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/docs/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/docs/start-here/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/docs/search-index.json": { body: "[]", contentType: "application/json" },
@@ -179,6 +191,31 @@ describe("tabletop.cv Cloudflare Worker", () => {
     const packsRes = await handleRequest(new Request("https://tabletop.cv/packs/"), { ASSETS: assets }, ctx);
     expect(packsRes.headers.get("Content-Security-Policy")).toBe(rootCsp);
     expect(packsRes.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(packsRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    const privacyRes = await handleRequest(new Request("https://tabletop.cv/privacy/"), { ASSETS: assets }, ctx);
+    expect(privacyRes.headers.get("Content-Security-Policy")).toBe(rootCsp);
+    expect(privacyRes.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(privacyRes.headers.get("Referrer-Policy")).toBe("no-referrer");
+
+    const toyManifestRes = await handleRequest(new Request("https://tabletop.cv/packs/toy/tabletopcv-pack.json"), { ASSETS: assets }, ctx);
+    expect(toyManifestRes.status).toBe(200);
+    expect(toyManifestRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(toyManifestRes.headers.get("Access-Control-Allow-Methods")).toBe("GET, HEAD, OPTIONS");
+    expect(toyManifestRes.headers.get("Cross-Origin-Resource-Policy")).toBe("cross-origin");
+    expect(toyManifestRes.headers.get("Cache-Control")).toBe("public, max-age=300");
+
+    const toyBankRes = await handleRequest(new Request("https://tabletop.cv/packs/toy/bank.bin"), { ASSETS: assets }, ctx);
+    expect(toyBankRes.status).toBe(200);
+    expect(toyBankRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(toyBankRes.headers.get("Cross-Origin-Resource-Policy")).toBe("cross-origin");
+    expect(toyBankRes.headers.get("Cache-Control")).toBe("public, max-age=3600");
+
+    const toyPreflight = await handleRequest(new Request("https://tabletop.cv/packs/toy/tabletopcv-pack.json", { method: "OPTIONS" }), { ASSETS: assets }, ctx);
+    expect(toyPreflight.status).toBe(204);
+    expect(toyPreflight.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(toyPreflight.headers.get("Access-Control-Allow-Methods")).toBe("GET, HEAD, OPTIONS");
+    expect(toyPreflight.headers.get("Cross-Origin-Resource-Policy")).toBe("cross-origin");
 
     for (const docsRoute of ["/docs/", "/docs/start-here/"]) {
       const docsRes = await handleRequest(new Request(`https://tabletop.cv${docsRoute}`), { ASSETS: assets }, ctx);
@@ -253,6 +290,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).toContain('href="/packs/"');
     expect(html).toContain('href="/docs/"');
     expect(html).toContain('href="/inspect/"');
+    expect(html).toContain('href="/privacy/"');
     expect(html).toContain('href="/notices.txt"');
     const supportEmail = "support@tabletop.cv";
     expect(html).toContain(supportEmail);
@@ -280,12 +318,41 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain("tabletopcv-pack.json");
     expect(packsHtml).toContain("tabletopcv pack build");
     expect(packsHtml).toContain("tabletopcv pack verify");
+    expect(packsHtml).toContain("https://tabletop.cv/packs/toy/tabletopcv-pack.json");
+    expect(packsHtml).toContain('commandfor="pack-url-toy"');
+    expect(packsHtml).toContain('href="/privacy/"');
     expect(packsHtml).toContain("Toy Game");
     expect(packsHtml).toContain(supportEmail);
     expect(packsHtml).toContain('command="--copy"');
 
+    // /privacy/ page shares the same Palette #1 Warm Paper + Dark Mode system, strict CSP hygiene,
+    // honest website + Chrome Mode A v0.1 disclosures, and contact links.
+    const privacyHtml = readFileSync(join(publicDir, "privacy", "index.html"), "utf-8");
+    expect(privacyHtml).not.toMatch(/\sstyle="/i);
+    expect(privacyHtml).not.toMatch(/\sonclick="/i);
+    expect(privacyHtml).not.toMatch(/\d\s+%/);
+    expect(privacyHtml).not.toContain("—");
+    const privacyLower = privacyHtml.toLowerCase();
+    for (const banned of ["supercharge", "revolutionize", "seamless", "game-changer", "cvspat", "sutherland", "#c4f042", "#7c3aed"]) {
+      expect(privacyLower, `/privacy/ banned term ${banned}`).not.toContain(banned);
+    }
+    expect(privacyHtml).toContain('<meta name="color-scheme" content="light dark">');
+    expect(privacyHtml).toContain('<script src="/theme-init.js"></script>');
+    expect(privacyHtml).toContain('id="theme-toggle"');
+    expect(privacyHtml).toContain("color-scheme");
+    expect(privacyHtml).toContain("localStorage");
+    expect(privacyHtml).toContain("namesOnly");
+    expect(privacyHtml).toContain("Consent Card");
+    expect(privacyHtml).toContain("IndexedDB");
+    expect(privacyHtml).toContain(supportEmail);
+    expect(privacyHtml).toContain('href="/privacy/" aria-current="page"');
+
     // Every external https:// anchor opens in a new tab with noopener noreferrer; internal and mailto links stay in the same tab.
-    for (const [label, doc] of [["/", html], ["/packs/", packsHtml]] as const) {
+    for (const [label, doc] of [
+      ["/", html],
+      ["/packs/", packsHtml],
+      ["/privacy/", privacyHtml],
+    ] as const) {
       const anchors = Array.from(doc.matchAll(/<a\s+[^>]*>/g), (m) => m[0]);
       const external = anchors.filter((tag) => /href="https:\/\//.test(tag));
       expect(external.length, `${label} external links`).toBeGreaterThan(0);
@@ -354,6 +421,10 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(built.files.every((f) => f.bytes < CLOUDFLARE_MAX_ASSET_BYTES)).toBe(true);
     expect(existsSync(join(out, "index.html"))).toBe(true);
     expect(existsSync(join(out, "packs", "index.html"))).toBe(true);
+    expect(existsSync(join(out, "packs", "toy", "tabletopcv-pack.json"))).toBe(true);
+    expect(existsSync(join(out, "packs", "toy", "catalog.json"))).toBe(true);
+    expect(existsSync(join(out, "packs", "toy", "bank.bin"))).toBe(true);
+    expect(existsSync(join(out, "privacy", "index.html"))).toBe(true);
     expect(existsSync(join(out, "docs", "index.html"))).toBe(true);
     expect(existsSync(join(out, "docs", "search-index.json"))).toBe(true);
     expect(existsSync(join(out, "docs.css"))).toBe(true);
@@ -452,6 +523,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       const title = docHtml.match(/<title>(.*?)<\/title>/)?.[1] ?? "";
       expect(title, `${file.rel} title must not contain em dash`).not.toContain("—");
       expect(docHtml, `${file.rel} header must highlight /docs/`).toContain('<a href="/docs/" aria-current="page">Docs</a>');
+      expect(docHtml, `${file.rel} footer must link /privacy/`).toContain('<a href="/privacy/">Privacy</a>');
       const mmdMatches = docHtml.match(/class="mmd-svg"/g) ?? [];
       totalRenderedMermaid += mmdMatches.length;
       if (mmdMatches.length > 0) {
@@ -475,6 +547,70 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const reassembled = Buffer.concat(entry!.parts.map((p) => readFileSync(join(out, p.slice(1)))));
     expect(reassembled.length).toBe(realJsep.length);
     expect(createHash("sha256").update(reassembled).digest("hex")).toBe(realSha);
+
+    // Verify generated /packs/toy/ passes @tabletopcv/core Pack v1 validators end-to-end,
+    // including Worker CORS `*`, byte caps, SHA-256, binary bank header, and catalog parity.
+    const packManifestBytes = readFileSync(join(out, "packs", "toy", "tabletopcv-pack.json"));
+    const packCatalogBytes = readFileSync(join(out, "packs", "toy", "catalog.json"));
+    const packBankBytes = readFileSync(join(out, "packs", "toy", "bank.bin"));
+    const packAssets = makeMemoryAssets({
+      "/packs/toy/tabletopcv-pack.json": { body: packManifestBytes, contentType: "application/json; charset=utf-8" },
+      "/packs/toy/catalog.json": { body: packCatalogBytes, contentType: "application/json; charset=utf-8" },
+      "/packs/toy/bank.bin": { body: packBankBytes, contentType: "application/octet-stream" },
+    });
+    const { ctx: packCtx } = makeCtx();
+    const workerFetch: typeof fetch = async (input, init) => {
+      const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      return handleRequest(new Request(reqUrl, init), { ASSETS: packAssets }, packCtx);
+    };
+
+    const fetchedManifest = await fetchVerifiedPackBytes(
+      "https://tabletop.cv/packs/toy/tabletopcv-pack.json",
+      "manifest",
+      { maxBytes: PACK_LIMITS.manifestBytes, requireCorsWildcard: true, fetchFn: workerFetch },
+    );
+    expect(fetchedManifest.ok).toBe(true);
+    if (!fetchedManifest.ok) throw new Error(fetchedManifest.issue.message);
+
+    const parsedManifest = JSON.parse(new TextDecoder("utf-8").decode(fetchedManifest.bytes));
+    const manifestVal = validatePackManifest(parsedManifest, {
+      expectedMode: "remote",
+      modelProfile: UNIVERSAL_MODEL_PROFILE,
+      allowOptInArt: false,
+    });
+    expect(manifestVal.ok, JSON.stringify(manifestVal.issues)).toBe(true);
+    expect(manifestVal.manifest?.packId).toBe("toy-game");
+    expect(packOrigins(manifestVal.manifest!)).toEqual(["https://tabletop.cv"]);
+
+    const catRef = manifestVal.manifest!.catalog;
+    const bankRef = manifestVal.manifest!.banks[0]!;
+    const fetchedCat = await fetchVerifiedPackBytes(catRef.url!, "catalog", {
+      maxBytes: PACK_LIMITS.catalogBytes,
+      expectedBytes: catRef.bytes,
+      expectedSha256: catRef.sha256,
+      requireCorsWildcard: true,
+      fetchFn: workerFetch,
+    });
+    expect(fetchedCat.ok).toBe(true);
+    if (!fetchedCat.ok) throw new Error(fetchedCat.issue.message);
+    const catCheck = await validatePackCatalog(fetchedCat.bytes, catRef);
+    expect(catCheck.issues).toEqual([]);
+    const toyCatalogCards = (JSON.parse(readFileSync(join(toy, "release", "catalog.json"), "utf-8")) as { cards: Array<{ id: string }> }).cards;
+    expect(catCheck.cardIds).toEqual(toyCatalogCards.map((c) => c.id));
+
+    const fetchedBank = await fetchVerifiedPackBytes(bankRef.url!, "bank", {
+      maxBytes: PACK_LIMITS.bankBytes,
+      expectedBytes: bankRef.bytes,
+      expectedSha256: bankRef.sha256,
+      requireCorsWildcard: true,
+      fetchFn: workerFetch,
+    });
+    expect(fetchedBank.ok).toBe(true);
+    if (!fetchedBank.ok) throw new Error(fetchedBank.issue.message);
+    const bankIssues = await validatePackBankBytes(fetchedBank.bytes, bankRef, {
+      catalogCardIds: catCheck.cardIds!,
+    });
+    expect(bankIssues).toEqual([]);
   }, 30_000);
 
   it("injects deploy-time real match stills, card thumbs, and reel via --media without committing binaries", async () => {

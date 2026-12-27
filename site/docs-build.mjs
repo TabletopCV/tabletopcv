@@ -534,6 +534,7 @@ function renderDocsShell({
         <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://pypi.org/project/tabletopcv/" target="_blank" rel="noopener noreferrer">PyPI (v${escapeHtml(version)})</a>
         <a href="https://www.npmjs.com/package/@tabletopcv/core" target="_blank" rel="noopener noreferrer">npm (@tabletopcv/core)</a>
+        <a href="/privacy/">Privacy</a>
         <a href="/notices.txt">Third-party notices</a>
         <a href="mailto:support@tabletop.cv">support@tabletop.cv</a>
       </nav>

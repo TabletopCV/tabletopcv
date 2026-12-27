@@ -89,6 +89,11 @@ export function cspForPath(pathname: string): string {
   ].join("; ");
 }
 
+/** Return true when `pathname` targets hosted public Game Pack v1 assets under `/packs/toy/*`. */
+export function isPublicPackPath(pathname: string): boolean {
+  return pathname === "/packs/toy" || pathname.startsWith("/packs/toy/");
+}
+
 function withSecurityHeaders(response: Response, pathname: string): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
@@ -96,12 +101,23 @@ function withSecurityHeaders(response: Response, pathname: string): Response {
   headers.set("X-Frame-Options", "DENY");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
 
+  if (isPublicPackPath(pathname)) {
+    headers.set("Access-Control-Allow-Origin", "*");
+    headers.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+  }
+
   const contentType = (headers.get("content-type") ?? "").toLowerCase();
   if (contentType.includes("text/html")) {
     headers.set("Content-Security-Policy", cspForPath(pathname));
     if (!headers.has("Cache-Control")) {
       headers.set("Cache-Control", "public, max-age=300");
     }
+  } else if (isPublicPackPath(pathname)) {
+    headers.set(
+      "Cache-Control",
+      pathname.endsWith("/tabletopcv-pack.json") ? "public, max-age=300" : "public, max-age=3600",
+    );
   } else if (pathname.startsWith("/fonts/")) {
     headers.set("Cache-Control", "public, max-age=31536000, immutable");
   } else if (pathname === "/media/manifest.json") {
@@ -210,6 +226,20 @@ export async function handleRequest(
     return new Response("Not Found", {
       status: 404,
       headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" },
+    });
+  }
+
+  // 2b. CORS preflight for hosted public Game Pack v1 assets under /packs/toy/*.
+  if (request.method === "OPTIONS" && isPublicPackPath(url.pathname)) {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Max-Age": "86400",
+        "Cross-Origin-Resource-Policy": "cross-origin",
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   }
 

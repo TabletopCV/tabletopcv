@@ -6,6 +6,8 @@ Cloudflare Workers Static Assets project serving:
 
 - `/` — TabletopCV showcase landing page (`site/public/`, Holo Violet + Rose brand palette, self-hosted variable `Bricolage Grotesque` / `Inter` / `Martian Mono`)
 - `/packs/` — Portable Game Pack v1 (`tabletopcv-pack.json`) directory, starter Toy Game pack, and 1-command `tabletopcv pack build` / `pack verify` workflow
+- `/packs/toy/` — Generated Apache-2.0 synthetic Toy Game Pack v1 (`tabletopcv-pack.json`, `catalog.json`, `bank.bin`) derived from `--toy` and served with `Access-Control-Allow-Origin: *` for live `tabletopcv pack verify` and browser extension HTTPS import
+- `/privacy/` — Privacy policy covering `tabletop.cv` and the local-only Chrome extension (`v0.1`, Mode A)
 - `/docs/` — Native static documentation compiled directly from `docs/*.md` (`site/docs-build.mjs`) with build-time Mermaid SVGs and instant client-side search (`/docs/search-index.json`)
 - `/demo/` — Hosted dual-tier WebGPU/WASM card hover demo (One Piece first, Local folder, Toy practice)
 - `/inspect/` — Hosted Vision Debug Inspector (4-corner quads, hand occlusion, BoardGraph, local `spatial.json` auto-attach)
