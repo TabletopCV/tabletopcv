@@ -276,8 +276,62 @@ function initRealMediaStage(manifest) {
 
   let activeGameIdx = Math.max(0, games.findIndex((g) => g.id === manifest.defaultGame));
   let activeCardIdx = 0;
+  let renderSeq = 0;
 
-  function renderGame(gameIdx) {
+  // Preload all game stills and default card thumbnails in the background so game switching is
+  // instant and detection quads never appear ahead of a freshly loaded still image.
+  const preloadedImages = new Map();
+  const decodedUrls = new Set();
+
+  function preloadImage(url) {
+    if (!url || preloadedImages.has(url)) return preloadedImages.get(url) ?? null;
+    const img = new Image();
+    img.decoding = "async";
+    img.src = url;
+    preloadedImages.set(url, img);
+    if (typeof img.decode === "function") {
+      void img.decode().then(() => decodedUrls.add(url)).catch(() => {});
+    }
+    return img;
+  }
+
+  function ensureImageDecoded(url) {
+    if (!url) return Promise.resolve();
+    if (decodedUrls.has(url)) return Promise.resolve();
+    if (stillImg instanceof HTMLImageElement && stillImg.getAttribute("src") === url && stillImg.complete && stillImg.naturalWidth > 0) {
+      decodedUrls.add(url);
+      return Promise.resolve();
+    }
+    const img = preloadImage(url);
+    if (!img) return Promise.resolve();
+    if (img.complete && img.naturalWidth > 0) {
+      decodedUrls.add(url);
+      return Promise.resolve();
+    }
+    if (typeof img.decode === "function") {
+      return img.decode().then(() => { decodedUrls.add(url); }).catch(() => {});
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        if (img.naturalWidth > 0) decodedUrls.add(url);
+        resolve();
+      };
+      img.addEventListener("load", done, { once: true });
+      img.addEventListener("error", done, { once: true });
+    });
+  }
+
+  for (const g of games) {
+    const u = safeMediaUrl(g.still);
+    if (u) preloadImage(u);
+    const gCards = Array.isArray(g.cards) ? g.cards : [];
+    const defCard = gCards[typeof g.defaultCard === "number" && gCards[g.defaultCard] ? g.defaultCard : 0];
+    const defThumb = defCard ? safeMediaUrl(defCard.thumb) : null;
+    if (defThumb) preloadImage(defThumb);
+  }
+
+  async function renderGame(gameIdx) {
+    const seq = ++renderSeq;
     activeGameIdx = gameIdx;
     const game = games[gameIdx];
     if (!game) return;
@@ -293,6 +347,12 @@ function initRealMediaStage(manifest) {
     }
 
     const stillUrl = safeMediaUrl(game.still);
+    if (stillUrl) {
+      await ensureImageDecoded(stillUrl);
+      if (seq !== renderSeq) return;
+    }
+
+    // Swap the decoded still and its matching detection quads in the same turn so they stay synced.
     if (stillUrl && stillImg instanceof HTMLImageElement) {
       stillImg.src = stillUrl;
       stillImg.alt = `${game.label} real tabletop gameplay frame with detected cards`;
@@ -448,9 +508,9 @@ function initRealMediaStage(manifest) {
     if (cards.length > 0) selectRealCard(activeCardIdx);
   }
 
-  gameTabs.forEach((tab, idx) => tab.addEventListener("click", () => renderGame(idx)));
+  gameTabs.forEach((tab, idx) => tab.addEventListener("click", () => { void renderGame(idx); }));
   wireArrowNavigation(switchEl, gameTabs, (tab) => tab.click());
-  renderGame(activeGameIdx);
+  void renderGame(activeGameIdx);
 }
 
 function wireArrowNavigation(container, items, onActivate) {

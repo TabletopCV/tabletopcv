@@ -1031,4 +1031,146 @@ describe("spatial.bin format v2 (multi-scale CVSPAT\\0\\x02)", () => {
     const single = singleStage.verifyFeatures(feats16[0]!, [{ cardId: "TRUE", cosine: 0.55 }], 0, 16, 16);
     expect(single.candidates[0]!.evidence).toBeGreaterThan(0.5);
   });
+
+  it("SpatialStage.prefetchCandidates coalesces multi-face top-K candidates into one batch and skips fully occluded faces", async () => {
+    const channels = 16;
+    const ids = Array.from({ length: 12 }, (_, i) => `C-${i}`);
+    const feats = ids.map((_, i) => makeFeatureMap(700 + i * 23, channels, 8, 8));
+    const bin = buildSpatialBin(ids, feats, 8, 8, channels, 2);
+    const baseIndex = parseSpatialIndex(bin);
+
+    const ensureCalls: number[][] = [];
+    const trackingStore = {
+      ...baseIndex,
+      cardPayload: (pos: number) => ({
+        bytes: baseIndex.payload,
+        offset: pos * baseIndex.stride,
+      }),
+      ensurePositions: async (positions: ReadonlyArray<number>) => {
+        ensureCalls.push([...positions].sort((a, b) => a - b));
+      },
+    };
+
+    const stage = new SpatialStage(trackingStore, { ...DEFAULT_SPATIAL_CONFIG, embeddingTopK: 2 });
+    const emptyMask = new Float32Array(64); // all zeros -> fully occluded -> must not fetch
+    await stage.prefetchCandidates([
+      {
+        ranked: [
+          { cardId: "C-1", cosine: 0.59 },
+          { cardId: "C-4", cosine: 0.55 },
+          { cardId: "C-9", cosine: 0.40 },
+        ],
+      },
+      {
+        ranked: [
+          { cardId: "C-4", cosine: 0.60 },
+          { cardId: "C-7", cosine: 0.52 },
+          { cardId: "C-2", cosine: 0.41 },
+        ],
+      },
+      {
+        ranked: [
+          { cardId: "C-11", cosine: 0.58 },
+          { cardId: "C-10", cosine: 0.50 },
+        ],
+        visibilityMask: emptyMask,
+      },
+    ]);
+
+    expect(ensureCalls).toEqual([[1, 4, 7]]);
+  });
+
+  it("SessionCore re-analyzes a static frame in always-on mode when spatial becomes ready, without capturing in idle pointer mode", () => {
+    const releaseMeta = {
+      id: "0123456789abcdef",
+      game: "toy",
+      locale: "en",
+      detector: { version: "d1", ep: "wasm" as const },
+      recognizer: { version: "r1", ep: "wasm" as const },
+      bankCards: 3,
+      catalogCards: 3,
+      identityLevel: "name" as const,
+      decode: { threshold: 0.3, nmsIou: 0.45, maxProposals: 80, minCropPx: 24 },
+      accept: { tau: 0.62, delta: 0.05, rotationRetry: false },
+      hoverSelection: "accepted-nms" as const,
+      hoverMaxAgeMs: 2000,
+      analysisWidth: { min: 720, max: 1920 },
+      ortWeb: "1.29.0",
+    };
+
+    // 1. always-on mode: after Frame 1 settles on a static image (mediaTime 0), spatial-status: ready
+    // clears lastLook and marks a fresh frame so the next tick captures Frame 2 for spatial verification.
+    let now = 1000;
+    const alwaysCaptures: number[] = [];
+    const alwaysWorker: WorkerRequest[] = [];
+    const alwaysCore = new SessionCore(
+      {
+        now: () => now,
+        toWorker: (r) => alwaysWorker.push(r),
+        capture: (id) => alwaysCaptures.push(id),
+      },
+      { mode: "always-on", spatial: true },
+    );
+    alwaysCore.fromWorker({ kind: "release-status", ok: true, error: null, release: releaseMeta, cards: [] });
+    const answerStaticFrame = () => {
+      const id = alwaysCaptures.at(-1)!;
+      alwaysCore.frame(id, { close() {} } as unknown as ImageBitmap, 0);
+      const req = alwaysWorker.at(-1)!;
+      if (req.kind !== "frame") throw new Error("expected frame request");
+      alwaysCore.fromWorker({
+        kind: "frame-result",
+        envelope: req.envelope,
+        videoTimeSec: 0,
+        width: 100,
+        height: 100,
+        workerMs: 5,
+        analysis: {
+          frame: { width: 100, height: 100 },
+          boxes: [],
+          hover: { selection: "accepted-nms", cards: [] },
+          tracks: { shown: false, cards: [] },
+          discontinuity: false,
+          retried: 0,
+          embeddings: 0,
+          timings: { detectorMs: 1, recognizeMs: 1, analyzeMs: 2 },
+        },
+      });
+    };
+    // Drain the initial static frame and its temporal-confirmation repeats until the scheduler settles.
+    for (let step = 0; step < 5; step++) {
+      const before = alwaysCaptures.length;
+      alwaysCore.tick();
+      if (alwaysCaptures.length > before) answerStaticFrame();
+      now += 3000;
+    }
+    const settledCount = alwaysCaptures.length;
+    expect(settledCount).toBeGreaterThanOrEqual(1);
+    // Still on the same static frame: advancing time without spatial-ready does not capture again.
+    now += 5000;
+    alwaysCore.tick();
+    expect(alwaysCaptures.length).toBe(settledCount);
+
+    // Once spatial finishes loading, the settled static frame is queued for a fresh look.
+    alwaysCore.fromWorker({ kind: "spatial-status", state: "ready", reason: null, bytes: 1024, mode: "range" });
+    now += 3000;
+    alwaysCore.tick();
+    expect(alwaysCaptures.length).toBe(settledCount + 1);
+
+    // 2. pointer mode with no pointer activity: spatial-status: ready must never trigger an unsolicited capture.
+    let pNow = 1000;
+    const pointerCaptures: number[] = [];
+    const pointerCore = new SessionCore(
+      {
+        now: () => pNow,
+        toWorker: () => {},
+        capture: (id) => pointerCaptures.push(id),
+      },
+      { mode: "pointer", spatial: true },
+    );
+    pointerCore.fromWorker({ kind: "release-status", ok: true, error: null, release: releaseMeta, cards: [] });
+    pointerCore.fromWorker({ kind: "spatial-status", state: "ready", reason: null, bytes: 1024, mode: "range" });
+    pNow += 3000;
+    pointerCore.tick();
+    expect(pointerCaptures).toEqual([]);
+  });
 });

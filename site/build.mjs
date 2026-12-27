@@ -67,13 +67,13 @@ const FONT_ASSETS = [
 
 let resvgInitPromise = null;
 
-function darkBrandHeader(activeRoute, repoUrl) {
+function adaptiveBrandHeader(activeRoute, repoUrl) {
   const demoCurrent = activeRoute === "demo" ? ' aria-current="page"' : "";
-  return `<header class="tcv-header tcv-header--dark">
+  return `<header class="tcv-header">
   <div class="tcv-header-inner">
     <a class="tcv-brand" href="/" aria-label="TabletopCV home">
       <svg viewBox="0 0 64 64" aria-hidden="true">
-        <rect width="64" height="64" rx="14" fill="#171521" stroke="#F7F4FA" stroke-opacity="0.2" stroke-width="2"/>
+        <rect class="tcv-mark-tile" width="64" height="64" rx="14" fill="#14121B"/>
         <path d="M22 12 48 17 43 53 14 46Z" fill="#C4B5FD" stroke="#C4B5FD" stroke-width="5" stroke-linejoin="round"/>
         <g fill="#F7F4FA" stroke="#14121B" stroke-width="2.5">
           <circle cx="22" cy="12" r="5"/><circle cx="48" cy="17" r="5"/><circle cx="43" cy="53" r="5"/><circle cx="14" cy="46" r="5"/>
@@ -85,6 +85,16 @@ function darkBrandHeader(activeRoute, repoUrl) {
       <a href="/demo/"${demoCurrent}>Demo</a>
       <a href="/docs/">Docs</a>
       <a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <button type="button" class="tcv-theme-toggle" id="theme-toggle">
+        <span class="theme-opt-dark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <span class="visually-hidden">Switch to dark theme</span>
+        </span>
+        <span class="theme-opt-light">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+          <span class="visually-hidden">Switch to light theme</span>
+        </span>
+      </button>
     </nav>
   </div>
 </header>`;
@@ -283,15 +293,31 @@ function bundleDeployMedia(mediaDir, out) {
 
   const defaultGame = rewritten.games.find((g) => g.id === rewritten.defaultGame) ?? rewritten.games[0];
   const defaultCard = defaultGame.cards[defaultGame.defaultCard ?? 0] ?? defaultGame.cards[0] ?? null;
-  const rawOnePiece = raw.games.find((g) => g.id === "onepiece");
-  const onePieceSampleFile =
-    rawOnePiece && typeof rawOnePiece.still === "string" && existsSync(resolve(mediaDir, rawOnePiece.still.replace(/^\/+/, "")))
-      ? resolve(mediaDir, rawOnePiece.still.replace(/^\/+/, ""))
-      : null;
+
+  const DEMO_GAME_MAP = [
+    { manifestId: "riftbound", demoId: "riftbound", label: "Sample Riftbound match frame" },
+    { manifestId: "onepiece", demoId: "one-piece", label: "Sample One Piece match frame" },
+    { manifestId: "yugioh", demoId: "yugioh", label: "Sample Yu-Gi-Oh! match frame" },
+  ];
+  const demoSamples = {};
+  for (const { manifestId, demoId, label } of DEMO_GAME_MAP) {
+    const rawGame = raw.games.find((g) => g.id === manifestId);
+    const rewrittenGame = rewritten.games.find((g) => g.id === manifestId);
+    if (!rawGame || typeof rawGame.still !== "string") continue;
+    const stillAbs = resolve(mediaDir, rawGame.still.replace(/^\/+/, ""));
+    if (!existsSync(stillAbs)) continue;
+    const thumbs = {};
+    for (const card of rewrittenGame?.cards ?? []) {
+      if (typeof card.cardId === "string" && typeof card.thumb === "string" && card.thumb.startsWith("/media/")) {
+        thumbs[card.cardId] = card.thumb;
+      }
+    }
+    demoSamples[demoId] = { file: stillAbs, label, thumbs };
+  }
   const walkthroughMedia = rewritten.walkthrough
     ? { src: rewritten.walkthrough, poster: rewritten.walkthroughPoster ?? null }
     : null;
-  return { rewritten, defaultGame, defaultCard, onePieceSampleFile, walkthroughMedia };
+  return { rewritten, defaultGame, defaultCard, demoSamples, walkthroughMedia };
 }
 
 function sha256Hex(buf) {
@@ -377,8 +403,9 @@ function buildHostedToyPack({ toy, toyPackDir = null, out }) {
       acceptDelta: bankEntry.acceptDelta,
       rotationRetry: bankEntry.rotationRetry ?? true,
     };
-    if (bankEntry.spatialPath) {
-      const spName = assertSafePackBasename(bankEntry.spatialPath, "banks[0].spatialPath");
+    const spatialCandidate = bankEntry.spatialPath ?? (typeof bankEntry.spatialUrl === "string" ? bankEntry.spatialUrl.split("/").pop() : null);
+    if (spatialCandidate) {
+      const spName = assertSafePackBasename(spatialCandidate, "banks[0].spatialPath");
       const spBuf = readFileSync(join(toyPackDir, spName));
       writeFileSync(join(toyPackOut, spName), spBuf);
       remoteBank.spatialUrl = `${TOY_PACK_BASE_URL}${spName}`;
@@ -567,8 +594,8 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
     fontNotices.push(`${"-".repeat(78)}\n${font.label}\nPackage: ${font.pkg}\n\n${licenseText}\n`);
   }
 
-  // 2. Copy showcase landing page (/), /packs/, /privacy/, /docs/ assets, shared brand.css, demo-hosted.css, theme-init.js, favicon.svg, og-image.png, and notices.txt.
-  for (const name of ["brand.css", "site.css", "site.js", "docs.css", "docs.js", "demo-hosted.css", "theme-init.js"]) {
+  // 2. Copy showcase landing page (/), /packs/, /privacy/, /docs/ assets, shared brand.css, demo-hosted.css, theme scripts, favicon.svg, og-image.png, and notices.txt.
+  for (const name of ["brand.css", "site.css", "site.js", "docs.css", "docs.js", "demo-hosted.css", "theme-init.js", "theme-toggle.js"]) {
     copyFileSync(join(publicDir, name), join(out, name));
   }
   copyFileSync(join(publicDir, "packs", "index.html"), join(out, "packs", "index.html"));
@@ -633,18 +660,27 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
   writeFileSync(join(out, "og-image.png"), await renderOgPng(browserRequire));
   writeFileSync(join(out, "notices.txt"), `${notices.noticesFor(browserRoot).trimEnd()}\n\n${fontNotices.join("\n")}`, "utf-8");
 
-  // 3. Build hosted /demo/ reusing browser/scripts/pages.mjs with Kenbunshoku One Piece + local pack loader
-  //    (no Toy practice radio on tabletop.cv/demo/) and preloaded One Piece sample frame when --media is provided.
+  // 3. Build hosted /demo/ reusing browser/scripts/pages.mjs with v0.20.0 universal Riftbound,
+  //    One Piece, and Yu-Gi-Oh! (sharing one cached ONNX weight download) + local pack loader,
+  //    with preloaded sample match frames and preview card art when --media is provided.
   const demoDir = join(out, "demo");
-  const onePieceSampleFile = mediaBundle?.onePieceSampleFile ?? null;
+  const demoSamples = mediaBundle?.demoSamples ?? {};
+  const hasSamples = Object.keys(demoSamples).length > 0;
   await pages.buildPages({
-    games: "one-piece,local",
-    ...(onePieceSampleFile ? { sampleOnePiece: onePieceSampleFile } : {}),
+    games: "riftbound,one-piece,yugioh,local",
+    ...(hasSamples ? { samples: demoSamples } : {}),
     out: demoDir,
   });
 
-  // Unify /demo/index.html on the shared 3-item brand header, 2-column stage+rail layout, self-hosted fonts, and favicon.
+  // Unify /demo/index.html on the shared adaptive 3-item brand header (+ theme toggle),
+  // multi-game switcher, 2-column stage+rail layout, self-hosted fonts, and favicon.
   let demoHtml = readFileSync(join(demoDir, "index.html"), "utf-8");
+  demoHtml = replaceOnce(
+    demoHtml,
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">\n<meta name="color-scheme" content="light dark">\n<script src="/theme-init.js"></script>',
+    "demo/index.html",
+  );
   demoHtml = replaceOnce(demoHtml, "<title>Card recognition demo</title>", "<title>Live demo | TabletopCV</title>", "demo/index.html");
   demoHtml = replaceOnce(
     demoHtml,
@@ -669,14 +705,14 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
 </header>
 
 <main id="page" data-step="file">`;
-  const hasSampleLead = onePieceSampleFile
-    ? `A real One Piece match frame is already loaded. <span class="tcv-hov">Hover or click a card</span><span class="tcv-tap">Tap a card</span> to see its name. Nothing leaves this computer.`
-    : `Drop a video or screenshot of a One Piece match, then <span class="tcv-hov">hover or click a card</span><span class="tcv-tap">tap a card</span> to see its name. Nothing leaves this computer.`;
+  const hasSampleLead = hasSamples
+    ? `Real match frames for Riftbound, One Piece, and Yu-Gi-Oh! are ready to test. <span class="tcv-hov">Hover or click any card</span><span class="tcv-tap">Tap any card</span> to see it recognized live. Nothing leaves this computer.`
+    : `Drop a video or screenshot of a Riftbound, One Piece, or Yu-Gi-Oh! match, then <span class="tcv-hov">hover or click a card</span><span class="tcv-tap">tap a card</span> to see its name. Nothing leaves this computer.`;
   demoHtml = replaceOnce(
     demoHtml,
     demoHeadNeedle,
     `<body class="tcv-demo-page">
-${darkBrandHeader("demo", pages.REPOSITORY_URL)}
+${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
 <div class="tcv-demo-wrap">
 <header class="tcv-demo-head">
   <h1>Card recognition demo</h1>
@@ -685,7 +721,11 @@ ${darkBrandHeader("demo", pages.REPOSITORY_URL)}
 </header>
 
 <div class="demo-game-bar" role="group" aria-label="Active game model">
-  <span id="active-game-chip" class="demo-game-chip">Kenbunshoku (One Piece Card Game)</span>
+  <div id="demo-game-tabs" class="demo-game-tabs" role="tablist" aria-label="Choose a supported game">
+    <button type="button" class="demo-game-tab" role="tab" aria-selected="true" data-game-id="riftbound">Riftbound</button>
+    <button type="button" class="demo-game-tab" role="tab" aria-selected="false" data-game-id="one-piece">One Piece</button>
+    <button type="button" class="demo-game-tab" role="tab" aria-selected="false" data-game-id="yugioh">Yu-Gi-Oh!</button>
+  </div>
   <button id="local-toggle" class="demo-local-toggle" type="button" aria-expanded="false" hidden>Built a pack for another game? Load it from this computer</button>
 </div>
 
@@ -729,19 +769,19 @@ ${darkBrandHeader("demo", pages.REPOSITORY_URL)}
   <aside id="demo-rail" class="demo-rail" aria-label="Model status and file controls">
     <p id="rail-state" class="rail-status" data-tone="busy" role="status">
       <i class="rail-dot" aria-hidden="true"></i>
-      <span id="rail-state-text">Loading Kenbunshoku One Piece models (~10 MB)...</span>
+      <span id="rail-state-text">Loading Riftbound models (~32 MB, cached across games)...</span>
       <span id="rail-progress" class="rail-progress"></span>
     </p>
     <div class="rail-actions">
-      <button id="rail-choose-clip" class="rail-btn rail-btn--primary" type="button">Use your own clip</button>
+      <button id="rail-choose-clip" class="rail-btn rail-btn--primary" type="button">Use your own video or image</button>
       <button id="rail-back-sample" class="rail-btn" type="button" hidden>Back to sample</button>
     </div>
-    <p class="rail-help">A screenshot works too. You can also drop a file anywhere on the frame.</p>
+    <p class="rail-help">Drop any MP4, WebM, MOV, PNG, or JPG directly on the frame. Runs 100% locally.</p>
     <label class="rail-boxes"><input id="all-boxes" type="checkbox"> Show detected boxes</label>
     <ul id="rail-facts" class="rail-facts">
-      <li>Names only: no card image is shown or downloaded.</li>
-      <li>Unofficial fan project, not affiliated with Bandai.</li>
-      <li><a href="${pages.ONE_PIECE_PAGE}" target="_blank" rel="noopener noreferrer">Models: Kenbunshoku One Piece lightweight ~10 MB release B2.1 (Apache-2.0)</a></li>
+      <li>Names only on uploaded files: no card art is downloaded for custom clips.</li>
+      <li>Unofficial fan project, not endorsed by Riot Games.</li>
+      <li><a href="${pages.DEMO_V020_PAGE}" target="_blank" rel="noopener noreferrer">Models: TabletopCV v0.20.0 universal + Riftbound names-only bank (Apache-2.0)</a></li>
     </ul>
   </aside>
   </div>`,
@@ -764,7 +804,7 @@ ${darkBrandHeader("demo", pages.REPOSITORY_URL)}
 <section class="demo-next" aria-labelledby="demo-next-title">
   <h2 id="demo-next-title">Now try it on your game.</h2>
   <ol class="demo-next-steps">
-    <li><b>1</b><span>Drop your own One Piece clip or screenshot on the frame above.</span></li>
+    <li><b>1</b><span>Drop your own Riftbound, One Piece, or Yu-Gi-Oh! video or screenshot on the frame above.</span></li>
     <li><b>2</b><span>For any other game, put your card list and card images in a folder.</span></li>
     <li><b>3</b><span>Point Claude Code or Codex at the repo guide to build a pack, then load it here.</span></li>
   </ol>
@@ -775,17 +815,29 @@ ${darkBrandHeader("demo", pages.REPOSITORY_URL)}
 </section>
 
 <footer class="demo-footer">
-  <a href="/inspect/">Replay inspector</a>
-  <a href="/packs/">Build a game pack</a>
-  <a href="/notices.txt">Third-party notices</a>
-  <a href="/privacy/">Privacy</a>
+  <div class="demo-footer-links">
+    <a href="/inspect/">Replay inspector</a>
+    <a href="/packs/">Build a game pack</a>
+    <a href="/notices.txt">Third-party notices</a>
+    <a href="/privacy/">Privacy</a>
+  </div>
+  <p class="demo-footer-note">
+    Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Riot Games,
+    The Pokémon Company, Bandai, Konami, or Bushiroad.
+  </p>
 </footer>
 </div>`,
     "demo/index.html",
   );
+  demoHtml = replaceOnce(
+    demoHtml,
+    '<script type="module" src="demo.js"></script>',
+    '<script type="module" src="/theme-toggle.js"></script>\n<script type="module" src="demo.js"></script>',
+    "demo/index.html",
+  );
   writeFileSync(join(demoDir, "index.html"), demoHtml, "utf-8");
 
-  // 4. Bundle hosted /inspect/ (Vision Debug Inspector) with shared brand header & fonts.
+  // 4. Bundle hosted /inspect/ (Vision Debug Inspector) with shared adaptive brand header & fonts.
   const shared = {
     bundle: true,
     format: "esm",
@@ -806,11 +858,25 @@ ${darkBrandHeader("demo", pages.REPOSITORY_URL)}
   }
   pages.copyToy(toy, join(out, "inspect"));
 
+  const demoV020Base = `${pages.DEMO_V020_PAGE}/resolve/${pages.DEMO_V020_REVISION}`;
   const inspectPresets = [
     {
+      label: "RiftSight (Riftbound)",
+      releaseUrl: `${demoV020Base}/riftbound-release.json`,
+      spatialUrl: `${demoV020Base}/riftbound-spatial.json`,
+      ...(demoSamples.riftbound ? { sampleFile: "/demo/sample-riftbound.webp", sampleName: "sample-riftbound.webp" } : {}),
+    },
+    {
       label: "Kenbunshoku (One Piece Card Game)",
-      releaseUrl: `${pages.ONE_PIECE_PAGE}/resolve/${pages.ONE_PIECE_REVISION}/release.json`,
-      ...(onePieceSampleFile ? { sampleFile: "/demo/sample-onepiece.webp", sampleName: "sample-onepiece.webp" } : {}),
+      releaseUrl: `${demoV020Base}/onepiece-release.json`,
+      spatialUrl: `${demoV020Base}/onepiece-spatial.json`,
+      ...(demoSamples["one-piece"] ? { sampleFile: "/demo/sample-onepiece.webp", sampleName: "sample-onepiece.webp" } : {}),
+    },
+    {
+      label: "DuelSight (Yu-Gi-Oh!)",
+      releaseUrl: `${demoV020Base}/yugioh-release.json`,
+      spatialUrl: `${demoV020Base}/yugioh-spatial.json`,
+      ...(demoSamples.yugioh ? { sampleFile: "/demo/sample-yugioh.webp", sampleName: "sample-yugioh.webp" } : {}),
     },
     {
       label: "Toy game (practice)",
@@ -823,20 +889,26 @@ ${darkBrandHeader("demo", pages.REPOSITORY_URL)}
   let inspectHtml = readFileSync(join(browserRoot, "demo", "inspect.html"), "utf-8");
   inspectHtml = replaceOnce(
     inspectHtml,
+    '<meta name="color-scheme" content="dark">',
+    '<meta name="color-scheme" content="light dark">\n<script src="/theme-init.js"></script>',
+    "inspect/index.html",
+  );
+  inspectHtml = replaceOnce(
+    inspectHtml,
     "<title>Vision Debug Inspector | TabletopCV</title>",
     `<meta name="tabletopcv-inspect-presets" content="${escapeAttr(JSON.stringify(inspectPresets))}">\n<title>Vision Debug Inspector | TabletopCV</title>`,
     "inspect/index.html",
   );
   inspectHtml = replaceOnce(
     inspectHtml,
-    '<link rel="icon" href="data:,">\n<link rel="stylesheet" href="theme.css">',
-    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="stylesheet" href="/brand.css">\n<link rel="stylesheet" href="theme.css">',
+    '<link rel="icon" href="data:,">\n<link rel="stylesheet" href="theme.css">\n<link rel="stylesheet" href="demo.css">\n<link rel="stylesheet" href="inspect.css">',
+    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="stylesheet" href="/brand.css">\n<link rel="stylesheet" href="theme.css">\n<link rel="stylesheet" href="demo.css">\n<link rel="stylesheet" href="inspect.css">\n<link rel="stylesheet" href="/demo-hosted.css">',
     "inspect/index.html",
   );
   inspectHtml = replaceOnce(
     inspectHtml,
     '<body class="inspector-body">\n<header class="page-head">',
-    `<body class="inspector-body">\n${darkBrandHeader("inspect", pages.REPOSITORY_URL)}\n<header class="page-head">`,
+    `<body class="inspector-body">\n${adaptiveBrandHeader("inspect", pages.REPOSITORY_URL)}\n<header class="page-head">`,
     "inspect/index.html",
   );
   inspectHtml = replaceOnce(
@@ -849,6 +921,12 @@ ${darkBrandHeader("demo", pages.REPOSITORY_URL)}
     inspectHtml,
     `<span class="page-links">\n    <a class="quiet" href="./">Demo page</a>\n    <a class="quiet" href="score.html">Scoring page</a>\n  </span>`,
     `<span class="page-links">\n    <a class="quiet" href="/demo/">Live demo</a>\n    <a class="quiet" href="/notices.txt">Third-party notices</a>\n  </span>`,
+    "inspect/index.html",
+  );
+  inspectHtml = replaceOnce(
+    inspectHtml,
+    '<script type="module" src="inspect.js"></script>',
+    '<script type="module" src="/theme-toggle.js"></script>\n<script type="module" src="inspect.js"></script>',
     "inspect/index.html",
   );
   writeFileSync(join(out, "inspect", "index.html"), inspectHtml, "utf-8");

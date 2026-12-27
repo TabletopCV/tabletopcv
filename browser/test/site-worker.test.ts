@@ -230,7 +230,7 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(demoCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(demoCsp).toContain("worker-src 'self' blob:");
     expect(demoCsp).toContain("font-src 'self'");
-    expect(demoCsp).toContain("https://huggingface.co/ryangdev/kenbunshoku-onepiece/");
+    expect(demoCsp).toContain("https://huggingface.co/ryangdev/tabletopcv-demo-v020/");
 
     const inspectCsp = (await handleRequest(new Request("https://tabletop.cv/inspect/"), { ASSETS: assets }, ctx)).headers.get("Content-Security-Policy") ?? "";
     expect(inspectCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
@@ -488,16 +488,28 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(noticesText).toContain("Martian Mono");
     expect(noticesText).toContain("SIL OPEN FONT LICENSE");
 
-    // Verify /demo/ offers Kenbunshoku One Piece + local pack loader (no Toy practice radio) and shares the 3-item brand header.
+    // Verify /demo/ offers v0.20.0 Riftbound, One Piece, and Yu-Gi-Oh! + local pack loader (no Toy practice radio),
+    // shares the adaptive 3-item brand header + light/dark toggle, and supports both videos and images.
     const demoHtml = readFileSync(join(out, "demo", "index.html"), "utf-8");
     const gamesMatch = demoHtml.match(/<meta name="cardvision-games" content="([^"]+)">/);
     expect(gamesMatch).toBeTruthy();
     const gamesList = JSON.parse(
       gamesMatch![1]!.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"),
-    ) as Array<{ id: string; label: string }>;
-    expect(gamesList.map((g) => g.id)).toEqual(["one-piece", "local"]);
-    expect(gamesList[0]!.label).toBe("Kenbunshoku (One Piece Card Game)");
-    expect(demoHtml).toContain("tcv-header--dark");
+    ) as Array<{ id: string; label: string; spatial?: string }>;
+    expect(gamesList.map((g) => g.id)).toEqual(["riftbound", "one-piece", "yugioh", "local"]);
+    expect(gamesList[0]!.label).toBe("RiftSight (Riftbound)");
+    expect(gamesList[1]!.label).toBe("Kenbunshoku (One Piece Card Game)");
+    expect(gamesList[2]!.label).toBe("DuelSight (Yu-Gi-Oh!)");
+    expect(gamesList[0]!.spatial).toContain("riftbound-spatial.json");
+    expect(gamesList[1]!.spatial).toContain("onepiece-spatial.json");
+    expect(gamesList[2]!.spatial).toContain("yugioh-spatial.json");
+    expect(demoHtml).toContain('<meta name="color-scheme" content="light dark">');
+    expect(demoHtml).toContain('src="/theme-init.js"');
+    expect(demoHtml).toContain('src="/theme-toggle.js"');
+    expect(demoHtml).toContain('id="theme-toggle"');
+    expect(demoHtml).toContain('id="demo-game-tabs"');
+    expect(demoHtml).toContain("Use your own video or image");
+    expect(demoHtml).toContain("Bushiroad");
     expect(demoHtml).toContain("<title>Live demo | TabletopCV</title>");
     expect(demoHtml).toContain('href="/demo-hosted.css"');
     expect(demoHtml).toContain('id="demo-rail"');
@@ -513,6 +525,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     const inspectHtml = readFileSync(join(out, "inspect", "index.html"), "utf-8");
     expect(inspectHtml).toContain("<title>Vision Debug Inspector | TabletopCV</title>");
+    expect(inspectHtml).toContain('<meta name="color-scheme" content="light dark">');
+    expect(inspectHtml).toContain('id="theme-toggle"');
+    expect(inspectHtml).toContain('src="/theme-toggle.js"');
     expect(inspectHtml).toContain('href="/docs/"');
     expect(inspectHtml).toContain("Runs 100% in your browser. Nothing is uploaded.");
     expect(inspectHtml).toContain("/inspect/games/toy/release/release.json");
@@ -521,6 +536,11 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(inspectHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
     const inspectNav = inspectHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
     expect(Array.from(inspectNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Docs", "GitHub"]);
+
+    // Verify every top-level footer credits Bushiroad alongside Riot Games, Pokemon, Bandai, and Konami.
+    for (const rel of ["index.html", "packs/index.html", "privacy/index.html", "docs/index.html", "demo/index.html"]) {
+      expect(readFileSync(join(out, rel), "utf-8"), `${rel} footer must credit Bushiroad`).toContain("Bushiroad");
+    }
 
     const docsOverviewHtml = readFileSync(join(out, "docs", "index.html"), "utf-8");
     expect(docsOverviewHtml).not.toContain("Chrome Mode A");
@@ -771,7 +791,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(existsSync(join(out, "media", "reel-web.mp4"))).toBe(true);
     expect(existsSync(join(out, "media", "walkthrough-web.mp4"))).toBe(true);
     expect(existsSync(join(out, "media", "walkthrough-poster.webp"))).toBe(true);
+    expect(existsSync(join(out, "demo", "sample-riftbound.webp"))).toBe(true);
     expect(existsSync(join(out, "demo", "sample-onepiece.webp"))).toBe(true);
+    expect(existsSync(join(out, "demo", "sample-yugioh.webp"))).toBe(true);
     for (const g of fiveGames) {
       expect(existsSync(join(out, "media", "games", g.id, "still.webp"))).toBe(true);
       expect(existsSync(join(out, "media", "games", g.id, "thumbs", `${g.cardId}.webp`))).toBe(true);
@@ -792,7 +814,12 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(startHereHtml).toContain('poster="/media/walkthrough-poster.webp"');
 
     const demoMediaHtml = readFileSync(join(out, "demo", "index.html"), "utf-8");
+    expect(demoMediaHtml).toContain("sample-riftbound.webp");
     expect(demoMediaHtml).toContain("sample-onepiece.webp");
+    expect(demoMediaHtml).toContain("sample-yugioh.webp");
+    expect(demoMediaHtml).toContain("/media/games/riftbound/thumbs/OGN-251.webp");
+    expect(demoMediaHtml).toContain("/media/games/onepiece/thumbs/OP01-025.webp");
+    expect(demoMediaHtml).toContain("/media/games/yugioh/thumbs/LOB-005.webp");
     expect(demoMediaHtml).toContain("img-src 'self' blob: data:");
 
     const manifestOut = JSON.parse(readFileSync(join(out, "media", "manifest.json"), "utf-8")) as {

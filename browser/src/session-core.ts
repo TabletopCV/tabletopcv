@@ -718,6 +718,10 @@ export class SessionCore {
         return;
       case "spatial-status":
         this.st.spatial = { state: reply.state, reason: reply.reason, bytes: reply.bytes, mode: reply.mode ?? null };
+        if (reply.state === "ready") {
+          this.lastLook = null;
+          if (this.st.state === "ready") this.scheduler.framePresented();
+        }
         this.deps.onSpatialStatus?.(reply);
         this.publishStatus();
         return;

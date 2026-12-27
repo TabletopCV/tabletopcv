@@ -149,6 +149,7 @@ const railChooseClip = document.getElementById("rail-choose-clip") as HTMLButton
 const railBackSample = document.getElementById("rail-back-sample") as HTMLButtonElement | null;
 const stageBadge = document.getElementById("stage-badge");
 const activeGameChip = document.getElementById("active-game-chip");
+const hostedGameTabs = document.getElementById("demo-game-tabs");
 const localToggle = document.getElementById("local-toggle") as HTMLButtonElement | null;
 const railFacts = document.getElementById("rail-facts");
 
@@ -210,9 +211,11 @@ let sampleExample: Game["examples"][number] | null = null;
 let showingSample = false;
 /** Tracks whether the user manually toggled "Show detected boxes". */
 let userToggledBoxes = false;
-/** Primary non-local game and local game when running in single-preset hosted rail mode. */
+/** Primary non-local game(s) and local game when running in hosted rail mode. */
 let primaryHostedGame: Game | null = null;
 let localHostedGame: Game | null = null;
+let hostedGameButtons = new Map<string, HTMLButtonElement>();
+let sharedWeightsReadyOnce = false;
 /** What Details shows now: it is written again only when it changes. */
 let detailsShown: DetailsView | null = null;
 
@@ -244,6 +247,10 @@ function artCandidates(cardId: string): string[] {
       localArtUrls.set(found.path, url);
     }
     return [url];
+  }
+  if (showingSample && game?.sampleThumbs) {
+    const thumb = game.sampleThumbs[cardId];
+    if (thumb) return [new URL(thumb, location.href).href];
   }
   return hosted ? (game ? gameArtUrls(game, artByCard.get(cardId), location.href) : [])
     : artUrls(imageBaseInput.value.trim(), artByCard.get(cardId), location.href);
@@ -334,25 +341,81 @@ function draw(shown: Shown | null): void {
   tooltip.style.top = `${Math.round(tipTop)}px`;
 }
 
-/** The outline of every detected box, when asked for. Each kind has a color and a line of its
- *  own: named faces solid, other faces dashed, anything else (a card back) dotted. */
+/** The outline of every detected card or hand, when asked for. Draws exact 4-corner quads when
+ *  the detector outputs them, falling back to rectangles for axis-aligned models. */
 function drawOutlines(ready: boolean): void {
   const area = outlines.getBoundingClientRect();
-  outlines.width = Math.round(area.width);
-  outlines.height = Math.round(area.height);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  outlines.width = Math.max(1, Math.round(area.width * dpr));
+  outlines.height = Math.max(1, Math.round(area.height * dpr));
   const ctx = outlines.getContext("2d");
   const analysis = ready && allBoxes.checked ? session?.analysis() : null;
   if (!ctx || !analysis) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
   const theme = getComputedStyle(document.documentElement);
-  const color = (name: string): string => theme.getPropertyValue(name).trim();
-  const sx = outlines.width / analysis.frame.width;
-  const sy = outlines.height / analysis.frame.height;
-  ctx.lineWidth = 2;
+  const color = (name: string, fallback: string): string => theme.getPropertyValue(name).trim() || fallback;
+  const sx = area.width / analysis.frame.width;
+  const sy = area.height / analysis.frame.height;
   for (const item of analysis.boxes) {
-    ctx.strokeStyle = color(item.face === null ? "--muted" : item.face.accepted ? "--success" : "--warning");
-    ctx.setLineDash(item.face === null ? [2, 4] : item.face.accepted ? [] : [8, 4]);
-    ctx.strokeRect(item.box[0] * sx, item.box[1] * sy, item.box[2] * sx, item.box[3] * sy);
+    const isHand = item.className === "hand";
+    const isNamed = item.face !== null && item.face.accepted;
+    const isUnnamedFace = item.face !== null && !item.face.accepted;
+    const stroke = isHand
+      ? color("--hold", color("--error", "#ff6b9d"))
+      : isNamed
+        ? color("--lock", color("--success", "#c4b5fd"))
+        : isUnnamedFace
+          ? color("--rot", color("--warning", "#5ce1e6"))
+          : color("--stage-muted", color("--muted", "#a4a0b3"));
+    const dash = isHand ? [7, 5] : isNamed ? [] : isUnnamedFace ? [8, 4] : [2, 4];
+
+    if (item.quad && item.quad.length === 4) {
+      const pts = item.quad.map(([x, y]) => [x * sx, y * sy] as const);
+      const traceQuad = (): void => {
+        ctx.beginPath();
+        ctx.moveTo(pts[0]![0], pts[0]![1]);
+        for (let i = 1; i < 4; i += 1) ctx.lineTo(pts[i]![0], pts[i]![1]);
+        ctx.closePath();
+      };
+      // Subtle dark casing so light & dark cards keep crisp edges
+      ctx.setLineDash([]);
+      ctx.lineWidth = isNamed ? 4.2 : 3;
+      ctx.strokeStyle = "rgba(8, 7, 12, 0.72)";
+      ctx.lineJoin = "round";
+      traceQuad();
+      ctx.stroke();
+
+      ctx.setLineDash(dash);
+      ctx.lineWidth = isNamed ? 2.2 : 1.7;
+      ctx.strokeStyle = stroke;
+      traceQuad();
+      ctx.stroke();
+
+      if (isNamed) {
+        // Accentuated card-top edge + corner dots
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(pts[0]![0], pts[0]![1]);
+        ctx.lineTo(pts[1]![0], pts[1]![1]);
+        ctx.lineWidth = 3.4;
+        ctx.lineCap = "round";
+        ctx.stroke();
+        ctx.fillStyle = stroke;
+        for (const [px, py] of pts) {
+          ctx.beginPath();
+          ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else {
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = stroke;
+      ctx.setLineDash(dash);
+      ctx.strokeRect(item.box[0] * sx, item.box[1] * sy, item.box[2] * sx, item.box[3] * sy);
+    }
   }
+  ctx.restore();
 }
 
 /** What the newest frame says, for the status strip. */
@@ -519,12 +582,18 @@ function render(): void {
   if (hostedRail && railState && railStateText) {
     const f = facts();
     railState.dataset.tone = view.state.tone;
+    const gameDisplay = game?.shortLabel ?? game?.label ?? "game";
     let msg = view.state.text;
     if (model.kind === "loading" && !localGame) {
-      msg = model.phase === "preparing"
-        ? "Preparing Kenbunshoku One Piece models..."
-        : "Loading Kenbunshoku One Piece models (~10 MB)...";
+      if (model.phase === "preparing") {
+        msg = `Preparing ${gameDisplay} models...`;
+      } else {
+        msg = sharedWeightsReadyOnce
+          ? `Loading ${gameDisplay} bank (shared weights cached)...`
+          : `Loading ${gameDisplay} models (~32 MB, cached across games)...`;
+      }
     } else if (view.ready) {
+      if (!localGame) sharedWeightsReadyOnce = true;
       const isTouch = typeof window.matchMedia === "function" && window.matchMedia("(hover: none)").matches;
       const action = isTouch ? "Tap any outlined card." : "Hover or click any outlined card.";
       const epNote = f.detector === "wasm" && f.recognizer === "wasm" ? " (WebAssembly)" : "";
@@ -538,7 +607,7 @@ function render(): void {
     if (stageBadge) {
       stageBadge.hidden = !placeKept;
       if (placeKept) {
-        setText(stageBadge, showingSample ? "Sample match frame" : (view.fileName ?? "Your file"));
+        setText(stageBadge, showingSample ? `Sample ${gameDisplay} frame` : (view.fileName ?? "Your file"));
       }
     }
   }
@@ -594,6 +663,7 @@ function startSession(kind: Kind): void {
   const started = createSession(kind === "video" ? video : image, {
     // A release from a folder on this computer is read from its files, and nothing is fetched.
     ...(localRelease ? { releaseUrl: RELEASE_DOCUMENT, releaseFiles: localRelease.files } : { releaseUrl: address }),
+    ...(!localRelease && game?.spatial ? { spatialUrl: new URL(game.spatial, location.href).href, spatialWatchdog: false } : {}),
     ...(hosted ? { workerUrl: hostedWorkerUrl(), wasmPaths: new URL("lib/", location.href).href } : { workerUrl: new URL(WORKER_URL, location.href) }),
     // On hosted static images (including the preloaded sample frame), run one automatic pass once
     // loaded so detected card outlines appear immediately and first tap/hover responds at once.
@@ -759,8 +829,26 @@ function closeFile(): void {
 /** One choice of the picker for each game, as radio buttons with a label each. */
 function buildPicker(games: Game[]): void {
   gamesBlock.hidden = false;
-  primaryHostedGame = games.find((g) => g.local !== true) ?? null;
+  const remoteGames = games.filter((g) => g.local !== true);
+  primaryHostedGame = remoteGames[0] ?? null;
   localHostedGame = games.find((g) => g.local === true) ?? null;
+  hostedGameButtons = new Map();
+  if (hostedGameTabs) {
+    hostedGameTabs.replaceChildren();
+    for (const one of remoteGames) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "demo-game-tab";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", "false");
+      btn.dataset.gameId = one.id;
+      btn.textContent = one.shortLabel ?? one.label;
+      btn.title = one.label;
+      btn.addEventListener("click", () => chooseGame(one));
+      hostedGameTabs.append(btn);
+      hostedGameButtons.set(one.id, btn);
+    }
+  }
   for (const one of games) {
     const label = document.createElement("label");
     label.className = "choice";
@@ -817,16 +905,20 @@ function chooseGame(chosenGame: Game): void {
   game = chosenGame;
   // Nothing chosen on this computer for the game before is kept: its files, its images and their blob: URLs.
   forgetLocal();
+  if (chosenGame.local !== true) primaryHostedGame = chosenGame;
   const radio = document.getElementById(`game-${chosenGame.id}`) as HTMLInputElement | null;
   if (radio) radio.checked = true;
   if (activeGameChip) setText(activeGameChip, chosenGame.label);
+  for (const [id, btn] of hostedGameButtons) {
+    btn.setAttribute("aria-selected", String(id === chosenGame.id));
+  }
   if (localToggle && primaryHostedGame && localHostedGame) {
     const inLocal = chosenGame.local === true;
     localToggle.setAttribute("aria-expanded", String(inLocal));
     setText(
       localToggle,
       inLocal
-        ? `Back to ${primaryHostedGame.label}`
+        ? `Back to ${primaryHostedGame.shortLabel ?? primaryHostedGame.label}`
         : "Built a pack for another game? Load it from this computer",
     );
   }
@@ -1057,6 +1149,8 @@ tooltipArt.addEventListener("load", () => {
   // A bare name that loaded after the path with its folders failed: the folder is flat.
   if (artBare !== null) flatImages = tooltipArt.src === artBare;
   say(imageNote, null);
+  // Re-clamp tooltip position once enlarged card art finishes decoding and expands tooltip height.
+  if (!tooltip.hidden && session) render();
 });
 
 // The pointer over the picture, for desktop hover + touch/click tap-to-pin + Details row highlight.

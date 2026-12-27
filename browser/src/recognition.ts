@@ -529,6 +529,17 @@ export async function recognizeFrame(
     try {
       const t0 = performance.now();
       const spStride = uprightSpatial.channels * uprightSpatial.gridH * uprightSpatial.gridW;
+      const spatialTasks: Array<{
+        i: number;
+        before: ScoredMatch;
+        row: Float64Array;
+        ranked: ReadonlyArray<{ cardId: string; cosine: number }>;
+        spBuf: Float32Array;
+        spOff: number;
+        spGridH: number;
+        spGridW: number;
+        visibilityMask: Float32Array | null;
+      }> = [];
       for (let i = 0; i < kept.length; i++) {
         const before = choices[i]!.match;
         if (!spatial.applies(null, lookAccepted(before, rule))) continue;
@@ -551,20 +562,36 @@ export async function recognizeFrame(
           spGridH = turnedSpatial!.gridH;
           spGridW = turnedSpatial!.gridW;
         }
-        const visMask =
+        const visibilityMask =
           occluders !== undefined && occluders.length > 0
             ? computeHandVisibilityMask(kept[i]!.aabb, occluders, spGridH, spGridW, {
                 ...(kept[i]!.quad !== undefined ? { faceQuad: kept[i]!.quad } : {}),
                 orientation: ori,
               })
             : null;
-        const result = await spatial.verifyFeaturesAsync(spBuf, recognizer.rankCards(row), spOff, spGridH, spGridW, visMask);
-        const fused = fuseRow(row, result.candidates, (cardId) => recognizer.columnsOf(cardId));
-        const look = spatial.reorder ? recognizer.lookOf(fused) : recognizer.lookWithin(fused, recognizer.lookOf(row).row);
+        spatialTasks.push({ i, before, row, ranked: recognizer.rankCards(row), spBuf, spOff, spGridH, spGridW, visibilityMask });
+      }
+      if (spatialTasks.length > 0) {
+        await spatial.prefetchCandidates(spatialTasks);
+      }
+      for (const task of spatialTasks) {
+        const result = await spatial.verifyFeaturesAsync(
+          task.spBuf,
+          task.ranked,
+          task.spOff,
+          task.spGridH,
+          task.spGridW,
+          task.visibilityMask,
+        );
+        const fused = fuseRow(task.row, result.candidates, (cardId) => recognizer.columnsOf(cardId));
+        const look = spatial.reorder ? recognizer.lookOf(fused) : recognizer.lookWithin(fused, recognizer.lookOf(task.row).row);
         const { row: _top, ...match } = look;
-        fusedLooks.set(i, {
+        fusedLooks.set(task.i, {
           match,
-          geometric: evidenceToJson({ topId: before.topId, similarity: before.similarity, margin: before.margin, accepted: lookAccepted(before, rule) }, result),
+          geometric: evidenceToJson(
+            { topId: task.before.topId, similarity: task.before.similarity, margin: task.before.margin, accepted: lookAccepted(task.before, rule) },
+            result,
+          ),
           row: fused,
         });
       }

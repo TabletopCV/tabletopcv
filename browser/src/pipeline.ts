@@ -450,6 +450,7 @@ export class Pipeline {
     this.spatialFailure = null;
     this.lastRun = null;
     this.cached = null;
+    this.tileGate?.reset();
     this.cropDiff.reset();
   }
 

@@ -111,12 +111,16 @@ export interface Game {
   id: string;
   /** The label of its choice in the picker. */
   label: string;
+  /** Optional concise tab label for hosted multi-game switchers. */
+  shortLabel?: string;
   /** What the page calls its models while they load: "Downloading the One Piece models…". */
   models: string;
   /** The address of its release document: relative to the page for a release bundled with the
    *  site, or an https address. Null for the choice whose release is a folder the visitor
    *  chooses on their computer (`local`). */
   release: string | null;
+  /** Optional zero-OpenCV spatial settings/index URL (`spatial.json` or `spatial.bin`). */
+  spatial?: string | null;
   /** True for that choice: its release, and its card images if any, are files the visitor
    *  chooses, read in the page. It has no images on the site and no examples. */
   local?: true;
@@ -124,6 +128,8 @@ export interface Game {
   images: string | null;
   /** Files bundled with the site that a button opens, as if they had been chosen. */
   examples: { label: string; path: string; autoLoad?: true }[];
+  /** Optional map of card ID -> same-origin preview thumbnail URL shown only on the preloaded sample frame. */
+  sampleThumbs?: Record<string, string>;
   /** What the page says about the game when it is chosen. */
   notes: string[];
   /** Whose models these are, with a link. */
@@ -181,6 +187,17 @@ function isHttps(value: unknown): value is string {
   return url.protocol === "https:" && url.username === "" && url.password === "";
 }
 
+/** Whether a value is a safe same-origin preview thumbnail path: inside the page's folder or
+ *  under `/media/`, with no query, fragment, or parent-segment escape. */
+function isSampleThumbPath(value: unknown, pageUrl: string): value is string {
+  if (!isText(value) || UNSAFE_CHARACTERS.test(value) || /[?#\\]/.test(value)) return false;
+  if (isSitePath(value, pageUrl)) return true;
+  const page = resolved(pageUrl, pageUrl);
+  const url = resolved(value, pageUrl);
+  if (!page || !url) return false;
+  return url.origin === page.origin && url.pathname.startsWith("/media/") && url.search === "" && url.hash === "";
+}
+
 /**
  * The games a hosted page's meta element gives, checked against the page's address `pageUrl`. A
  * game whose fields do not have the shape the build writes is left out. Its release must be an
@@ -200,19 +217,36 @@ export function parseGames(text: string, pageUrl: string): Game[] {
   const games: Game[] = [];
   for (const item of given as Record<string, unknown>[]) {
     if (item === null || typeof item !== "object") continue;
-    const { id, label, models, release, images, examples, notes, credit, local } = item;
+    const { id, label, shortLabel, models, release, spatial, images, examples, sampleThumbs, notes, credit, local } = item;
     if (!isText(id) || !/^[a-z0-9-]+$/.test(id) || games.some((game) => game.id === id) || !isText(label) || !isText(models)) continue;
+    if (shortLabel !== undefined && !isText(shortLabel)) continue;
     if (local !== undefined && local !== true) continue;
-    // The visitor's own folder: no release address, no images on the site, no examples.
-    if (local === true ? release !== null || images !== null || !Array.isArray(examples) || examples.length > 0 : !(isHttps(release) || isSitePath(release, pageUrl))) continue;
+    // The visitor's own folder: no release address, no spatial URL, no images on the site, no examples.
+    if (local === true ? release !== null || (spatial !== undefined && spatial !== null) || images !== null || sampleThumbs !== undefined || !Array.isArray(examples) || examples.length > 0 : !(isHttps(release) || isSitePath(release, pageUrl))) continue;
+    if (spatial !== undefined && spatial !== null && !(isHttps(spatial) || isSitePath(spatial, pageUrl))) continue;
     if (images !== null && !isSitePath(images, pageUrl)) continue;
     if (!Array.isArray(examples) || !examples.every((one) => one !== null && typeof one === "object" && isText(one.label) && isSitePath(one.path, pageUrl) && (one.autoLoad === undefined || one.autoLoad === true))) continue;
+    let parsedThumbs: Record<string, string> | undefined;
+    if (sampleThumbs !== undefined) {
+      if (sampleThumbs === null || typeof sampleThumbs !== "object" || Array.isArray(sampleThumbs)) continue;
+      const entries = Object.entries(sampleThumbs as Record<string, unknown>);
+      if (!entries.every(([k, v]) => isText(k) && isSampleThumbPath(v, pageUrl))) continue;
+      if (entries.length > 0) parsedThumbs = Object.fromEntries(entries as [string, string][]);
+    }
     if (!Array.isArray(notes) || !notes.every(isText)) continue;
     const linked = credit !== null && typeof credit === "object" ? credit as Record<string, unknown> : null;
     if (credit !== null && !(linked && isText(linked.text) && isHttps(linked.href))) continue;
     games.push({
-      id, label, models, release: release as string | null, ...(local === true ? { local } : {}), images: images as string | null,
+      id,
+      label,
+      ...(shortLabel !== undefined ? { shortLabel } : {}),
+      models,
+      release: release as string | null,
+      ...(spatial !== undefined && spatial !== null ? { spatial: spatial as string } : {}),
+      ...(local === true ? { local } : {}),
+      images: images as string | null,
       examples: (examples as { label: string; path: string; autoLoad?: true }[]).map(({ label, path, autoLoad }) => ({ label, path, ...(autoLoad === true ? { autoLoad: true as const } : {}) })),
+      ...(parsedThumbs ? { sampleThumbs: parsedThumbs } : {}),
       notes: [...(notes as string[])],
       credit: linked ? { text: linked.text as string, href: linked.href as string } : null,
     });

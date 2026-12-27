@@ -1639,6 +1639,7 @@ window.addEventListener("resize", () => applyStageTransform(stageTransform));
 interface HostedInspectPreset {
   label: string;
   releaseUrl: string;
+  spatialUrl?: string;
   imagesBase?: string;
   sampleFile?: string;
   sampleName?: string;
@@ -1666,7 +1667,11 @@ async function applyHostedPreset(preset: HostedInspectPreset): Promise<void> {
   revokeLocalArt(true);
   servedImagesBase = preset.imagesBase ?? null;
   releaseUrlInput.value = preset.releaseUrl;
+  spatialUrlInput.value = preset.spatialUrl ?? "";
   await openRelease(preset.releaseUrl);
+  if (preset.spatialUrl && loaded) {
+    await attachSpatial();
+  }
   if (preset.sampleFile && loaded) {
     try {
       const resp = await fetch(preset.sampleFile);
@@ -1698,7 +1703,7 @@ function mountHostedPresets(presets: readonly HostedInspectPreset[]): void {
   }
   const hint = document.createElement("span");
   hint.className = "quiet";
-  hint.textContent = "Or choose your own local release folder above — nothing is uploaded.";
+  hint.textContent = "Or choose your own local release folder above. Nothing is uploaded.";
   row.append(hint);
   toolbar.prepend(row);
 }

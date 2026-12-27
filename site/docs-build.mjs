@@ -571,7 +571,7 @@ function renderDocsShell({
       </nav>
       <p class="footer-note">
         Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Riot Games,
-        The Pokémon Company, Bandai, or Konami.
+        The Pokémon Company, Bandai, Konami, or Bushiroad.
       </p>
     </div>
   </footer>

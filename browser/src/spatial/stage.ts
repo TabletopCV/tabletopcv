@@ -246,6 +246,43 @@ export class SpatialStage {
     return false;
   }
 
+  private candidatePositions(
+    ranked: ReadonlyArray<{ cardId: string; cosine: number }>,
+    mask: Float32Array | Uint8Array | null,
+  ): number[] {
+    if (!this.hasAnyVisible(mask)) return [];
+    const seen = new Map<string, number>();
+    for (const { cardId, cosine } of ranked) if (!seen.has(cardId)) seen.set(cardId, cosine);
+    const limit = mask !== null ? Math.max(this.config.embeddingTopK, this.config.maskedEmbeddingTopK ?? 20) : this.config.embeddingTopK;
+    const chosen = [...seen.keys()].sort((a, b) => seen.get(b)! - seen.get(a)!).slice(0, limit);
+    const positions: number[] = [];
+    for (const cid of chosen) {
+      const pos = this.position.get(cid);
+      if (pos !== undefined) positions.push(pos);
+    }
+    return positions;
+  }
+
+  /**
+   * Prefetch uncached top-K candidate slices for an entire frame in one coalesced parallel batch,
+   * eliminating per-face HTTP Range RTT serialization on multi-card tables.
+   */
+  async prefetchCandidates(
+    items: ReadonlyArray<{
+      ranked: ReadonlyArray<{ cardId: string; cosine: number }>;
+      visibilityMask?: Float32Array | Uint8Array | null;
+    }>,
+  ): Promise<void> {
+    if (!this.store.ensurePositions || items.length === 0) return;
+    const positions = new Set<number>();
+    for (const item of items) {
+      for (const pos of this.candidatePositions(item.ranked, item.visibilityMask ?? null)) {
+        positions.add(pos);
+      }
+    }
+    if (positions.size > 0) await this.store.ensurePositions([...positions]);
+  }
+
   /**
    * Async variant of `verifyFeatures` that prefetches any uncached top-K candidate slices from a
    * lazy `SpatialCardStore` (e.g., `LazyRangeSpatialIndex`) before scoring. No extra work for an
@@ -260,16 +297,8 @@ export class SpatialStage {
     visibilityMask?: Float32Array | Uint8Array | null,
   ): Promise<StageResult> {
     const mask = visibilityMask ?? null;
-    if (this.store.ensurePositions && this.hasAnyVisible(mask)) {
-      const seen = new Map<string, number>();
-      for (const { cardId, cosine } of ranked) if (!seen.has(cardId)) seen.set(cardId, cosine);
-      const limit = mask !== null ? Math.max(this.config.embeddingTopK, this.config.maskedEmbeddingTopK ?? 20) : this.config.embeddingTopK;
-      const chosen = [...seen.keys()].sort((a, b) => seen.get(b)! - seen.get(a)!).slice(0, limit);
-      const positions: number[] = [];
-      for (const cid of chosen) {
-        const pos = this.position.get(cid);
-        if (pos !== undefined) positions.push(pos);
-      }
+    if (this.store.ensurePositions) {
+      const positions = this.candidatePositions(ranked, mask);
       if (positions.length > 0) await this.store.ensurePositions(positions);
     }
     return this.verifyFeatures(spatialChw, ranked, offset, srcGridH, srcGridW, visibilityMask);

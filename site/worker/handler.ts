@@ -33,8 +33,8 @@ export const REDIRECT_HOSTS: ReadonlySet<string> = new Set([
 
 const CHUNK_MANIFEST_PATH = "/_chunks/manifest.json";
 
-const ONE_PIECE_HF_FOLDER =
-  "https://huggingface.co/ryangdev/kenbunshoku-onepiece/resolve/5526f531863381745780f4377f1cae767077ca77/";
+const DEMO_V020_HF_FOLDER =
+  "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/12628bdd2afaabbb43f75ffc53c80ad9a2af3928/";
 
 /** Return the canonical 301 Location URL if `url` hits a secondary alias hostname, else `null`. */
 export function redirectTarget(url: URL): string | null {
@@ -50,7 +50,7 @@ export function cspForPath(pathname: string): string {
       "default-src 'none'",
       "script-src 'self' 'wasm-unsafe-eval'",
       "worker-src 'self' blob:",
-      `connect-src 'self' ${ONE_PIECE_HF_FOLDER} https://*.hf.co`,
+      `connect-src 'self' ${DEMO_V020_HF_FOLDER} https://*.hf.co`,
       "img-src 'self' blob: data:",
       "media-src 'self' blob:",
       "style-src 'self'",

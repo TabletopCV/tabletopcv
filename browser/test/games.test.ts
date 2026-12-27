@@ -15,11 +15,13 @@ import * as pages from "../scripts/pages.mjs";
 import { artPath, artUrls, GAMES_META, gameArtUrls, hostedRelease, latestRequest, parseGames, RELEASE_META } from "../demo/page.js";
 import { aboutSize, demoView, gameSource, modelOf } from "../demo/view.js";
 
-const { buildPages, copyToy, gameNames, gamesPolicy, hostedPage, HOSTED_GAMES, ONE_PIECE_PAGE, pickerGames, REPOSITORY_URL, siteFiles, TOY_SITE } = pages;
+const { buildPages, copyToy, DEMO_V020_PAGE, DEMO_V020_REVISION, gameNames, gamesPolicy, hostedPage, HOSTED_GAMES, ONE_PIECE_PAGE, pickerGames, REPOSITORY_URL, siteFiles, TOY_SITE } = pages;
 const read = (name: string): string => readFileSync(fileURLToPath(new URL(`../${name}`, import.meta.url)), "utf-8");
 
-const ONE_PIECE_RELEASE = "https://huggingface.co/ryangdev/kenbunshoku-onepiece/resolve/5526f531863381745780f4377f1cae767077ca77/release.json";
-const ONE_PIECE_FOLDER = "https://huggingface.co/ryangdev/kenbunshoku-onepiece/resolve/5526f531863381745780f4377f1cae767077ca77/";
+const DEMO_V020_FOLDER = `${DEMO_V020_PAGE}/resolve/${DEMO_V020_REVISION}/`;
+const ONE_PIECE_RELEASE = `${DEMO_V020_FOLDER}onepiece-release.json`;
+const ONE_PIECE_SPATIAL = `${DEMO_V020_FOLDER}onepiece-spatial.json`;
+const ONE_PIECE_FOLDER = DEMO_V020_FOLDER;
 const PAGE = "https://example.github.io/project/";
 
 /** The content of a meta element as a browser reads it: the build's escapes undone. */
@@ -36,12 +38,12 @@ const docWith = (metas: Record<string, string>) => ({
 }) as unknown as Pick<Document, "querySelector">;
 
 describe("the games a hosted build can offer", () => {
-  it("are the toy game, the One Piece Card Game and the visitor's own, and --games names them in the picker's order", () => {
-    expect(Object.keys(HOSTED_GAMES)).toEqual(["toy", "one-piece", "local"]);
+  it("are the toy game, Riftbound, One Piece, Yu-Gi-Oh! and the visitor's own, and --games names them in the picker's order", () => {
+    expect(Object.keys(HOSTED_GAMES)).toEqual(["toy", "riftbound", "one-piece", "yugioh", "local"]);
     expect(gameNames("toy,one-piece")).toEqual({ games: ["toy", "one-piece"] });
     expect(gameNames(" one-piece , toy ")).toEqual({ games: ["one-piece", "toy"] });
-    expect(gameNames("").problem).toBe("--games names no game: give one or more of toy, one-piece, local, separated by commas");
-    expect(gameNames("toy,chess").problem).toBe("--games toy,chess: chess is not a game this build knows (toy, one-piece, local)");
+    expect(gameNames("").problem).toBe("--games names no game: give one or more of toy, riftbound, one-piece, yugioh, local, separated by commas");
+    expect(gameNames("toy,chess").problem).toBe("--games toy,chess: chess is not a game this build knows (toy, riftbound, one-piece, yugioh, local)");
     expect(gameNames("toy,toy").problem).toBe("--games toy,toy: a game is named twice");
     expect(gameNames("constructor").problem).toContain("constructor is not a game this build knows");
   });
@@ -65,25 +67,36 @@ describe("the games a hosted build can offer", () => {
     expect(TOY_SITE).toBe("games/toy/");
   });
 
-  it("give the One Piece Card Game its release on Hugging Face, names only, with its credit", () => {
+  it("give the One Piece Card Game its v0.20.0 release on Hugging Face, names only on custom files, with its credit", () => {
     const [onePiece] = pickerGames(["one-piece"]);
     expect(onePiece).toEqual({
       id: "one-piece",
       label: "Kenbunshoku (One Piece Card Game)",
+      shortLabel: "One Piece",
       models: "the One Piece models",
       release: ONE_PIECE_RELEASE,
+      spatial: ONE_PIECE_SPATIAL,
       images: null,
       examples: [],
       notes: [expect.stringContaining("Names only"), "Unofficial fan project, not affiliated with Bandai."],
-      credit: { text: "Models: Kenbunshoku One Piece lightweight ~10 MB release B2.1 (Apache-2.0)", href: ONE_PIECE_PAGE },
+      credit: { text: "Models: TabletopCV v0.20.0 universal + One Piece names-only bank (Apache-2.0)", href: ONE_PIECE_PAGE },
     });
-    expect(ONE_PIECE_PAGE).toBe("https://huggingface.co/ryangdev/kenbunshoku-onepiece");
+    expect(ONE_PIECE_PAGE).toBe("https://huggingface.co/ryangdev/tabletopcv-demo-v020");
 
-    const [withSample] = pickerGames(["one-piece"], { sampleOnePiece: "sample-onepiece.webp" });
+    const [withSample] = pickerGames(["one-piece"], {
+      samples: {
+        "one-piece": {
+          path: "sample-onepiece.webp",
+          thumbs: { "OP14-060_p1": "/media/games/onepiece/thumbs/OP14-060_p1.webp" },
+        },
+      },
+    });
     expect(withSample?.examples).toEqual([{ label: "Sample One Piece match frame", path: "sample-onepiece.webp", autoLoad: true }]);
+    expect(withSample?.sampleThumbs).toEqual({ "OP14-060_p1": "/media/games/onepiece/thumbs/OP14-060_p1.webp" });
     expect(gamesPolicy([withSample!])).toContain("; img-src 'self' blob: data:; ");
     expect(parseGames(JSON.stringify([withSample]), PAGE)).toEqual([withSample]);
     expect(parseGames(JSON.stringify([{ ...withSample, examples: [{ label: "Bad", path: "sample-onepiece.webp", autoLoad: false }] }]), PAGE)).toEqual([]);
+    expect(parseGames(JSON.stringify([{ ...withSample, sampleThumbs: { "OP14-060_p1": "https://evil.example/a.webp" } }]), PAGE)).toEqual([]);
   });
 
   it("give the visitor's own game no release address, no images and no examples: its files are chosen on this computer", () => {
@@ -354,7 +367,7 @@ describe("the built site with a game picker", () => {
   it("refers to no origin but the One Piece release's, Hugging Face's storage and two links", () => {
     const html = readFileSync(join(out, "index.html"), "utf-8");
     expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${gamesPolicy(pickerGames(["toy", "one-piece"]))}">`);
-    expect(addresses(html)).toEqual([ONE_PIECE_FOLDER, ONE_PIECE_RELEASE, ONE_PIECE_PAGE, REPOSITORY_URL, "https://*.hf.co"].sort());
+    expect(addresses(html)).toEqual([ONE_PIECE_FOLDER, ONE_PIECE_RELEASE, ONE_PIECE_SPATIAL, ONE_PIECE_PAGE, REPOSITORY_URL, "https://*.hf.co"].sort());
   });
 
   it("with the visitor's own game too, carries the same policy, the same files and no other address", () => {
@@ -362,7 +375,7 @@ describe("the built site with a game picker", () => {
     const policy = (page: string) => /<meta http-equiv="Content-Security-Policy" content="([^"]*)">/.exec(page)?.[1];
     expect(policy(html)).toBe(policy(readFileSync(join(out, "index.html"), "utf-8")));
     expect(policy(html)).toContain(`; connect-src 'self' ${ONE_PIECE_FOLDER} https://*.hf.co; `);
-    expect(addresses(html)).toEqual([ONE_PIECE_FOLDER, ONE_PIECE_RELEASE, ONE_PIECE_PAGE, REPOSITORY_URL, "https://*.hf.co"].sort());
+    expect(addresses(html)).toEqual([ONE_PIECE_FOLDER, ONE_PIECE_RELEASE, ONE_PIECE_SPATIAL, ONE_PIECE_PAGE, REPOSITORY_URL, "https://*.hf.co"].sort());
     expect(JSON.parse(metaContent(html, GAMES_META) ?? "").map((game: { id: string }) => game.id)).toEqual(["toy", "one-piece", "local"]);
     expect(siteFiles(withLocal)).toEqual(siteFiles(out));
     // The scripts are the same build: the choice is data, and the page has the folder buttons already.
