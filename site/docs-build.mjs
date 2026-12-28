@@ -32,6 +32,7 @@ export const DOCS_NAV = [
     blurb: "Build portable Game Pack v1 manifests, Chrome extensions, and @tabletopcv/core apps.",
     items: [
       { slug: "pack-spec", title: "Game Pack v1 Spec" },
+      { slug: "serve", title: "Local HTTP API" },
       { slug: "extension", title: "Browser Extension" },
       { slug: "extension-session", title: "Extension Session" },
       { slug: "stability", title: "SDK Stability" },

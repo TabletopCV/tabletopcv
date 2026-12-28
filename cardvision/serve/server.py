@@ -279,9 +279,19 @@ def _parse_int(raw: Any, name: str, *, default: int, min_val: int, max_val: int 
 def _safe_video_suffix(filename: Any, media_type: str) -> str:
     if isinstance(filename, str) and filename.strip():
         suffix = Path(filename.strip()).suffix.lower()
-        if suffix in VIDEO_SUFFIXES:
-            return suffix
-    return VIDEO_CONTENT_TYPE_SUFFIXES.get(media_type, ".mp4")
+        for allowed in (".mp4", ".webm", ".mov", ".mkv", ".avi"):
+            if suffix == allowed:
+                return allowed
+    for content_type, allowed in (
+        ("video/mp4", ".mp4"),
+        ("video/webm", ".webm"),
+        ("video/quicktime", ".mov"),
+        ("video/x-matroska", ".mkv"),
+        ("video/x-msvideo", ".avi"),
+    ):
+        if media_type == content_type:
+            return allowed
+    return ".mp4"
 
 
 class ServeApp:
