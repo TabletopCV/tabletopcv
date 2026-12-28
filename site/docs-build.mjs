@@ -283,7 +283,7 @@ export function renderMermaidClean(renderMermaidSVG, source, diagramIndex) {
 function readToolkitVersion(repoRoot) {
   const pyproject = readFileSync(join(repoRoot, "pyproject.toml"), "utf-8");
   const m = pyproject.match(/^version = "([^"]+)"$/m);
-  return m ? m[1] : "0.22.0";
+  return m ? m[1] : "0.23.0";
 }
 
 function svgIcon(inner, viewBox = "0 0 24 24", extra = 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"') {

@@ -9,6 +9,50 @@ break the public surface; this file names each break and how to migrate.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-28
+
+Adds the zero-extra-dependency local HTTP & OpenAPI 3.1 server (`tabletopcv serve` + `Dockerfile`),
+optional top-level `externalIds` across catalogs, importers (Scryfall, YGOProDeck, CSV), and
+Python/TypeScript Pack v1 validators, browser-side `CVBANK` v1 writing and lazy Pack v1 `.zip`
+packaging in `@tabletopcv/core`, native JSPI ONNX Runtime builds (`--runtime jspi`), `--spatial`
+calibration, Hugging Face echoed-Origin CORS and `*.hf.co` redirect consent hardening across CLI,
+browser, and Chrome Mode A, and the <https://tabletop.cv/studio/> client-side WebGPU studio +
+1-click `/packs/` Community Packs directory. Pinned universal `v0.20.0` weights remain unchanged.
+
+**Changes that may need action:** None. This is an additive minor release; existing catalogs,
+Game Packs, and `v0.20.0` weights remain fully compatible.
+
+### Added
+
+- **Local HTTP & OpenAPI 3.1 server (`tabletopcv serve`, `cardvision/serve/`, `Dockerfile`, `docs/serve.md`):**
+  - Added a zero-extra-dependency stdlib `ThreadingHTTPServer` subcommand (`tabletopcv serve`) exposing `GET /v1/health`, `GET /v1/games`, `GET /openapi.json`, `POST /v1/recognize` (JSON base64 or raw JPEG/PNG/WebP with optional `deckPrior` and `topK`), and `POST /v1/timeline` (video upload returning debounced card appearances and YouTube chapter timestamps). Supports multi-game `--pack` and `--release` slots sharing `--weights` ONNX sessions, default `127.0.0.1:8787` binding, strict HTTP/1.1 framing and payload caps (`32 MiB` image / `128 MiB` video / `64 MP` image pixels), optional `--cors-origin`, and a non-root `Dockerfile`.
+- **Optional `externalIds` across catalogs, importers, and Pack v1 (`cardvision/core/catalog.py`, `cardvision/import_catalog/`, `cardvision/pack/schema.py`, `browser/src/release.ts`, `browser/src/pack.ts`):**
+  - Added optional top-level `externalIds` (`dict[str, str]`, up to 16 keys, ASCII key validation blocking JS prototype keys, control/bidi and Pack v1 XSS checks) across Python and TypeScript with 100% parity, backwards-compatible with existing catalogs.
+  - Added automatic `externalIds` extraction in `tabletopcv import-catalog` for Scryfall JSON (`scryfallId`, `oracleId`, `tcgplayerId`, `cardmarketId`, `mtgoId`, `arenaId`), YGOProDeck JSON (`ygoprodeckId`), CSV/TSV columns (`scryfall_id`, `tcgplayer_id`, `ygoprodeck_id`, `decklog_id`, `external_id_<key>`), and JSON objects, with `externalIds` passed through in `POST /v1/recognize` and `POST /v1/timeline`.
+- **Browser-side bank writer & Pack v1 `.zip` builder (`@tabletopcv/core` `browser/src/bank-writer.ts`):**
+  - Exported `encodeBankBinary` (bit-compatible `CVBANK` v1 writer with exact IEEE 754 binary16 rounding), deterministic zero-dependency STORE-only `buildZipBytes`, and lazy batch-streaming `buildBrowserPack` reusing `Embedder` (`universal_dinov2_s_spatial.onnx`, `dim=256`, `1.0` cosine parity against Python `onnxruntime`).
+- **TabletopCV Studio (`https://tabletop.cv/studio/`) and 1-click Community Packs directory (`https://tabletop.cv/packs/`):**
+  - Launched client-side WebGPU/WASM TabletopCV Studio with **Analyze** mode (drag-and-drop photo/MP4, `Cmd+V` screenshot paste, live webcam via `/studio/`-scoped `Permissions-Policy: camera=(self)`, rotated 4-corner hover quads, live `CardAppearanceScanner` timeline, Copy YouTube Chapters, formula-safe CSV export) and **Build a Game Pack** mode (drop a folder of card images with optional CSV/Scryfall mapping to build, test, and download a verified Pack v1 `.zip` locally without a terminal).
+  - Added 1-click Community Packs cards on `/packs/` for Toy Card Game, Riftbound, One Piece, and Yu-Gi-Oh! pinned to immutable Hugging Face `namesOnly` Pack v1 manifests (`externally_connectable` handoff with clipboard fallback), plus native `/docs/` compilation with search and CSP-pure Mermaid lightboxes, `/privacy/`, a `v0.20.0` 3-game `/demo/` switcher with warm worker caching, and Scryframe + Discord links.
+- **Native JSPI ONNX Runtime build (`browser/scripts/build.mjs` `--runtime jspi`, `--also-wasm`) and `--spatial` calibration (`cardvision/calibrate/`):**
+  - Added `--runtime jspi` (`ort-wasm-simd-threaded.jspi.{mjs,wasm}`) and `--also-wasm` vendoring in the browser build, and added `--spatial` stage support to `tabletopcv calibrate`.
+- **Real-weights verification & Push Host v2 parity (`browser/`, `extension/`):**
+  - Added Push Host v2 hover-spec parity (`status()`, `playing-names-each` E2E check), real-weights verification harnesses (`verify:real`), and asymmetric TCG Toy Game card faces for universal detector parity.
+
+### Changed
+
+- **Chrome Mode A (`extension/`) zero-CLI pack discovery UX (`popup.ts`, `manager.ts`, `docs/cws-reviewer-notes.md`):**
+  - Popup leads with **Browse Game Packs** (`https://tabletop.cv/packs/`) when zero user packs are installed and with the active-tab pack picker once 1+ user packs are installed. Pack Manager adds top **Browse Community Packs** and **Build a Pack in Browser (No CLI)** actions, positions the Consent Card above the fold, and keeps **Test on Toy Table** cleanly accessible in the header.
+
+### Fixed
+
+- **Hugging Face CORS & redirect verification across CLI, browser, and extension (`cardvision/pack/verify.py`, `browser/src/pack.ts`, `extension/` `pack-verify.ts` & `manager.ts`):**
+  - `tabletopcv pack verify` now sends a synthetic probe `Origin` header and accepts `Access-Control-Allow-Origin: *` or an exact echo of the probe origin (supporting Hugging Face git-tracked JSON files while rejecting closed origins), adds `--fetch-remote` for staged remote manifests, and checks symlinks and byte caps before resolving local manifests.
+  - `fetchVerifiedPackBytes` accepts Fetch-spec filtered CORS responses and echoed caller origins on `resp.type === "cors"` fetches.
+  - Mode A extension discloses `*.hf.co` file CDN redirects upfront when `https://huggingface.co` is approved, scopes `*.hf.co` coverage strictly to redirects originating from `https://huggingface.co`, drops removed origins cleanly when confirming an update Consent Card, and disables Cancel during in-flight downloads.
+- **Browser hover quad & spatial range fixes (`browser/src/`):**
+  - Snapped near-upright quad outlines cleanly, marked stale reading holds as provisional, fixed rotated hover quad hit-testing, and handled extension-scheme sliced HTTP 200 responses in `LazyRangeSpatialIndex`.
+
 ## [0.22.0] - 2026-12-26
 
 Introduces the portable **Game Pack v1** (`tabletopcv-pack.json`) format, CLI (`pack build` /
@@ -2630,7 +2674,8 @@ Initial public release.
 - The browser runtime, the labeling tool and a hosted demo.
 - Apache-2.0 code and weights, CC BY 4.0 labels.
 
-[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/ryangswe/tabletopcv/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/ryangswe/tabletopcv/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.19.0...v0.20.0
