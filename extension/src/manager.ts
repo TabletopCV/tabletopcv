@@ -3,25 +3,29 @@
 //
 // Strictly uses `document.createElement` + `textContent` (zero `innerHTML`).
 // Handles:
+//   - Zero-CLI pack discovery (tabletop.cv/packs directory + tabletop.cv/studio browser builder)
 //   - Load local folder (`<input type="file" webkitdirectory>`, safely in a full persistent tab)
 //   - Add pack by HTTPS URL (manual paste OR `manager.html?install=<url>` from https://tabletop.cv/*)
 //   - Consent Card before downloading remote binaries or committing local/updated packs
-//   - Re-prompting Consent Card when an update changes any origin or Twitch matcher
+//   - Graceful Hugging Face 302 -> *.hf.co file CDN redirect handling & re-prompting on unexpected origins
 //   - Atomic IndexedDB staging-then-swap updates (corrupt updates keep prior generation intact)
 //   - Storage usage display, enable/disable toggle, and Remove button
 
 import { PACK_LIMITS, type PackBankEntry, type PackIssue, type PackManifestV1, selectPackBank, validatePackManifest } from "@tabletopcv/pack";
 
-import { MODE_A_PARSE_CEILINGS, SUPPORTED_MODEL_PROFILE } from "./constants.js";
+import { COMMUNITY_PACKS_URL, MODE_A_PARSE_CEILINGS, PACK_STUDIO_URL, SUPPORTED_MODEL_PROFILE } from "./constants.js";
 import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry } from "./db.js";
 import {
   buildConsentSummary,
   type ConsentDiff,
   type ConsentSummary,
-  diffConsent,
+  diffPreflightConsent,
   downloadRemotePackAssets,
+  evaluateRemoteRedirectConsent,
+  formatConsentOrigins,
   getLocalAssetBlob,
   preflightRemotePack,
+  resolveInstallApprovedOrigins,
   resolveLocalPackFiles,
   safeHomepageHref,
   sha256Hex,
@@ -58,6 +62,14 @@ function makeEl<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+function openExternalTab(url: string): void {
+  if (typeof chrome !== "undefined" && chrome.tabs?.create) {
+    void chrome.tabs.create({ url, active: true });
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 interface PendingConsent {
   readonly summary: ConsentSummary;
   readonly diff: ConsentDiff | null;
@@ -69,6 +81,8 @@ const urlInput = byId<HTMLInputElement>("pack-url-input");
 const inspectUrlBtn = byId<HTMLButtonElement>("inspect-url-btn");
 const folderInput = byId<HTMLInputElement>("local-folder-input");
 const toyBtn = byId<HTMLButtonElement>("open-toy-btn");
+const browsePacksBtn = byId<HTMLButtonElement>("browse-packs-btn");
+const openStudioBtn = byId<HTMLButtonElement>("open-studio-btn");
 const statusBanner = byId<HTMLElement>("status-banner");
 const storageSummaryEl = byId<HTMLElement>("storage-summary");
 const consentCard = byId<HTMLElement>("consent-card");
@@ -96,6 +110,7 @@ function setBusy(next: boolean): void {
   inspectUrlBtn.disabled = next;
   folderInput.disabled = next;
   consentConfirmBtn.disabled = next;
+  consentCancelBtn.disabled = next;
 }
 
 function hideConsent(): void {
@@ -128,7 +143,7 @@ function showConsent(pending: PendingConsent): void {
   addRow("Declared Size", `${formatBytes(s.declaredTotalBytes)}${s.hasSpatial ? " (includes spatial index)" : ""}`);
   addRow("License", s.license);
   addRow("Art Mode", "namesOnly (no remote card images in v0.1)");
-  addRow("Origins", s.origins.length > 0 ? s.origins.join(", ") : "None (local folder — zero network requests)");
+  addRow("Origins", formatConsentOrigins(s.origins));
   addRow(
     "Twitch Matchers",
     s.twitchCategories.length > 0 ? s.twitchCategories.join(", ") : "None (manual activation only)",
@@ -274,11 +289,59 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
     }
 
     const diff = existing
-      ? diffConsent(
+      ? diffPreflightConsent(
           { origins: existing.consentedOrigins, twitchCategories: existing.consentedMatchers },
           { origins: pre.consent.origins, twitchCategories: pre.consent.twitchCategories },
         )
       : null;
+
+    const finalizeRemoteAssets = async (
+      finalApprovedOrigins: readonly string[],
+      assets: { catalogBytes: Uint8Array; bankBytes: Uint8Array; spatialBytes: Uint8Array | null },
+    ): Promise<void> => {
+      setBusy(true);
+      try {
+        setStatus("info", "Validating binary bank & spatial headers in isolated worker...");
+        const parsed = await parsePackInIsolatedWorker({
+          expectedMode: "remote",
+          manifestBytes: pre.manifestBytes,
+          catalogBytes: assets.catalogBytes,
+          bankBytes: assets.bankBytes,
+          spatialBytes: assets.spatialBytes,
+        });
+        if (!parsed.ok) {
+          setStatus("error", `Pack failed isolated validation (existing pack unchanged): ${formatIssues(parsed.issues)}`);
+          return;
+        }
+
+        const dbCommit = await openPackDb();
+        try {
+          const rec = await stageAndCommitValidatedPack(dbCommit, {
+            packKey: pre.packKey,
+            source: "remote",
+            canonicalUrl: pre.canonicalUrl,
+            manifest: parsed.manifest,
+            bank: parsed.bank,
+            cardCount: parsed.cardCount,
+            consentedOrigins: finalApprovedOrigins,
+            consentedMatchers: pre.consent.twitchCategories,
+            manifestBytes: pre.manifestBytes,
+            catalogBytes: assets.catalogBytes,
+            bankBytes: assets.bankBytes,
+            spatialBytes: assets.spatialBytes,
+          });
+          hideConsent();
+          setStatus("ok", `${existing ? "Updated" : "Installed"} "${rec.displayName}" (${rec.cardCount} cards, ${formatBytes(rec.totalBytes)}).`);
+        } finally {
+          dbCommit.close();
+        }
+        await renderAll();
+      } catch (err) {
+        setStatus("error", `Install failed (existing pack unchanged): ${String(err)}`);
+      } finally {
+        setBusy(false);
+      }
+    };
 
     const executeRemoteInstall = async (approvedOrigins: readonly string[]): Promise<void> => {
       setBusy(true);
@@ -292,79 +355,49 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
           return;
         }
 
-        // If an HTTPS redirect resolved to a new origin not yet approved on the Consent Card, re-prompt!
-        const redirectDiff = diffConsent(
-          { origins: approvedOrigins, twitchCategories: pre.consent.twitchCategories },
-          { origins: [...new Set([...approvedOrigins, ...dl.assets.finalOrigins])], twitchCategories: pre.consent.twitchCategories },
-        );
-        if (redirectDiff.addedOrigins.length > 0) {
-          const updatedOrigins = [...new Set([...approvedOrigins, ...dl.assets.finalOrigins])].sort();
-          const updatedSummary: ConsentSummary = { ...pre.consent, origins: updatedOrigins };
-          setStatus("info", "Redirect resolved to an additional HTTPS origin — please approve before saving.");
+        // Disclosed Hugging Face *.hf.co file CDN redirects from huggingface.co assets proceed
+        // seamlessly once huggingface.co is approved; redirects from other assets or to unrelated
+        // origins pause for explicit Consent Card approval.
+        const redirectCheck = evaluateRemoteRedirectConsent(approvedOrigins, dl.assets.assetRedirects);
+        if (redirectCheck.needsReconsent) {
+          const updatedSummary: ConsentSummary = { ...pre.consent, origins: redirectCheck.mergedOrigins };
+          setStatus("info", "Redirect resolved to an additional HTTPS origin. Approve below before saving.");
           showConsent({
             summary: updatedSummary,
-            diff: redirectDiff,
+            diff: redirectCheck.diff,
             isUpdate: existing !== null,
             onConfirm: async () => {
-              await finalizeRemoteAssets(updatedOrigins, dl.assets);
+              await finalizeRemoteAssets(redirectCheck.mergedOrigins, dl.assets);
             },
           });
           return;
         }
 
-        await finalizeRemoteAssets(approvedOrigins, dl.assets);
+        await finalizeRemoteAssets(redirectCheck.mergedOrigins, dl.assets);
+      } catch (err) {
+        setStatus("error", `Download failed (existing pack unchanged): ${String(err)}`);
       } finally {
         setBusy(false);
       }
     };
 
-    const finalizeRemoteAssets = async (
-      finalApprovedOrigins: readonly string[],
-      assets: { catalogBytes: Uint8Array; bankBytes: Uint8Array; spatialBytes: Uint8Array | null },
-    ): Promise<void> => {
-      setStatus("info", "Validating binary bank & spatial headers in isolated worker...");
-      const parsed = await parsePackInIsolatedWorker({
-        expectedMode: "remote",
-        manifestBytes: pre.manifestBytes,
-        catalogBytes: assets.catalogBytes,
-        bankBytes: assets.bankBytes,
-        spatialBytes: assets.spatialBytes,
-      });
-      if (!parsed.ok) {
-        setStatus("error", `Pack failed isolated validation (existing pack unchanged): ${formatIssues(parsed.issues)}`);
-        return;
-      }
-
-      const dbCommit = await openPackDb();
-      try {
-        const rec = await stageAndCommitValidatedPack(dbCommit, {
-          packKey: pre.packKey,
-          source: "remote",
-          canonicalUrl: pre.canonicalUrl,
-          manifest: parsed.manifest,
-          bank: parsed.bank,
-          cardCount: parsed.cardCount,
-          consentedOrigins: finalApprovedOrigins,
-          consentedMatchers: pre.consent.twitchCategories,
-          manifestBytes: pre.manifestBytes,
-          catalogBytes: assets.catalogBytes,
-          bankBytes: assets.bankBytes,
-          spatialBytes: assets.spatialBytes,
-        });
-        hideConsent();
-        setStatus("ok", `${existing ? "Updated" : "Installed"} "${rec.displayName}" (${rec.cardCount} cards, ${formatBytes(rec.totalBytes)}).`);
-      } finally {
-        dbCommit.close();
-      }
-      await renderAll();
-    };
-
-    // On an existing remote pack update where NO origin or matcher changed, we still allow the user
-    // to confirm once, or if invoked via the Update button with zero origin/matcher changes proceed cleanly.
+    // On an existing remote pack update with zero origin/matcher changes, preserve valid
+    // previously consented companion CDN origins and proceed without a redundant prompt.
     if (existingForUpdate && diff && !diff.changed) {
-      await executeRemoteInstall(pre.consent.origins);
+      const carriedOrigins = resolveInstallApprovedOrigins({
+        existingOrigins: existingForUpdate.consentedOrigins,
+        preflightOrigins: pre.consent.origins,
+        bypassConsent: true,
+      });
+      await executeRemoteInstall(carriedOrigins);
       return;
     }
+
+    const approvedOrigins = resolveInstallApprovedOrigins({
+      existingOrigins: existing?.consentedOrigins ?? null,
+      preflightOrigins: pre.consent.origins,
+      bypassConsent: false,
+    });
 
     clearStatus();
     showConsent({
@@ -372,7 +405,7 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       diff,
       isUpdate: existing !== null,
       onConfirm: async () => {
-        await executeRemoteInstall(pre.consent.origins);
+        await executeRemoteInstall(approvedOrigins);
       },
     });
   } finally {
@@ -386,7 +419,6 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
   setBusy(true);
   setStatus("info", "Reading selected local pack folder...");
   try {
-    // Map files by their relative path beneath the chosen root folder.
     const fileMap = new Map<string, Blob>();
     let totalPickedBytes = 0;
     for (let i = 0; i < files.length; i += 1) {
@@ -634,7 +666,6 @@ async function renderAll(): Promise<void> {
 
   clearEl(packListEl);
 
-  // Always show built-in Toy Game card first.
   const toyCard = makeEl("article", { className: "pack-card pack-card-builtin" });
   const toyTop = makeEl("div", { className: "pack-card-top" });
   const toyTitleWrap = makeEl("div");
@@ -644,7 +675,7 @@ async function renderAll(): Promise<void> {
   toyTop.appendChild(makeEl("span", { className: "pill pill-builtin", text: "Built-in" }));
   toyCard.appendChild(toyTop);
   const toyActions = makeEl("div", { className: "pack-actions" });
-  const openToy = makeEl("button", { className: "btn btn-primary", text: "Test on Toy Table" });
+  const openToy = makeEl("button", { className: "btn btn-secondary", text: "Test on Toy Table" });
   openToy.type = "button";
   openToy.addEventListener("click", () => {
     void chrome.runtime.sendMessage({ type: "open-toy-table" });
@@ -657,7 +688,7 @@ async function renderAll(): Promise<void> {
     packListEl.appendChild(
       makeEl("p", {
         className: "empty-note",
-        text: "No external packs installed yet. Paste an HTTPS pack URL above, browse tabletop.cv/packs, or load a local folder.",
+        text: "No external packs installed yet. Browse community packs above, build one in the browser, or load a local folder.",
       }),
     );
     return;
@@ -685,6 +716,14 @@ folderInput.addEventListener("change", () => {
   }
 });
 
+browsePacksBtn.addEventListener("click", () => {
+  openExternalTab(COMMUNITY_PACKS_URL);
+});
+
+openStudioBtn.addEventListener("click", () => {
+  openExternalTab(PACK_STUDIO_URL);
+});
+
 toyBtn.addEventListener("click", () => {
   void chrome.runtime.sendMessage({ type: "open-toy-table" });
 });
@@ -696,6 +735,7 @@ consentConfirmBtn.addEventListener("click", () => {
 });
 
 consentCancelBtn.addEventListener("click", () => {
+  if (busy) return;
   hideConsent();
   setStatus("info", "Installation cancelled.");
 });

@@ -33,6 +33,13 @@ from cardvision.pack.schema import (
 
 MAX_HTTPS_REDIRECTS = 5
 _STREAM_CHUNK_BYTES = 64 * 1024
+CORS_PROBE_ORIGIN = "https://tabletopcv-cors-probe.invalid"
+
+
+def _cors_header_allowed(headers: Mapping[str, str], probe_origin: str = CORS_PROBE_ORIGIN) -> tuple[bool, str]:
+    """Return ``(ok, acao)`` where ``ok`` holds for ``*`` or an echoed probe ``Origin``."""
+    acao = {k.lower(): v for k, v in headers.items()}.get("access-control-allow-origin", "").strip()
+    return (acao == "*" or acao == probe_origin), acao
 
 
 @dataclass(frozen=True)
@@ -151,7 +158,7 @@ def fetch_https_verified(
     forbid_onnx: bool = True,
     timeout: float = 30.0,
 ) -> FetchedResource:
-    """Fetch an HTTPS URL, validating every redirect hop, CORS ``*``, and decoded byte caps."""
+    """Fetch an HTTPS URL, validating redirects, open CORS (``*`` or echoed probe Origin), and decoded caps."""
     err = validate_pack_https_url(url, path=path, forbid_onnx=forbid_onnx)
     if err is not None:
         raise _FetchFailure(err)
@@ -162,13 +169,13 @@ def fetch_https_verified(
     )
     current = url
     for hop in range(MAX_HTTPS_REDIRECTS + 1):
-        req = urllib.request.Request(
-            current,
-            headers={
-                "User-Agent": "tabletopcv-pack-verify/1",
-                "Accept-Encoding": "gzip, identity",
-            },
-        )
+        req_headers = {
+            "User-Agent": "tabletopcv-pack-verify/1",
+            "Accept-Encoding": "gzip, identity",
+        }
+        if require_cors:
+            req_headers["Origin"] = CORS_PROBE_ORIGIN
+        req = urllib.request.Request(current, headers=req_headers)
         try:
             resp = opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
@@ -199,10 +206,14 @@ def fetch_https_verified(
                 raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"HTTP {status}"))
             headers_lower = {k.lower(): v for k, v in resp.headers.items()}
             if require_cors:
-                acao = headers_lower.get("access-control-allow-origin", "").strip()
-                if acao != "*":
+                cors_ok, acao = _cors_header_allowed(headers_lower, CORS_PROBE_ORIGIN)
+                if not cors_ok:
                     raise _FetchFailure(
-                        PackIssue("CORS_MISSING", path, f"expected Access-Control-Allow-Origin: * (got {acao!r})")
+                        PackIssue(
+                            "CORS_MISSING",
+                            path,
+                            f"expected Access-Control-Allow-Origin: * or {CORS_PROBE_ORIGIN!r} (got {acao!r})",
+                        )
                     )
             body = _read_decoded_capped(resp, max_bytes=max_bytes, path=path, expected_bytes=expected_bytes)
             return FetchedResource(
@@ -234,6 +245,69 @@ def _read_local_safe(folder: Path, filename: str, *, max_bytes: int, path: str) 
         return None, [PackIssue("ASSET_MISMATCH", path, f"cannot read {filename!r}: {exc}")]
 
 
+def _read_manifest_file_safe(
+    target: Path,
+    *,
+    mode: str | None,
+) -> tuple[Any | None, Path | None, PackVerifyReport | None]:
+    """Safely read a local ``tabletopcv-pack.json`` before resolving symlinks or allocating large bodies."""
+    def _fail(issue: PackIssue) -> tuple[None, None, PackVerifyReport]:
+        return (
+            None,
+            None,
+            PackVerifyReport(
+                ok=False,
+                target=str(target),
+                mode=mode,
+                pack_id=None,
+                origins=(),
+                checked_profiles=(),
+                issues=(issue,),
+            ),
+        )
+
+    if target.is_symlink():
+        return _fail(PackIssue("PATH_TRAVERSAL", "manifest", "pack target must not be a symlink"))
+    if target.is_dir():
+        manifest_path = target / PACK_MANIFEST_NAME
+        if manifest_path.is_symlink():
+            return _fail(PackIssue("PATH_TRAVERSAL", "manifest", "manifest must not be a symlink"))
+        folder = target.resolve()
+        if manifest_path.exists() and manifest_path.resolve().parent != folder:
+            return _fail(PackIssue("PATH_TRAVERSAL", "manifest", "manifest resolves outside pack folder"))
+    else:
+        manifest_path = target
+        folder = target.resolve().parent
+    if not manifest_path.is_file():
+        return _fail(PackIssue("INVALID_SCHEMA", "manifest", f"manifest file not found: {manifest_path}"))
+    try:
+        st = manifest_path.lstat()
+    except OSError as exc:
+        return _fail(PackIssue("INVALID_SCHEMA", "manifest", f"cannot stat manifest: {exc}"))
+    if st.st_size > PACK_MAX_MANIFEST_BYTES:
+        return _fail(
+            PackIssue(
+                "BYTE_CAP_EXCEEDED",
+                "manifest",
+                f"manifest is {st.st_size} bytes, exceeding cap {PACK_MAX_MANIFEST_BYTES}",
+            )
+        )
+    raw_bytes = manifest_path.read_bytes()
+    if len(raw_bytes) > PACK_MAX_MANIFEST_BYTES:
+        return _fail(
+            PackIssue(
+                "BYTE_CAP_EXCEEDED",
+                "manifest",
+                f"manifest is {len(raw_bytes)} bytes, exceeding cap {PACK_MAX_MANIFEST_BYTES}",
+            )
+        )
+    try:
+        raw_doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _fail(PackIssue("INVALID_SCHEMA", "manifest", f"not valid UTF-8 JSON: {exc}"))
+    return raw_doc, folder, None
+
+
 def verify_local_pack(
     target: Path,
     *,
@@ -244,58 +318,9 @@ def verify_local_pack(
     manifest_only: bool = False,
 ) -> PackVerifyReport:
     """Verify a local pack folder or manifest file on disk with zero network fallback."""
-    resolved = target.resolve()
-    manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
-    folder = manifest_path.parent
-    if not manifest_path.is_file():
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("INVALID_SCHEMA", "manifest", f"manifest file not found: {manifest_path}"),),
-        )
-    if manifest_path.is_symlink():
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("PATH_TRAVERSAL", "manifest", "manifest must not be a symlink"),),
-        )
-    raw_bytes = manifest_path.read_bytes()
-    if len(raw_bytes) > PACK_MAX_MANIFEST_BYTES:
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(
-                PackIssue(
-                    "BYTE_CAP_EXCEEDED",
-                    "manifest",
-                    f"manifest is {len(raw_bytes)} bytes, exceeding cap {PACK_MAX_MANIFEST_BYTES}",
-                ),
-            ),
-        )
-    try:
-        raw_doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("INVALID_SCHEMA", "manifest", f"not valid UTF-8 JSON: {exc}"),),
-        )
+    raw_doc, folder, err_report = _read_manifest_file_safe(target, mode=None)
+    if err_report is not None or folder is None:
+        return err_report  # type: ignore[return-value]
 
     res = validate_pack_manifest(
         raw_doc,
@@ -366,18 +391,12 @@ def verify_local_pack(
     )
 
 
-def verify_remote_pack(
-    manifest_url: str,
+def _make_remote_fetcher(
     *,
-    expected_pack_id: str | None = None,
-    reserved_pack_ids: Iterable[str] | None = None,
-    model_profile: str | None = None,
-    allow_opt_in_art: bool = False,
-    require_cors: bool = True,
-    timeout: float = 30.0,
-    fetcher: FetchFn | None = None,
-) -> PackVerifyReport:
-    """Verify a live HTTPS Pack v1 URL (redirects, CORS ``*``, decoded byte caps, SHA-256, headers)."""
+    require_cors: bool,
+    timeout: float,
+    fetcher: FetchFn | None,
+) -> Callable[[str, int, str, int | None], FetchedResource]:
     def _fetch(url: str, max_bytes: int, path: str, expected_bytes: int | None = None) -> FetchedResource:
         if fetcher is not None:
             err = validate_pack_https_url(url, path=path)
@@ -390,10 +409,14 @@ def verify_remote_pack(
             if res.status != 200:
                 raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"HTTP {res.status}"))
             if require_cors:
-                acao = {k.lower(): v for k, v in res.headers.items()}.get("access-control-allow-origin", "").strip()
-                if acao != "*":
+                cors_ok, acao = _cors_header_allowed(res.headers, CORS_PROBE_ORIGIN)
+                if not cors_ok:
                     raise _FetchFailure(
-                        PackIssue("CORS_MISSING", path, f"expected Access-Control-Allow-Origin: * (got {acao!r})")
+                        PackIssue(
+                            "CORS_MISSING",
+                            path,
+                            f"expected Access-Control-Allow-Origin: * or {CORS_PROBE_ORIGIN!r} (got {acao!r})",
+                        )
                     )
             if len(res.body) > max_bytes:
                 raise _FetchFailure(PackIssue("BYTE_CAP_EXCEEDED", path, f"{len(res.body)} bytes exceeds hard cap {max_bytes}"))
@@ -407,8 +430,128 @@ def verify_remote_pack(
             timeout=timeout,
         )
 
+    return _fetch
+
+
+def _verify_remote_doc(
+    raw_doc: Any,
+    *,
+    target: str,
+    fetch: Callable[[str, int, str, int | None], FetchedResource],
+    expected_pack_id: str | None = None,
+    reserved_pack_ids: Iterable[str] | None = None,
+    model_profile: str | None = None,
+    allow_opt_in_art: bool = False,
+) -> PackVerifyReport:
+    val = validate_pack_manifest(
+        raw_doc,
+        expected_pack_id=expected_pack_id,
+        reserved_pack_ids=reserved_pack_ids,
+        expected_mode="remote",
+        model_profile=model_profile,
+        allow_opt_in_art=allow_opt_in_art,
+    )
+    if not val.ok or val.manifest is None:
+        return PackVerifyReport(
+            ok=False,
+            target=target,
+            mode=val.mode,
+            pack_id=raw_doc.get("packId") if isinstance(raw_doc, Mapping) and isinstance(raw_doc.get("packId"), str) else None,
+            origins=pack_origins(raw_doc) if isinstance(raw_doc, Mapping) else (),
+            checked_profiles=(),
+            issues=val.issues,
+        )
+
+    manifest = val.manifest
+    origins = pack_origins(manifest)
+    issues: list[PackIssue] = []
+
+    cat_ref = manifest["catalog"]
+    card_ids: list[str] | None = None
     try:
-        manifest_res = _fetch(manifest_url, PACK_MAX_MANIFEST_BYTES, "manifest")
+        cat_res = fetch(cat_ref["url"], PACK_MAX_CATALOG_BYTES, "catalog", int(cat_ref["bytes"]))
+        cat_issues, card_ids = validate_pack_catalog(cat_res.body, cat_ref)
+        issues.extend(cat_issues)
+    except _FetchFailure as fail:
+        issues.append(fail.issue)
+
+    banks_to_check = [select_pack_bank(manifest, model_profile)] if model_profile is not None else list(manifest["banks"])
+    checked_profiles: list[str] = []
+    for bank_ref in banks_to_check:
+        profile = bank_ref["modelProfile"]
+        checked_profiles.append(profile)
+        try:
+            bank_res = fetch(bank_ref["url"], PACK_MAX_BANK_BYTES, f"banks[{profile}]", int(bank_ref["bytes"]))
+            issues.extend(validate_pack_bank_bytes(bank_res.body, bank_ref, catalog_card_ids=card_ids))
+        except _FetchFailure as fail:
+            issues.append(fail.issue)
+
+        if "spatialUrl" in bank_ref:
+            try:
+                sp_res = fetch(
+                    bank_ref["spatialUrl"],
+                    PACK_MAX_SPATIAL_BYTES,
+                    f"banks[{profile}].spatial",
+                    int(bank_ref["spatialBytes"]),
+                )
+                issues.extend(validate_pack_spatial_bytes(sp_res.body, bank_ref))
+            except _FetchFailure as fail:
+                issues.append(fail.issue)
+
+    return PackVerifyReport(
+        ok=len(issues) == 0,
+        target=target,
+        mode="remote",
+        pack_id=manifest["packId"],
+        origins=origins,
+        checked_profiles=tuple(checked_profiles),
+        issues=tuple(issues),
+    )
+
+
+def verify_staged_remote_pack(
+    target: Path,
+    *,
+    expected_pack_id: str | None = None,
+    reserved_pack_ids: Iterable[str] | None = None,
+    model_profile: str | None = None,
+    allow_opt_in_art: bool = False,
+    require_cors: bool = True,
+    timeout: float = 30.0,
+    fetcher: FetchFn | None = None,
+) -> PackVerifyReport:
+    """Verify a locally staged remote ``tabletopcv-pack.json`` by live-fetching its HTTPS assets."""
+    raw_doc, _folder, err_report = _read_manifest_file_safe(target, mode="remote")
+    if err_report is not None:
+        return err_report
+    fetch = _make_remote_fetcher(require_cors=require_cors, timeout=timeout, fetcher=fetcher)
+    return _verify_remote_doc(
+        raw_doc,
+        target=str(target),
+        fetch=fetch,
+        expected_pack_id=expected_pack_id,
+        reserved_pack_ids=reserved_pack_ids,
+        model_profile=model_profile,
+        allow_opt_in_art=allow_opt_in_art,
+    )
+
+
+def verify_remote_pack(
+    manifest_url: str,
+    *,
+    expected_pack_id: str | None = None,
+    reserved_pack_ids: Iterable[str] | None = None,
+    model_profile: str | None = None,
+    allow_opt_in_art: bool = False,
+    require_cors: bool = True,
+    timeout: float = 30.0,
+    fetcher: FetchFn | None = None,
+) -> PackVerifyReport:
+    """Verify a live HTTPS Pack v1 URL (redirects, open CORS, decoded byte caps, SHA-256, headers)."""
+    fetch = _make_remote_fetcher(require_cors=require_cors, timeout=timeout, fetcher=fetcher)
+
+    try:
+        manifest_res = fetch(manifest_url, PACK_MAX_MANIFEST_BYTES, "manifest", None)
     except _FetchFailure as fail:
         return PackVerifyReport(
             ok=False,
@@ -433,67 +576,12 @@ def verify_remote_pack(
             issues=(PackIssue("INVALID_SCHEMA", "manifest", f"not valid UTF-8 JSON: {exc}"),),
         )
 
-    val = validate_pack_manifest(
+    return _verify_remote_doc(
         raw_doc,
+        target=manifest_url,
+        fetch=fetch,
         expected_pack_id=expected_pack_id,
         reserved_pack_ids=reserved_pack_ids,
-        expected_mode="remote",
         model_profile=model_profile,
         allow_opt_in_art=allow_opt_in_art,
-    )
-    if not val.ok or val.manifest is None:
-        return PackVerifyReport(
-            ok=False,
-            target=manifest_url,
-            mode=val.mode,
-            pack_id=raw_doc.get("packId") if isinstance(raw_doc, Mapping) and isinstance(raw_doc.get("packId"), str) else None,
-            origins=pack_origins(raw_doc) if isinstance(raw_doc, Mapping) else (),
-            checked_profiles=(),
-            issues=val.issues,
-        )
-
-    manifest = val.manifest
-    origins = pack_origins(manifest)
-    issues: list[PackIssue] = []
-
-    cat_ref = manifest["catalog"]
-    card_ids: list[str] | None = None
-    try:
-        cat_res = _fetch(cat_ref["url"], PACK_MAX_CATALOG_BYTES, "catalog", expected_bytes=int(cat_ref["bytes"]))
-        cat_issues, card_ids = validate_pack_catalog(cat_res.body, cat_ref)
-        issues.extend(cat_issues)
-    except _FetchFailure as fail:
-        issues.append(fail.issue)
-
-    banks_to_check = [select_pack_bank(manifest, model_profile)] if model_profile is not None else list(manifest["banks"])
-    checked_profiles: list[str] = []
-    for bank_ref in banks_to_check:
-        profile = bank_ref["modelProfile"]
-        checked_profiles.append(profile)
-        try:
-            bank_res = _fetch(bank_ref["url"], PACK_MAX_BANK_BYTES, f"banks[{profile}]", expected_bytes=int(bank_ref["bytes"]))
-            issues.extend(validate_pack_bank_bytes(bank_res.body, bank_ref, catalog_card_ids=card_ids))
-        except _FetchFailure as fail:
-            issues.append(fail.issue)
-
-        if "spatialUrl" in bank_ref:
-            try:
-                sp_res = _fetch(
-                    bank_ref["spatialUrl"],
-                    PACK_MAX_SPATIAL_BYTES,
-                    f"banks[{profile}].spatial",
-                    expected_bytes=int(bank_ref["spatialBytes"]),
-                )
-                issues.extend(validate_pack_spatial_bytes(sp_res.body, bank_ref))
-            except _FetchFailure as fail:
-                issues.append(fail.issue)
-
-    return PackVerifyReport(
-        ok=len(issues) == 0,
-        target=manifest_url,
-        mode="remote",
-        pack_id=manifest["packId"],
-        origins=origins,
-        checked_profiles=tuple(checked_profiles),
-        issues=tuple(issues),
     )

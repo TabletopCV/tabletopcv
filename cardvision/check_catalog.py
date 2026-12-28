@@ -38,8 +38,13 @@ def run(args: argparse.Namespace) -> int:
               "  - check the path to the catalog file", file=sys.stderr)
         return 1
     without_art = sum(1 for card in catalog if not card.has_art)
+    with_ext = sum(1 for card in catalog if card.external_ids)
+    ext_suffix = ""
+    if with_ext:
+        ext_keys = sorted({key for card in catalog for key in card.external_ids})
+        ext_suffix = f", externalIds: {with_ext} cards ({', '.join(ext_keys)})"
     print(f"{len(catalog)} cards ({without_art} without art), identity rule: {catalog.identity}, "
-          f"game: {catalog.game}")
+          f"game: {catalog.game}{ext_suffix}")
     if args.art is None:
         return 0
     from cardvision.bank.commands import report_card_images

@@ -850,6 +850,13 @@ def validate_pack_catalog(
         name_xss = _text_xss_problem(card.name)
         if name_xss is not None:
             issues.append(PackIssue("XSS_MARKUP", f"catalog.cards[{idx}].name", name_xss))
+        for ext_key, ext_val in card.external_ids.items():
+            key_xss = _text_xss_problem(ext_key)
+            if key_xss is not None:
+                issues.append(PackIssue("XSS_MARKUP", f"catalog.cards[{idx}].externalIds.{ext_key}", key_xss))
+            val_xss = _text_xss_problem(ext_val)
+            if val_xss is not None:
+                issues.append(PackIssue("XSS_MARKUP", f"catalog.cards[{idx}].externalIds.{ext_key}", val_xss))
         card_ids.append(card.id)
     return issues, (card_ids if not issues else None)
 
