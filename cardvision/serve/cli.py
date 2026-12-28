@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from cardvision.serve.loader import ServeLoadError, load_registry
-from cardvision.serve.server import DEFAULT_HOST, DEFAULT_PORT, create_server
+from cardvision.serve.server import DEFAULT_HOST, DEFAULT_PORT, create_server, validate_cors_origin
 
 SUMMARY = "Run a local HTTP and OpenAPI 3.1 server for image and video card recognition."
 
@@ -62,6 +62,12 @@ def run(args: argparse.Namespace) -> int:
     if not (0 <= args.port <= 65535):
         print(f"tabletopcv serve: --port must be between 0 and 65535, got {args.port}", file=sys.stderr)
         return 1
+    if args.cors_origin is not None:
+        try:
+            validate_cors_origin(args.cors_origin)
+        except ValueError as exc:
+            print(f"tabletopcv serve: invalid --cors-origin: {exc}", file=sys.stderr)
+            return 1
     try:
         registry = load_registry(
             packs=args.pack,

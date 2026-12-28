@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -23,7 +24,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 import cardvision
 from cardvision.core.constants import DETECTOR_HAND_CLASS
 from cardvision.detect.quad import quad_tilt_deg
-from cardvision.infer.frames import VIDEO_SUFFIXES, VideoSupportMissing, read_video
+from cardvision.infer.frames import VIDEO_SUFFIXES, VideoSupportMissing, _import_cv2, read_video
 from cardvision.infer.pipeline import Card, reported_box
 from cardvision.infer.scanner import CardAppearance, CardAppearanceScanner, ScannerOptions
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
@@ -32,11 +33,18 @@ from cardvision.serve.openapi import build_openapi_spec
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
+DEFAULT_REQUEST_TIMEOUT_SEC = 30.0
 MAX_IMAGE_BODY_BYTES = 32 * 1024 * 1024    # 32 MiB
 MAX_VIDEO_BODY_BYTES = 128 * 1024 * 1024   # 128 MiB
+MAX_IMAGE_PIXELS = 64_000_000
+MAX_ALLOWLIST_BOOST = 0.5
+MAX_DECK_PRIOR_ITEMS = 512
+MAX_DECK_PRIOR_ITEM_LENGTH = 128
 _READ_CHUNK_BYTES = 64 * 1024
 _DEFAULT_TOP_K = 3
 _MAX_TOP_K = 20
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
 VIDEO_CONTENT_TYPE_SUFFIXES: dict[str, str] = {
@@ -102,14 +110,48 @@ def _decode_base64_payload(value: Any, *, field_name: str, max_bytes: int) -> by
     return decoded
 
 
+def validate_cors_origin(origin: str) -> str:
+    """Validate an optional ``Access-Control-Allow-Origin`` value (``*`` or ``http(s)://host[:port]``)."""
+    if not isinstance(origin, str) or not origin or origin != origin.strip() or _CONTROL_RE.search(origin):
+        raise ValueError("cors_origin must be '*' or an http(s)://host[:port] origin without control characters")
+    if origin == "*":
+        return origin
+    try:
+        parsed = urlsplit(origin)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid cors_origin {origin!r}: {exc}") from None
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path != ""
+        or parsed.query != ""
+        or parsed.fragment != ""
+    ):
+        raise ValueError("cors_origin must be '*' or an exact http(s)://host[:port] origin with no path or query")
+    return origin
+
+
 def _decode_image_rgb(raw: bytes) -> np.ndarray:
     if not raw:
         raise _ApiError(400, "INVALID_IMAGE", "empty image body")
     try:
-        with Image.open(io.BytesIO(raw)) as img:
+        with Image.open(io.BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as img:
+            width, height = img.size
+            if width <= 0 or height <= 0 or (width * height) > MAX_IMAGE_PIXELS:
+                raise _ApiError(
+                    400,
+                    "IMAGE_TOO_LARGE",
+                    f"image dimensions {width}x{height} exceed pixel limit {MAX_IMAGE_PIXELS}",
+                )
             transposed = ImageOps.exif_transpose(img)
             rgb_img = transposed.convert("RGB")
             return np.ascontiguousarray(np.asarray(rgb_img, dtype=np.uint8))
+    except _ApiError:
+        raise
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
         raise _ApiError(400, "INVALID_IMAGE", f"cannot decode image: {exc}") from None
 
@@ -164,7 +206,17 @@ def _parse_optional_allowlist(raw: Any) -> list[str] | None:
         return None
     if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
         raise _ApiError(400, "INVALID_REQUEST", "deckPrior must be a list of strings")
-    return [x.strip() for x in raw if x.strip()]
+    cleaned = [x.strip() for x in raw if x.strip()]
+    if len(cleaned) > MAX_DECK_PRIOR_ITEMS:
+        raise _ApiError(400, "INVALID_REQUEST", f"deckPrior has {len(cleaned)} items (max {MAX_DECK_PRIOR_ITEMS})")
+    for item in cleaned:
+        if len(item) > MAX_DECK_PRIOR_ITEM_LENGTH:
+            raise _ApiError(
+                400,
+                "INVALID_REQUEST",
+                f"deckPrior entry exceeds maximum length {MAX_DECK_PRIOR_ITEM_LENGTH}",
+            )
+    return cleaned
 
 
 def _parse_allowlist_mode(raw: Any) -> str:
@@ -175,7 +227,15 @@ def _parse_allowlist_mode(raw: Any) -> str:
     return str(raw)
 
 
-def _parse_float(raw: Any, name: str, *, default: float, min_val: float | None = None, exclusive_min: float | None = None) -> float:
+def _parse_float(
+    raw: Any,
+    name: str,
+    *,
+    default: float,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    exclusive_min: float | None = None,
+) -> float:
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -188,6 +248,8 @@ def _parse_float(raw: Any, name: str, *, default: float, min_val: float | None =
         raise _ApiError(400, "INVALID_REQUEST", f"{name} must be finite")
     if min_val is not None and val < min_val:
         raise _ApiError(400, "INVALID_REQUEST", f"{name} must be >= {min_val}")
+    if max_val is not None and val > max_val:
+        raise _ApiError(400, "INVALID_REQUEST", f"{name} must be <= {max_val}")
     if exclusive_min is not None and val <= exclusive_min:
         raise _ApiError(400, "INVALID_REQUEST", f"{name} must be > {exclusive_min}")
     return val
@@ -234,7 +296,7 @@ class ServeApp:
         max_video_bytes: int = MAX_VIDEO_BODY_BYTES,
     ) -> None:
         self.registry = registry
-        self.cors_origin = cors_origin
+        self.cors_origin = validate_cors_origin(cors_origin) if cors_origin is not None else None
         self.max_image_bytes = max_image_bytes
         self.max_video_bytes = max_video_bytes
         self._openapi_bytes = (
@@ -384,6 +446,7 @@ class ServeApp:
                 "allowlistBoost",
                 default=DEFAULT_ALLOWLIST_BOOST,
                 min_val=0.0,
+                max_val=MAX_ALLOWLIST_BOOST,
             )
             top_k = _parse_int(
                 doc.get("topK", query.get("topK")),
@@ -396,13 +459,14 @@ class ServeApp:
             img_bytes = body
             game_name = query.get("game")
             raw_prior = query.get("deckPrior")
-            deck_prior = [item.strip() for item in raw_prior.split(",") if item.strip()] if raw_prior is not None else None
+            deck_prior = _parse_optional_allowlist(raw_prior.split(",")) if raw_prior is not None else None
             allowlist_mode = _parse_allowlist_mode(query.get("allowlistMode"))
             allowlist_boost = _parse_float(
                 query.get("allowlistBoost"),
                 "allowlistBoost",
                 default=DEFAULT_ALLOWLIST_BOOST,
                 min_val=0.0,
+                max_val=MAX_ALLOWLIST_BOOST,
             )
             top_k = _parse_int(
                 query.get("topK"),
@@ -515,6 +579,7 @@ class ServeApp:
                 "allowlistBoost",
                 default=DEFAULT_ALLOWLIST_BOOST,
                 min_val=0.0,
+                max_val=MAX_ALLOWLIST_BOOST,
             )
             confirm_frames = _parse_int(
                 doc.get("confirmFrames", query.get("confirmFrames")),
@@ -542,13 +607,14 @@ class ServeApp:
             game_name = query.get("game")
             every = _parse_float(query.get("every"), "every", default=1.0, exclusive_min=0.0)
             raw_prior = query.get("deckPrior")
-            deck_prior = [item.strip() for item in raw_prior.split(",") if item.strip()] if raw_prior is not None else None
+            deck_prior = _parse_optional_allowlist(raw_prior.split(",")) if raw_prior is not None else None
             allowlist_mode = _parse_allowlist_mode(query.get("allowlistMode"))
             allowlist_boost = _parse_float(
                 query.get("allowlistBoost"),
                 "allowlistBoost",
                 default=DEFAULT_ALLOWLIST_BOOST,
                 min_val=0.0,
+                max_val=MAX_ALLOWLIST_BOOST,
             )
             confirm_frames = _parse_int(query.get("confirmFrames"), "confirmFrames", default=2, min_val=1)
             confirm_window = _parse_float(query.get("confirmWindowSec"), "confirmWindowSec", default=3.0, min_val=0.0)
@@ -581,9 +647,10 @@ class ServeApp:
         tmp_path: str | None = None
         duration_sec = 0.0
         try:
+            _import_cv2()
             with tempfile.NamedTemporaryFile(prefix="tabletopcv-serve-", suffix=suffix, delete=False) as handle:
-                handle.write(video_bytes)
                 tmp_path = handle.name
+                handle.write(video_bytes)
 
             with slot.lock:
                 for frame in read_video(tmp_path, every=every):
@@ -597,7 +664,10 @@ class ServeApp:
                 f'{exc} (install with: pip install "tabletopcv[video]")',
             ) from None
         except ValueError as exc:
-            raise _ApiError(400, "INVALID_VIDEO", f"cannot read video: {exc}") from None
+            detail = str(exc)
+            if tmp_path is not None:
+                detail = detail.replace(tmp_path, "uploaded video").replace(Path(tmp_path).name, "uploaded video")
+            raise _ApiError(400, "INVALID_VIDEO", f"cannot read video: {detail}") from None
         finally:
             if tmp_path is not None:
                 try:
@@ -621,16 +691,45 @@ class ServeApp:
         }
 
 
+def _check_request_framing(handler: BaseHTTPRequestHandler) -> ApiResponse | None:
+    te_headers = handler.headers.get_all("Transfer-Encoding") or []
+    cl_headers = handler.headers.get_all("Content-Length") or []
+    if te_headers:
+        if cl_headers:
+            return _error_response(
+                400,
+                "INVALID_FRAMING",
+                "Transfer-Encoding and Content-Length headers cannot be combined",
+            )
+        return _error_response(
+            501,
+            "TRANSFER_ENCODING_NOT_SUPPORTED",
+            "Transfer-Encoding is not supported; send a single Content-Length header",
+        )
+    if len(cl_headers) > 1:
+        return _error_response(
+            400,
+            "INVALID_CONTENT_LENGTH",
+            "multiple Content-Length headers are not allowed",
+        )
+    return None
+
+
 def _read_bounded_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> tuple[bytes | None, ApiResponse | None]:
-    raw_len = handler.headers.get("Content-Length")
-    if raw_len is None:
+    framing_err = _check_request_framing(handler)
+    if framing_err is not None:
+        return None, framing_err
+    cl_headers = handler.headers.get_all("Content-Length") or []
+    if not cl_headers:
         return b"", None
-    try:
-        declared = int(raw_len.strip())
-    except ValueError:
-        return None, _error_response(400, "INVALID_CONTENT_LENGTH", "Content-Length must be a non-negative integer")
-    if declared < 0:
-        return None, _error_response(400, "INVALID_CONTENT_LENGTH", "Content-Length must be non-negative")
+    raw_len = cl_headers[0].strip()
+    if "," in raw_len or not _ASCII_DIGITS_RE.fullmatch(raw_len):
+        return None, _error_response(
+            400,
+            "INVALID_CONTENT_LENGTH",
+            "Content-Length must be a single non-negative ASCII integer",
+        )
+    declared = int(raw_len)
     if declared > max_bytes:
         return None, _error_response(
             413,
@@ -664,6 +763,7 @@ def create_server(
     cors_origin: str | None = None,
     max_image_bytes: int = MAX_IMAGE_BODY_BYTES,
     max_video_bytes: int = MAX_VIDEO_BODY_BYTES,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SEC,
     quiet: bool = False,
 ) -> tuple[ThreadingHTTPServer, ServeApp]:
     """Create a configured ``ThreadingHTTPServer`` bound to ``(host, port)``."""
@@ -676,6 +776,7 @@ def create_server(
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = request_timeout
 
         def _send(self, resp: ApiResponse) -> None:
             self.send_response(resp.status)
@@ -692,20 +793,20 @@ def create_server(
             max_bytes = app.max_body_bytes(method, self.path)
             if method == "POST":
                 body, err_resp = _read_bounded_body(self, max_bytes)
-                if err_resp is not None:
-                    merged = {**app.base_headers(), **err_resp.headers}
-                    self._send(
-                        ApiResponse(
-                            status=err_resp.status,
-                            body=err_resp.body,
-                            content_type=err_resp.content_type,
-                            headers=merged,
-                        )
-                    )
-                    return
-                assert body is not None
             else:
-                body = b""
+                body, err_resp = b"", _check_request_framing(self)
+            if err_resp is not None:
+                merged = {**app.base_headers(), **err_resp.headers}
+                self._send(
+                    ApiResponse(
+                        status=err_resp.status,
+                        body=err_resp.body,
+                        content_type=err_resp.content_type,
+                        headers=merged,
+                    )
+                )
+                return
+            assert body is not None
             resp = app.dispatch(method, self.path, self.headers, body)
             self._send(resp)
 

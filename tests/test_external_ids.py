@@ -53,6 +53,9 @@ def test_parse_catalog_accepts_optional_external_ids_and_is_backwards_compatible
     [
         (["not", "a", "dict"], "JSON object"),
         ({"bad key": "123"}, "externalIds key"),
+        ({"__proto__": "123"}, "externalIds key"),
+        ({"constructor": "123"}, "externalIds key"),
+        ({"prototype": "123"}, "externalIds key"),
         ({"1startsWithDigit": "123"}, "externalIds key"),
         ({"a" * 33: "123"}, "externalIds key"),
         ({"tcgplayerId": 12345}, "non-empty string"),
@@ -217,3 +220,55 @@ def test_import_catalog_ygoprodeck_json(tmp_path: Path) -> None:
     assert card.kind == "Normal Monster"
     assert card.art == "https://images.ygoprodeck.com/images/cards/89631139.jpg"
     assert card.external_ids == {"ygoprodeckId": "89631139"}
+
+
+def test_import_catalog_avoids_false_positive_scryfall_and_ygoprodeck_tagging(tmp_path: Path) -> None:
+    # 1. Empty CSV columns named oracle_id or frameType must NOT trigger Scryfall/YGOProDeck auto-tagging.
+    csv_path = tmp_path / "custom.csv"
+    csv_path.write_text(
+        "id,name,oracle_id,frameType\n"
+        "MY-001,Custom Dragon,,\n",
+        encoding="utf-8",
+    )
+    out_csv = tmp_path / "custom-catalog.json"
+    rep = import_catalog(csv_path, out_csv, ImportOptions(game="custom"))
+    assert rep.written == str(out_csv)
+    assert load_catalog(out_csv).card("MY-001").external_ids == {}
+
+    # 2. Mapping --map id=collector_number on a Scryfall-like sheet without a real Scryfall UUID id
+    #    must NOT tag collector_number as scryfallId; and when a Scryfall JSON row HAS a UUID "id"
+    #    alongside "collector_number", mapping id=collector_number must tag scryfallId from the UUID, not "042".
+    csv_mapped = tmp_path / "mapped.csv"
+    csv_mapped.write_text(
+        "collector_number,name,oracle_id\n"
+        "042,Lightning Bolt,11111111-2222-3333-4444-555555555555\n",
+        encoding="utf-8",
+    )
+    out_mapped = tmp_path / "mapped-catalog.json"
+    rep_m = import_catalog(csv_mapped, out_mapped, ImportOptions(game="mtg", mapping={"id": "collector_number"}))
+    assert rep_m.written == str(out_mapped)
+    ext_m = load_catalog(out_mapped).card("042").external_ids
+    assert ext_m == {"oracleId": "11111111-2222-3333-4444-555555555555"}
+    assert "scryfallId" not in ext_m
+
+    scry_mapped = tmp_path / "scry-mapped.json"
+    scry_mapped.write_text(
+        json.dumps(
+            [
+                {
+                    "object": "card",
+                    "id": "e8d3e4f1-1234-5678-9abc-def012345678",
+                    "collector_number": "042",
+                    "name": "Black Lotus",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out_scry_m = tmp_path / "scry-mapped-catalog.json"
+    rep_sm = import_catalog(scry_mapped, out_scry_m, ImportOptions(game="mtg", mapping={"id": "collector_number"}))
+    assert rep_sm.written == str(out_scry_m)
+    assert load_catalog(out_scry_m).card("042").external_ids == {
+        "scryfallId": "e8d3e4f1-1234-5678-9abc-def012345678"
+    }
+

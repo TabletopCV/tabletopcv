@@ -19,6 +19,7 @@ from cardvision.serve.server import (
     ServeApp,
     create_server,
     format_chapters,
+    validate_cors_origin,
 )
 
 __all__ = [
@@ -37,4 +38,5 @@ __all__ = [
     "load_registry",
     "parse_game_target",
     "resolve_weights_dir",
+    "validate_cors_origin",
 ]

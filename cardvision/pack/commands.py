@@ -199,8 +199,12 @@ def run(args: argparse.Namespace) -> int:
     if action == "verify":
         from cardvision.pack.verify import verify_local_pack, verify_remote_pack, verify_staged_remote_pack
 
+        if args.fetch_remote and args.manifest_only:
+            print("tabletopcv pack verify: --fetch-remote and --manifest-only cannot be combined", file=sys.stderr)
+            return 2
+
         target_str: str = args.target
-        is_remote = target_str.startswith(("https://", "http://"))
+        is_remote = target_str.lower().startswith(("https://", "http://"))
         if is_remote:
             report = verify_remote_pack(
                 target_str,

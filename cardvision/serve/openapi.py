@@ -266,7 +266,8 @@ def build_openapi_spec(version: str, games: Sequence[str] = ()) -> dict[str, Any
                         "game": game_schema,
                         "deckPrior": {
                             "type": "array",
-                            "items": {"type": "string"},
+                            "maxItems": 512,
+                            "items": {"type": "string", "maxLength": 128},
                             "description": "Optional list of card IDs or names to boost or filter.",
                         },
                         "allowlistMode": {
@@ -277,6 +278,7 @@ def build_openapi_spec(version: str, games: Sequence[str] = ()) -> dict[str, Any
                         "allowlistBoost": {
                             "type": "number",
                             "minimum": 0,
+                            "maximum": 0.5,
                             "default": 0.06,
                         },
                         "topK": {
@@ -353,9 +355,13 @@ def build_openapi_spec(version: str, games: Sequence[str] = ()) -> dict[str, Any
                         "filename": {"type": "string", "description": "Optional filename hint for container suffix."},
                         "game": game_schema,
                         "every": {"type": "number", "exclusiveMinimum": 0, "default": 1.0},
-                        "deckPrior": {"type": "array", "items": {"type": "string"}},
+                        "deckPrior": {
+                            "type": "array",
+                            "maxItems": 512,
+                            "items": {"type": "string", "maxLength": 128},
+                        },
                         "allowlistMode": {"type": "string", "enum": ["boost", "filter"], "default": "boost"},
-                        "allowlistBoost": {"type": "number", "minimum": 0, "default": 0.06},
+                        "allowlistBoost": {"type": "number", "minimum": 0, "maximum": 0.5, "default": 0.06},
                         "confirmFrames": {"type": "integer", "minimum": 1, "default": 2},
                         "confirmWindowSec": {"type": "number", "minimum": 0, "default": 3.0},
                         "disappearAfterSec": {"type": "number", "minimum": 0, "default": 4.0},

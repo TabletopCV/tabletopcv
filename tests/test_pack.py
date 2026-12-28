@@ -511,3 +511,45 @@ def test_fetch_https_verified_sends_cors_probe_origin_and_checks_echo(monkeypatc
     rep = verify_staged_remote_pack(staged_file, model_profile="universal-v0.20", fetcher=_fetcher)
     assert rep.ok is True, rep.issues
     assert rep.pack_id == "starforge-jp-en"
+
+    # 6. 302 redirect hop forwards Origin probe and succeeds when final target returns ACAO: *.
+    import urllib.error
+
+    redirect_reqs: list[tuple[str, dict[str, str]]] = []
+
+    class _RedirectOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+            redirect_reqs.append((req.full_url, {k.lower(): v for k, v in req.header_items()}))
+            if req.full_url == url:
+                raise urllib.error.HTTPError(
+                    url,
+                    302,
+                    "Found",
+                    {"Location": "https://cdn-lfs.hf.co/blobs/catalog.json"},  # type: ignore[arg-type]
+                    None,
+                )
+            return _FakeResp({"Access-Control-Allow-Origin": "*"}, b'{"redirected":true}')
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args, **_kw: _RedirectOpener())
+    red_res = fetch_https_verified(url, max_bytes=1024, path="catalog")
+    assert red_res.final_url == "https://cdn-lfs.hf.co/blobs/catalog.json"
+    assert red_res.body == b'{"redirected":true}'
+    assert len(redirect_reqs) == 2
+    assert all(hdrs["origin"] == CORS_PROBE_ORIGIN for _, hdrs in redirect_reqs)
+
+    # 7. Symlinked manifest or oversized manifest rejected before resolving/reading.
+    sym = tmp_path / "sym-pack.json"
+    sym.symlink_to(staged_file)
+    rep_sym_local = verify_local_pack(sym)
+    assert not rep_sym_local.ok and rep_sym_local.issues[0].code == "PATH_TRAVERSAL"
+    rep_sym_staged = verify_staged_remote_pack(sym, fetcher=_fetcher)
+    assert not rep_sym_staged.ok and rep_sym_staged.issues[0].code == "PATH_TRAVERSAL"
+
+    huge = tmp_path / "huge-pack.json"
+    huge.write_bytes(b" " * (260 * 1024))
+    rep_huge = verify_staged_remote_pack(huge, fetcher=_fetcher)
+    assert not rep_huge.ok and rep_huge.issues[0].code == "BYTE_CAP_EXCEEDED"
+
+    # 8. CLI rejects --fetch-remote combined with --manifest-only.
+    assert cli.main(["pack", "verify", str(staged_file), "--fetch-remote", "--manifest-only"]) == 2
+

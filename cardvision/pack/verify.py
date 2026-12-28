@@ -245,6 +245,69 @@ def _read_local_safe(folder: Path, filename: str, *, max_bytes: int, path: str) 
         return None, [PackIssue("ASSET_MISMATCH", path, f"cannot read {filename!r}: {exc}")]
 
 
+def _read_manifest_file_safe(
+    target: Path,
+    *,
+    mode: str | None,
+) -> tuple[Any | None, Path | None, PackVerifyReport | None]:
+    """Safely read a local ``tabletopcv-pack.json`` before resolving symlinks or allocating large bodies."""
+    def _fail(issue: PackIssue) -> tuple[None, None, PackVerifyReport]:
+        return (
+            None,
+            None,
+            PackVerifyReport(
+                ok=False,
+                target=str(target),
+                mode=mode,
+                pack_id=None,
+                origins=(),
+                checked_profiles=(),
+                issues=(issue,),
+            ),
+        )
+
+    if target.is_symlink():
+        return _fail(PackIssue("PATH_TRAVERSAL", "manifest", "pack target must not be a symlink"))
+    if target.is_dir():
+        manifest_path = target / PACK_MANIFEST_NAME
+        if manifest_path.is_symlink():
+            return _fail(PackIssue("PATH_TRAVERSAL", "manifest", "manifest must not be a symlink"))
+        folder = target.resolve()
+        if manifest_path.exists() and manifest_path.resolve().parent != folder:
+            return _fail(PackIssue("PATH_TRAVERSAL", "manifest", "manifest resolves outside pack folder"))
+    else:
+        manifest_path = target
+        folder = target.resolve().parent
+    if not manifest_path.is_file():
+        return _fail(PackIssue("INVALID_SCHEMA", "manifest", f"manifest file not found: {manifest_path}"))
+    try:
+        st = manifest_path.lstat()
+    except OSError as exc:
+        return _fail(PackIssue("INVALID_SCHEMA", "manifest", f"cannot stat manifest: {exc}"))
+    if st.st_size > PACK_MAX_MANIFEST_BYTES:
+        return _fail(
+            PackIssue(
+                "BYTE_CAP_EXCEEDED",
+                "manifest",
+                f"manifest is {st.st_size} bytes, exceeding cap {PACK_MAX_MANIFEST_BYTES}",
+            )
+        )
+    raw_bytes = manifest_path.read_bytes()
+    if len(raw_bytes) > PACK_MAX_MANIFEST_BYTES:
+        return _fail(
+            PackIssue(
+                "BYTE_CAP_EXCEEDED",
+                "manifest",
+                f"manifest is {len(raw_bytes)} bytes, exceeding cap {PACK_MAX_MANIFEST_BYTES}",
+            )
+        )
+    try:
+        raw_doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _fail(PackIssue("INVALID_SCHEMA", "manifest", f"not valid UTF-8 JSON: {exc}"))
+    return raw_doc, folder, None
+
+
 def verify_local_pack(
     target: Path,
     *,
@@ -255,58 +318,9 @@ def verify_local_pack(
     manifest_only: bool = False,
 ) -> PackVerifyReport:
     """Verify a local pack folder or manifest file on disk with zero network fallback."""
-    resolved = target.resolve()
-    manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
-    folder = manifest_path.parent
-    if not manifest_path.is_file():
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("INVALID_SCHEMA", "manifest", f"manifest file not found: {manifest_path}"),),
-        )
-    if manifest_path.is_symlink():
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("PATH_TRAVERSAL", "manifest", "manifest must not be a symlink"),),
-        )
-    raw_bytes = manifest_path.read_bytes()
-    if len(raw_bytes) > PACK_MAX_MANIFEST_BYTES:
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(
-                PackIssue(
-                    "BYTE_CAP_EXCEEDED",
-                    "manifest",
-                    f"manifest is {len(raw_bytes)} bytes, exceeding cap {PACK_MAX_MANIFEST_BYTES}",
-                ),
-            ),
-        )
-    try:
-        raw_doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode=None,
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("INVALID_SCHEMA", "manifest", f"not valid UTF-8 JSON: {exc}"),),
-        )
+    raw_doc, folder, err_report = _read_manifest_file_safe(target, mode=None)
+    if err_report is not None or folder is None:
+        return err_report  # type: ignore[return-value]
 
     res = validate_pack_manifest(
         raw_doc,
@@ -507,57 +521,9 @@ def verify_staged_remote_pack(
     fetcher: FetchFn | None = None,
 ) -> PackVerifyReport:
     """Verify a locally staged remote ``tabletopcv-pack.json`` by live-fetching its HTTPS assets."""
-    resolved = target.resolve()
-    manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
-    if not manifest_path.is_file():
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode="remote",
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("INVALID_SCHEMA", "manifest", f"manifest file not found: {manifest_path}"),),
-        )
-    if manifest_path.is_symlink():
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode="remote",
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("PATH_TRAVERSAL", "manifest", "manifest must not be a symlink"),),
-        )
-    raw_bytes = manifest_path.read_bytes()
-    if len(raw_bytes) > PACK_MAX_MANIFEST_BYTES:
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode="remote",
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(
-                PackIssue(
-                    "BYTE_CAP_EXCEEDED",
-                    "manifest",
-                    f"manifest is {len(raw_bytes)} bytes, exceeding cap {PACK_MAX_MANIFEST_BYTES}",
-                ),
-            ),
-        )
-    try:
-        raw_doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return PackVerifyReport(
-            ok=False,
-            target=str(target),
-            mode="remote",
-            pack_id=None,
-            origins=(),
-            checked_profiles=(),
-            issues=(PackIssue("INVALID_SCHEMA", "manifest", f"not valid UTF-8 JSON: {exc}"),),
-        )
+    raw_doc, _folder, err_report = _read_manifest_file_safe(target, mode="remote")
+    if err_report is not None:
+        return err_report
     fetch = _make_remote_fetcher(require_cors=require_cors, timeout=timeout, fetcher=fetcher)
     return _verify_remote_doc(
         raw_doc,

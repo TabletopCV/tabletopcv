@@ -465,3 +465,184 @@ def test_angle_and_chapter_formatting_helpers() -> None:
         CardAppearance("B", "Hour Card", 3665.0, 3670.0, 2, 0.85, (0, 0, 0.2, 0.3)),
     ]
     assert format_chapters(apps) == "0:05 First Card\n1:01:05 Hour Card"
+
+
+def _raw_http(host: str, port: int, payload: bytes) -> tuple[int, dict[str, Any]]:
+    import socket
+
+    with socket.create_connection((host, port), timeout=5) as sock:
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii")
+    status = int(status_line.split()[1])
+    return status, json.loads(body.decode("utf-8"))
+
+
+def test_http_framing_rejects_transfer_encoding_duplicate_and_non_digit_content_length() -> None:
+    reg = _stub_registry("demo")
+    server, _app = create_server(reg, host="127.0.0.1", port=0, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        # 1. Transfer-Encoding + Content-Length smuggling attempt
+        st, body = _raw_http(
+            host,
+            port,
+            b"POST /v1/recognize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+        )
+        assert st == 400 and body["error"]["code"] == "INVALID_FRAMING"
+
+        # 2. Transfer-Encoding alone (chunked)
+        st, body = _raw_http(
+            host,
+            port,
+            b"POST /v1/recognize HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        assert st == 501 and body["error"]["code"] == "TRANSFER_ENCODING_NOT_SUPPORTED"
+
+        # 3. Duplicate Content-Length headers
+        st, body = _raw_http(
+            host,
+            port,
+            b"POST /v1/recognize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        assert st == 400 and body["error"]["code"] == "INVALID_CONTENT_LENGTH"
+
+        # 4. Comma-separated Content-Length header
+        st, body = _raw_http(
+            host,
+            port,
+            b"POST /v1/recognize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2, 2\r\n\r\n{}",
+        )
+        assert st == 400 and body["error"]["code"] == "INVALID_CONTENT_LENGTH"
+
+        # 5. Python-accepted non-ASCII-digit Content-Length ("1_0", "+2")
+        for bad_cl in (b"1_0", b"+2"):
+            st, body = _raw_http(
+                host,
+                port,
+                b"POST /v1/recognize HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + bad_cl + b"\r\n\r\n{}",
+            )
+            assert st == 400 and body["error"]["code"] == "INVALID_CONTENT_LENGTH", (bad_cl, st, body)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_timeline_sanitizes_temp_path_checks_cv2_early_and_cleans_on_write_error(monkeypatch) -> None:
+    import tempfile
+
+    from cardvision.infer.frames import VideoSupportMissing
+    from cardvision.serve import server as serve_mod
+
+    reg = _stub_registry("demo")
+    app = ServeApp(reg)
+
+    # 1. Corrupt video ValueError must NOT leak host temp path in HTTP JSON response.
+    resp_bad = app.dispatch("POST", "/v1/timeline", {"Content-Type": "video/mp4"}, b"not a valid video file")
+    assert resp_bad.status in (400, 501)
+    if resp_bad.status == 400:
+        msg = json.loads(resp_bad.body)["error"]["message"]
+        assert "tabletopcv-serve-" not in msg
+        assert "/tmp" not in msg and "/var" not in msg and "/private" not in msg
+
+    # 2. Disk-full OSError during handle.write must still unlink the created temp file.
+    created_paths: list[Path] = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    class _FailingWriteFile:
+        def __init__(self, real_f: Any) -> None:
+            self._real = real_f
+            self.name = real_f.name
+            created_paths.append(Path(real_f.name))
+
+        def write(self, _data: bytes) -> int:
+            raise OSError("No space left on device")
+
+        def __enter__(self) -> _FailingWriteFile:
+            self._real.__enter__()
+            return self
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._real.__exit__(*args)
+
+    monkeypatch.setattr(
+        serve_mod.tempfile,
+        "NamedTemporaryFile",
+        lambda *a, **kw: _FailingWriteFile(real_ntf(*a, **kw)),
+    )
+    resp_oom = app.dispatch("POST", "/v1/timeline", {"Content-Type": "video/mp4"}, b"abcdef")
+    assert resp_oom.status in (500, 501)
+    if created_paths:
+        assert not created_paths[-1].exists(), "temp file leaked after write OSError"
+
+    # 3. Missing OpenCV check must happen BEFORE creating any temp file.
+    created_before = len(created_paths)
+    monkeypatch.setattr(serve_mod, "_import_cv2", lambda: (_ for _ in ()).throw(VideoSupportMissing("no cv2")), raising=False)
+    resp_501 = app.dispatch("POST", "/v1/timeline", {"Content-Type": "video/mp4"}, b"abcdef")
+    assert resp_501.status == 501
+    assert len(created_paths) == created_before, "temp file was created despite missing OpenCV"
+
+
+def test_serve_minor_hardenings_cors_image_format_bounds_and_ambiguous_bank(capsys) -> None:
+    from cardvision.serve import validate_cors_origin
+    from cardvision.serve.loader import _select_bank_for_session
+
+    # 1. CORS origin validation
+    assert validate_cors_origin("*") == "*"
+    assert validate_cors_origin("http://localhost:3000") == "http://localhost:3000"
+    assert validate_cors_origin("https://app.example.com") == "https://app.example.com"
+    for bad in ("http://localhost\r\nX-Inject: 1", "https://example.com/path", "javascript:alert(1)", " * "):
+        with pytest.raises(ValueError):
+            validate_cors_origin(bad)
+    assert cli.main(["serve", "--cors-origin", "http://bad\nheader"]) == 1
+    assert "--cors-origin" in capsys.readouterr().err
+
+    # 2. BMP rejected by explicit formats=("JPEG", "PNG", "WEBP")
+    reg = _stub_registry("demo")
+    app = ServeApp(reg)
+    bmp_buf = io.BytesIO()
+    Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(bmp_buf, format="BMP")
+    resp_bmp = app.dispatch("POST", "/v1/recognize", {"Content-Type": "image/png"}, bmp_buf.getvalue())
+    assert resp_bmp.status == 400 and json.loads(resp_bmp.body)["error"]["code"] == "INVALID_IMAGE"
+
+    # 3. allowlistBoost upper bound (0.5) and deckPrior max items (512)
+    img_b64 = base64.b64encode(_png_bytes(np.zeros((16, 16, 3), dtype=np.uint8))).decode("ascii")
+    resp_boost = app.dispatch(
+        "POST",
+        "/v1/recognize",
+        {"Content-Type": "application/json"},
+        json.dumps({"imageBase64": img_b64, "allowlistBoost": 0.9}).encode("utf-8"),
+    )
+    assert resp_boost.status == 400 and json.loads(resp_boost.body)["error"]["code"] == "INVALID_REQUEST"
+
+    resp_prior = app.dispatch(
+        "POST",
+        "/v1/recognize",
+        {"Content-Type": "application/json"},
+        json.dumps({"imageBase64": img_b64, "deckPrior": [f"C-{i}" for i in range(600)]}).encode("utf-8"),
+    )
+    assert resp_prior.status == 400 and json.loads(resp_prior.body)["error"]["code"] == "INVALID_REQUEST"
+
+    # 4. Ambiguous non-universal banks fail loudly instead of silently selecting banks[0]
+    with pytest.raises(ServeLoadError, match="multiple banks"):
+        _select_bank_for_session(
+            {
+                "packId": "ambig",
+                "banks": [
+                    {"modelProfile": "custom-a", "dim": 256},
+                    {"modelProfile": "custom-b", "dim": 256},
+                ],
+            },
+            256,
+        )
+
+

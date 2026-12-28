@@ -137,6 +137,7 @@ docker run --rm -p 8787:8787 \
 ## Security defaults
 
 - Binds to `127.0.0.1` by default so the server is never exposed to the network unless you pass `--host 0.0.0.0`.
-- Enforces hard request body caps (32 MiB for images, 128 MiB for videos) before decoding, returning HTTP `413` JSON errors when exceeded.
+- Enforces hard request body caps (32 MiB for images, 128 MiB for videos) before decoding, returning HTTP `413` JSON errors when exceeded. Because JSON base64 adds roughly 33% overhead, decoded JSON payloads are effectively capped at about 24 MiB for images and 96 MiB for videos; send raw binary uploads for larger files.
+- Enforces an explicit 64-megapixel decoded image cap and accepts only JPEG, PNG, and WebP inputs.
 - Every `--pack` is checked with Pack v1 SHA-256, schema, and binary pre-allocation verification before loading.
 - Zero shell commands are executed on request payloads; temporary video files use safe random names and are removed after each request.

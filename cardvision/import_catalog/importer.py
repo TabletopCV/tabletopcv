@@ -476,11 +476,31 @@ def _external_id_key(header: str) -> str | None:
 
 
 def _is_scryfall_row(row: Mapping[str, Any]) -> bool:
-    return row.get("object") == "card" or any(k in row for k in ("scryfall_uri", "oracle_id", "image_uris"))
+    if row.get("object") == "card":
+        return True
+    if isinstance(row.get("image_uris"), Mapping) and bool(row["image_uris"]):
+        return True
+    return any(not _empty(row.get(k)) for k in ("scryfall_uri", "oracle_id"))
 
 
 def _is_ygoprodeck_row(row: Mapping[str, Any]) -> bool:
-    return any(k in row for k in ("card_images", "ygoprodeck_url", "frameType"))
+    card_images = row.get("card_images")
+    if isinstance(card_images, list) and len(card_images) > 0:
+        return True
+    return any(not _empty(row.get(k)) for k in ("ygoprodeck_url", "frameType"))
+
+
+def _upstream_id_value(row: Mapping[str, Any], columns: Mapping[str, str], fields: Mapping[str, str | None]) -> str | None:
+    """Return the upstream ``id`` value when mapped from ``id`` or present as a raw ``id`` key."""
+    if _norm(columns["id"]) == "id":
+        return fields.get("id")
+    raw_id = row.get("id")
+    if _empty(raw_id):
+        return None
+    try:
+        return _text(raw_id, "id")
+    except ValueError:
+        return None
 
 
 def _extract_nested_image(row: Mapping[str, Any]) -> str | None:
@@ -838,12 +858,15 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
                 report.errors.append(str(error))
                 bad = True
         if not bad and fields.get("id"):
-            if _is_scryfall_row(row):
-                external_ids.setdefault("scryfallId", fields["id"])  # type: ignore[arg-type]
-                report.external_ids.setdefault("scryfallId", columns["id"])
-            elif _is_ygoprodeck_row(row):
-                external_ids.setdefault("ygoprodeckId", fields["id"])  # type: ignore[arg-type]
-                report.external_ids.setdefault("ygoprodeckId", columns["id"])
+            upstream_id = _upstream_id_value(row, columns, fields)
+            if upstream_id is not None:
+                id_header = columns["id"] if _norm(columns["id"]) == "id" else "id"
+                if _is_scryfall_row(row):
+                    external_ids.setdefault("scryfallId", upstream_id)
+                    report.external_ids.setdefault("scryfallId", id_header)
+                elif _is_ygoprodeck_row(row):
+                    external_ids.setdefault("ygoprodeckId", upstream_id)
+                    report.external_ids.setdefault("ygoprodeckId", id_header)
         facets: dict[str, list[Any]] = {}
         for column in facet_columns:
             values = [] if _empty(row.get(column)) else _values(row.get(column), splits.get(column))

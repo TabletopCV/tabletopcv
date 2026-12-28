@@ -169,8 +169,12 @@ def _select_bank_for_session(manifest: dict[str, Any], rec_dim: int) -> dict[str
     matching = [entry for entry in banks if int(entry["dim"]) == rec_dim]
     if len(matching) == 1:
         return matching[0]
-    if matching:
-        return matching[0]
+    if len(matching) > 1:
+        profiles = ", ".join(b["modelProfile"] for b in matching)
+        raise ServeLoadError(
+            f"pack {manifest['packId']!r} has multiple banks matching dim {rec_dim} ({profiles}) "
+            f"and none uses {UNIVERSAL_MODEL_PROFILE!r}"
+        )
     avail = ", ".join(f"{b['modelProfile']}(dim={b['dim']})" for b in banks)
     raise ServeLoadError(
         f"pack {manifest['packId']!r} has no bank matching recognizer dim {rec_dim} (available: {avail})"

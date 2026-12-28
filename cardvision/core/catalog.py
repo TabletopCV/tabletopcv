@@ -167,6 +167,7 @@ _CARD_KEYS = {"id", "name", "kind", "printingOf", "art", "token", "facets", "ext
 EXTERNAL_ID_KEY_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$"
 EXTERNAL_ID_MAX_KEYS = 16
 EXTERNAL_ID_MAX_VALUE_LENGTH = 128
+EXTERNAL_ID_RESERVED_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 _EXTERNAL_ID_KEY = re.compile(EXTERNAL_ID_KEY_PATTERN)
 _EXTERNAL_ID_BAD_VALUE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]")
 
@@ -422,10 +423,10 @@ def _card_external_ids(raw: Any, where: str) -> dict[str, str]:
         raise CatalogError(f'{where}: "externalIds" has {len(raw)} keys (at most {EXTERNAL_ID_MAX_KEYS} allowed)')
     out: dict[str, str] = {}
     for key, value in raw.items():
-        if not isinstance(key, str) or not _EXTERNAL_ID_KEY.fullmatch(key):
+        if not isinstance(key, str) or key in EXTERNAL_ID_RESERVED_KEYS or not _EXTERNAL_ID_KEY.fullmatch(key):
             raise CatalogError(
-                f'{where}: externalIds key {key!r} must start with an ASCII letter and use at most 32 '
-                "ASCII letters, digits, '.', '_' or '-'"
+                f'{where}: externalIds key {key!r} must be a non-reserved identifier starting with an ASCII letter '
+                "and using at most 32 ASCII letters, digits, '.', '_' or '-'"
             )
         if not isinstance(value, str) or not value.strip():
             raise CatalogError(f'{where}: externalIds.{key} must be a non-empty string')
