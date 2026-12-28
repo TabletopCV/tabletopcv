@@ -43,8 +43,8 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
        **Consent Card** listing every origin before downloading binaries);
      - **Load Local Folder** (loads an offline Pack v1 folder built in the browser studio or with
        the open-source CLI `tabletopcv pack build`);
-   - **Installed Packs**: the built-in read-only **Toy Card Game** pack, local IndexedDB storage
-     usage, and **Enable/Disable**, **Check Update**, and **Remove** controls.
+   - **Installed Packs**: the built-in read-only **Toy Card Game (Built-in Demo)** pack, local
+     IndexedDB storage usage, and **Enable/Disable**, **Check Update**, and **Remove** controls.
 
 ### Step C: YouTube Hover Test (Manual Activation)
 
@@ -81,5 +81,5 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
 - [ ] Run live unpacked Chrome QA on `extension/dist/` (Toy Table on WebGPU + Force CPU WASM, Manager Browse Community Packs / Browser Studio links + local folder + HTTPS Consent Card + Hugging Face redirect + Remove, YouTube manual picker, Twitch category match).
 - [ ] Record & publish a 30-second public YouTube video of the synthetic Toy Game cards (zero third-party publisher IP) and paste its URL into Step C above.
 - [ ] Capture 1-2 store listing screenshots (Toy Table hover + Pack Manager Consent Card).
-- [ ] Confirm `https://tabletop.cv/privacy` matches the `v0.1` local-only / `namesOnly` posture.
+- [ ] Confirm live `https://tabletop.cv/packs/`, `https://tabletop.cv/studio/#build`, and `https://tabletop.cv/privacy` return HTTP 200 and match the `v0.1` local-only / `namesOnly` posture.
 - [ ] Submit to Chrome Web Store as **Unlisted** (maintainer action only).

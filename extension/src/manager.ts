@@ -25,6 +25,7 @@ import {
   formatConsentOrigins,
   getLocalAssetBlob,
   preflightRemotePack,
+  resolveInstallApprovedOrigins,
   resolveLocalPackFiles,
   safeHomepageHref,
   sha256Hex,
@@ -109,6 +110,7 @@ function setBusy(next: boolean): void {
   inspectUrlBtn.disabled = next;
   folderInput.disabled = next;
   consentConfirmBtn.disabled = next;
+  consentCancelBtn.disabled = next;
 }
 
 function hideConsent(): void {
@@ -353,13 +355,10 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
           return;
         }
 
-        // Disclosed Hugging Face *.hf.co file CDN redirects proceed seamlessly once huggingface.co
-        // is approved; any unrelated new redirect origin pauses for explicit Consent Card approval.
-        const redirectCheck = evaluateRemoteRedirectConsent(
-          approvedOrigins,
-          dl.assets.finalOrigins,
-          pre.consent.twitchCategories,
-        );
+        // Disclosed Hugging Face *.hf.co file CDN redirects from huggingface.co assets proceed
+        // seamlessly once huggingface.co is approved; redirects from other assets or to unrelated
+        // origins pause for explicit Consent Card approval.
+        const redirectCheck = evaluateRemoteRedirectConsent(approvedOrigins, dl.assets.assetRedirects);
         if (redirectCheck.needsReconsent) {
           const updatedSummary: ConsentSummary = { ...pre.consent, origins: redirectCheck.mergedOrigins };
           setStatus("info", "Redirect resolved to an additional HTTPS origin. Approve below before saving.");
@@ -382,17 +381,23 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       }
     };
 
-    // On an existing remote pack update with zero origin/matcher changes, preserve previously
-    // consented redirect origins and proceed without a redundant prompt.
+    // On an existing remote pack update with zero origin/matcher changes, preserve valid
+    // previously consented companion CDN origins and proceed without a redundant prompt.
     if (existingForUpdate && diff && !diff.changed) {
-      const carriedOrigins = [...new Set([...existingForUpdate.consentedOrigins, ...pre.consent.origins])].sort();
+      const carriedOrigins = resolveInstallApprovedOrigins({
+        existingOrigins: existingForUpdate.consentedOrigins,
+        preflightOrigins: pre.consent.origins,
+        bypassConsent: true,
+      });
       await executeRemoteInstall(carriedOrigins);
       return;
     }
 
-    const baseApprovedOrigins = existing
-      ? [...new Set([...existing.consentedOrigins, ...pre.consent.origins])].sort()
-      : pre.consent.origins;
+    const approvedOrigins = resolveInstallApprovedOrigins({
+      existingOrigins: existing?.consentedOrigins ?? null,
+      preflightOrigins: pre.consent.origins,
+      bypassConsent: false,
+    });
 
     clearStatus();
     showConsent({
@@ -400,7 +405,7 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       diff,
       isUpdate: existing !== null,
       onConfirm: async () => {
-        await executeRemoteInstall(baseApprovedOrigins);
+        await executeRemoteInstall(approvedOrigins);
       },
     });
   } finally {
@@ -730,6 +735,7 @@ consentConfirmBtn.addEventListener("click", () => {
 });
 
 consentCancelBtn.addEventListener("click", () => {
+  if (busy) return;
   hideConsent();
   setStatus("info", "Installation cancelled.");
 });

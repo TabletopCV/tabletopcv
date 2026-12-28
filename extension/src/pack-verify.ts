@@ -154,59 +154,79 @@ export function buildConsentSummary(
  * All redirected URLs still pass HTTPS/non-IP validation, CORS enforcement, byte caps, and SHA-256.
  */
 const HUGGING_FACE_ORIGIN = "https://huggingface.co";
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+export interface AssetRedirectRecord {
+  readonly sourceOrigin: string;
+  readonly finalOrigin: string;
+}
 
 export function isHuggingFaceCdnOrigin(origin: string): boolean {
   try {
     const parsed = new URL(origin);
     if (parsed.protocol !== "https:" || parsed.port !== "") return false;
     const host = parsed.hostname.toLowerCase();
-    return host.endsWith(".hf.co") && host.length > ".hf.co".length;
+    if (!host.endsWith(".hf.co") || host.length <= ".hf.co".length) return false;
+    const prefix = host.slice(0, -".hf.co".length);
+    const labels = prefix.split(".");
+    return labels.length > 0 && labels.every((label) => DNS_LABEL_RE.test(label));
   } catch {
     return false;
   }
 }
 
-/** True if `origin` is directly approved or is a disclosed companion CDN of an approved origin. */
-export function isCoveredRedirectOrigin(origin: string, approvedOrigins: readonly string[]): boolean {
-  const norm = origin.toLowerCase();
+/** True if `finalOrigin` is directly approved, or is a disclosed companion CDN redirect from `sourceOrigin`. */
+export function isCoveredRedirectOrigin(
+  finalOrigin: string,
+  approvedOrigins: readonly string[],
+  sourceOrigin?: string,
+): boolean {
+  const normFinal = finalOrigin.toLowerCase();
   const approved = new Set(approvedOrigins.map((o) => o.toLowerCase()));
-  if (approved.has(norm)) return true;
-  if (approved.has(HUGGING_FACE_ORIGIN) && isHuggingFaceCdnOrigin(norm)) return true;
+  if (approved.has(normFinal)) return true;
+  if (
+    approved.has(HUGGING_FACE_ORIGIN) &&
+    (sourceOrigin === undefined || sourceOrigin.toLowerCase() === HUGGING_FACE_ORIGIN) &&
+    isHuggingFaceCdnOrigin(normFinal)
+  ) {
+    return true;
+  }
   return false;
 }
 
-/** Format origins for the Consent Card, disclosing companion `*.hf.co` file CDN redirects upfront. */
+/** Format origins for the Consent Card, always disclosing companion `*.hf.co` CDN redirects when huggingface.co is present. */
 export function formatConsentOrigins(origins: readonly string[]): string {
   if (origins.length === 0) return "None (local folder, zero network requests)";
-  const hasHfHub = origins.some((o) => o.toLowerCase() === HUGGING_FACE_ORIGIN);
   const hasHfCdn = origins.some((o) => isHuggingFaceCdnOrigin(o));
-  const formatted = origins.map((o) =>
-    hasHfHub && !hasHfCdn && o.toLowerCase() === HUGGING_FACE_ORIGIN
-      ? `${o} (and *.hf.co file CDN redirects)`
-      : o,
-  );
+  const formatted = origins.map((o) => {
+    if (o.toLowerCase() !== HUGGING_FACE_ORIGIN) return o;
+    return hasHfCdn ? `${o} (and other *.hf.co file CDN redirects)` : `${o} (and *.hf.co file CDN redirects)`;
+  });
   return formatted.join(", ");
 }
 
 /**
  * Evaluate whether final redirect origins seen while downloading assets require a second Consent
- * Card prompt. Known Hugging Face `*.hf.co` file CDN redirects are covered when `https://huggingface.co`
- * was approved (and recorded in `mergedOrigins`); any unrelated third-party redirect still forces
- * explicit re-consent before saving.
+ * Card prompt. Per-asset redirects from `https://huggingface.co` to `https://*.hf.co` are covered
+ * when `https://huggingface.co` was approved (and recorded in `mergedOrigins`); redirects from any
+ * non-HF asset or to any unrelated third-party origin still force explicit re-consent before saving.
  */
 export function evaluateRemoteRedirectConsent(
   approvedOrigins: readonly string[],
-  finalOrigins: readonly string[],
-  twitchCategories: readonly string[],
+  assetRedirects: readonly AssetRedirectRecord[],
 ): { readonly needsReconsent: boolean; readonly mergedOrigins: readonly string[]; readonly diff: ConsentDiff } {
-  const mergedSet = new Set<string>([
-    ...approvedOrigins.map((o) => o.toLowerCase()),
-    ...finalOrigins.map((o) => o.toLowerCase()),
-  ]);
+  const normApproved = approvedOrigins.map((o) => o.toLowerCase());
+  const mergedSet = new Set<string>(normApproved);
+  const uncoveredSet = new Set<string>();
+  for (const { sourceOrigin, finalOrigin } of assetRedirects) {
+    const normFinal = finalOrigin.toLowerCase();
+    mergedSet.add(normFinal);
+    if (!isCoveredRedirectOrigin(normFinal, normApproved, sourceOrigin)) {
+      uncoveredSet.add(normFinal);
+    }
+  }
   const mergedOrigins = [...mergedSet].sort();
-  const uncovered = [...new Set(finalOrigins.map((o) => o.toLowerCase()))]
-    .filter((o) => !isCoveredRedirectOrigin(o, approvedOrigins))
-    .sort();
+  const uncovered = [...uncoveredSet].sort();
   const diff: ConsentDiff = {
     changed: uncovered.length > 0,
     addedOrigins: uncovered,
@@ -214,7 +234,6 @@ export function evaluateRemoteRedirectConsent(
     addedMatchers: [],
     removedMatchers: [],
   };
-  void twitchCategories;
   return { needsReconsent: uncovered.length > 0, mergedOrigins, diff };
 }
 
@@ -235,6 +254,28 @@ export function diffPreflightConsent(
     { origins: prevComparableOrigins, twitchCategories: prev.twitchCategories },
     next,
   );
+}
+
+/**
+ * Resolve the origin set approved for a remote pack install or update.
+ * When `bypassConsent` is true (direct "Check Update" with zero preflight changes), previously
+ * approved companion CDN origins still valid for `preflightOrigins` may be carried forward; when
+ * `bypassConsent` is false (user confirmed the Consent Card), only `preflightOrigins` are approved
+ * so removed origins are never silently retained.
+ */
+export function resolveInstallApprovedOrigins(opts: {
+  readonly existingOrigins: readonly string[] | null;
+  readonly preflightOrigins: readonly string[];
+  readonly bypassConsent: boolean;
+}): readonly string[] {
+  const normPreflight = [...new Set(opts.preflightOrigins.map((o) => o.toLowerCase()))].sort();
+  if (!opts.bypassConsent || !opts.existingOrigins) {
+    return normPreflight;
+  }
+  const carried = opts.existingOrigins
+    .map((o) => o.toLowerCase())
+    .filter((o) => isCoveredRedirectOrigin(o, normPreflight));
+  return [...new Set([...normPreflight, ...carried])].sort();
 }
 
 /** Detect whether an update adds/removes any origin or Twitch matcher (triggers Consent Card re-prompt). */
@@ -336,12 +377,18 @@ export interface DownloadedRemoteAssets {
   readonly bankBytes: Uint8Array;
   readonly spatialBytes: Uint8Array | null;
   readonly finalOrigins: readonly string[];
+  readonly assetRedirects: readonly AssetRedirectRecord[];
+}
+
+function originOf(url: string): string {
+  return new URL(url).origin.toLowerCase();
 }
 
 /**
  * Step 2 of remote pack install (ONLY after user approves Consent Card): stream-download catalog,
  * bank, and optional spatial index with strict decoded byte caps, HTTPS-only redirects, CORS `*`,
- * and SHA-256 verification. Returns any redirected final origins so callers can re-check consent.
+ * and SHA-256 verification. Returns per-asset redirect origin pairs and final origins so callers
+ * can re-check consent accurately.
  */
 export async function downloadRemotePackAssets(
   manifest: PackManifestV1,
@@ -376,6 +423,10 @@ export async function downloadRemotePackAssets(
   if (!bankRes.ok) return { ok: false, issues: [bankRes.issue] };
 
   const finalUrls = [catRes.finalUrl, bankRes.finalUrl];
+  const assetRedirects: AssetRedirectRecord[] = [
+    { sourceOrigin: originOf(manifest.catalog.url), finalOrigin: originOf(catRes.finalUrl) },
+    { sourceOrigin: originOf(bank.url), finalOrigin: originOf(bankRes.finalUrl) },
+  ];
   let spatialBytes: Uint8Array | null = null;
   if (bank.spatialUrl && bank.spatialBytes !== undefined && bank.spatialSha256 !== undefined) {
     opts.onProgress?.("Downloading spatial index...");
@@ -390,6 +441,7 @@ export async function downloadRemotePackAssets(
     if (!spRes.ok) return { ok: false, issues: [spRes.issue] };
     spatialBytes = spRes.bytes;
     finalUrls.push(spRes.finalUrl);
+    assetRedirects.push({ sourceOrigin: originOf(bank.spatialUrl), finalOrigin: originOf(spRes.finalUrl) });
   }
 
   const finalOrigins = collectConsentOrigins(manifest, null, finalUrls);
@@ -400,6 +452,7 @@ export async function downloadRemotePackAssets(
       bankBytes: bankRes.bytes,
       spatialBytes,
       finalOrigins,
+      assetRedirects,
     },
   };
 }
