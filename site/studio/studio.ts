@@ -1050,12 +1050,14 @@ function openMediaFile(file: File): void {
     return;
   }
   const safeBlob = file.slice(0, file.size, resolved.mime);
-  const url = URL.createObjectURL(safeBlob);
-  if (!url.startsWith("blob:")) {
-    URL.revokeObjectURL(url);
+  const rawUrl = URL.createObjectURL(safeBlob);
+  const blobPrefix = `blob:${window.location.origin}/`;
+  const blobId = rawUrl.startsWith(blobPrefix) ? rawUrl.slice(blobPrefix.length) : "";
+  if (!/^[a-zA-Z0-9-]+$/.test(blobId)) {
+    URL.revokeObjectURL(rawUrl);
     return;
   }
-  mediaObjectUrl = url;
+  mediaObjectUrl = `${blobPrefix}${encodeURIComponent(blobId)}`;
   mediaLabel.textContent = file.name || "Pasted image";
   analyzeDrop.hidden = true;
   analyzeMediaWrap.hidden = false;
