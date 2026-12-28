@@ -328,9 +328,12 @@ function downloadBlob(blob: Blob, filename: string): void {
 
 function setStudioMode(mode: "analyze" | "build", updateHash = true): void {
   const isAnalyze = mode === "analyze";
-  if (!isAnalyze && mediaMode !== "none") {
-    stopMedia();
-    setStatus("idle", "Choose a photo, clip, or webcam to start.");
+  if (!isAnalyze) {
+    webcamStartToken += 1;
+    if (mediaMode !== "none") {
+      stopMedia();
+      setStatus("idle", "Choose a photo, clip, or webcam to start.");
+    }
   }
   tabAnalyze.setAttribute("aria-selected", String(isAnalyze));
   tabAnalyze.tabIndex = isAnalyze ? 0 : -1;
@@ -910,6 +913,7 @@ toggleAllBoxes.addEventListener("change", () => {
 // ---- Media lifecycle (image, video, webcam) ----------------------------------
 
 function stopMedia(): void {
+  webcamStartToken += 1;
   if (loopTimer !== null) {
     window.clearInterval(loopTimer);
     loopTimer = null;

@@ -578,32 +578,6 @@
   max-width: 52ch;
 }
 
-.studio-mapping-disclosure {
-  border-radius: var(--radius-md);
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-}
-
-.studio-mapping-summary {
-  padding: 13px 16px;
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: var(--fg-2);
-  cursor: pointer;
-  list-style-position: inside;
-}
-
-.studio-mapping-summary:hover {
-  color: var(--fg);
-}
-
-.studio-mapping-disclosure .studio-mapping-bar {
-  padding: 0 16px 16px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
 .studio-mapping-bar {
   display: flex;
   flex-direction: column;

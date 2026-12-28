@@ -814,9 +814,10 @@ function initWalkthroughVideos() {
   }
 }
 
-// Centralized Community Packs directory. Swap Hugging Face URLs to pinned commit SHAs once uploaded.
+// Centralized Community Packs directory (pinned to immutable Hugging Face commit SHAs).
 const TABLETOPCV_EXTENSION_ID = "";
 const EXT_ID_RE = /^[a-p]{32}$/;
+const HF_PACKS_BASE = "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/5d867e20c7a558fcc2c1e763e8e60aedb70f369f";
 
 const PACK_DIRECTORY = {
   toy: {
@@ -831,21 +832,21 @@ const PACK_DIRECTORY = {
     name: "Riftbound",
     cards: 1443,
     index: "Vector index + spatial",
-    url: "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/main/packs/riftbound/tabletopcv-pack.json",
+    url: `${HF_PACKS_BASE}/riftbound-pack.json`,
   },
   onepiece: {
     id: "onepiece",
     name: "One Piece",
     cards: 4995,
     index: "Vector index + spatial",
-    url: "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/main/packs/onepiece/tabletopcv-pack.json",
+    url: `${HF_PACKS_BASE}/onepiece-pack.json`,
   },
   yugioh: {
     id: "yugioh",
     name: "Yu-Gi-Oh!",
     cards: 14606,
     index: "Vector index",
-    url: "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/main/packs/yugioh/tabletopcv-pack.json",
+    url: `${HF_PACKS_BASE}/yugioh-pack.json`,
   },
 };
 
