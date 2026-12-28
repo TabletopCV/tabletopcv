@@ -1024,8 +1024,11 @@ export async function fetchVerifiedPackBytes(
 
   if (opts.requireCorsWildcard) {
     const acao = resp.headers?.get("access-control-allow-origin")?.trim() || null;
+    const rawOrigin = typeof globalThis.location?.origin === "string" ? globalThis.location.origin.trim() : "";
+    const pageOrigin = rawOrigin !== "" && rawOrigin !== "null" ? rawOrigin : null;
+    const allowedEcho = pageOrigin !== null && acao === pageOrigin;
     if (acao !== null) {
-      if (acao !== "*") {
+      if (acao !== "*" && !allowedEcho) {
         try {
           await resp.body?.cancel();
         } catch {
@@ -1036,7 +1039,7 @@ export async function fetchVerifiedPackBytes(
           issue: {
             code: "CORS_MISSING",
             path,
-            message: `expected Access-Control-Allow-Origin: * (got ${JSON.stringify(acao)})`,
+            message: `expected Access-Control-Allow-Origin: *${pageOrigin ? ` or ${pageOrigin}` : ""} (got ${JSON.stringify(acao)})`,
           },
         };
       }

@@ -477,6 +477,7 @@ function renderDocsShell({
       </a>
       <nav class="tcv-nav" aria-label="Primary">
         <a href="/demo/">Demo</a>
+        <a href="/studio/">Studio</a>
         <a href="/docs/" aria-current="page">Docs</a>
         <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
         <button type="button" class="tcv-theme-toggle" id="theme-toggle">

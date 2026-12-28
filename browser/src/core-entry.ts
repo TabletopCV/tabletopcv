@@ -98,6 +98,16 @@ export { CropDiffCache, DEFAULT_CROP_DIFF_THRESHOLD } from "./crop-diff.js";
 export { DEFAULT_TILE_MAD_THRESHOLD, type NormalizedTileRect, TileMadGate, type TileMadResult } from "./tile-mad.js";
 export { type AABB, type Candidate, type Point, type Quad, type Rect } from "./boxes.js";
 export { type EmbeddingBank } from "./bank.js";
+export {
+  buildBrowserPack,
+  type BrowserPackItem,
+  type BuildBrowserPackInput,
+  type BuiltBrowserPack,
+  buildZipBytes,
+  encodeBankBinary,
+  type EncodeBankBinaryInput,
+  type ZipEntryInput,
+} from "./bank-writer.js";
 export { analysisSize, captureFrame, type FrameSource, MAX_ANALYSIS_WIDTH, MIN_ANALYSIS_WIDTH } from "./capture.js";
 export { BACK_CLASS, FACE_CLASS, HAND_CLASS } from "./detector/decode.js";
 export { type Frame, type FrameDetector } from "./detector/detector.js";

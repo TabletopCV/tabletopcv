@@ -69,6 +69,7 @@ let resvgInitPromise = null;
 
 function adaptiveBrandHeader(activeRoute, repoUrl) {
   const demoCurrent = activeRoute === "demo" ? ' aria-current="page"' : "";
+  const studioCurrent = activeRoute === "studio" ? ' aria-current="page"' : "";
   return `<header class="tcv-header">
   <div class="tcv-header-inner">
     <a class="tcv-brand" href="/" aria-label="TabletopCV home">
@@ -83,6 +84,7 @@ function adaptiveBrandHeader(activeRoute, repoUrl) {
     </a>
     <nav class="tcv-nav" aria-label="Primary">
       <a href="/demo/"${demoCurrent}>Demo</a>
+      <a href="/studio/"${studioCurrent}>Studio</a>
       <a href="/docs/">Docs</a>
       <a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
       <button type="button" class="tcv-theme-toggle" id="theme-toggle">
@@ -584,6 +586,7 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
   mkdirSync(join(out, "packs"), { recursive: true });
   mkdirSync(join(out, "privacy"), { recursive: true });
   mkdirSync(join(out, "inspect"), { recursive: true });
+  mkdirSync(join(out, "studio"), { recursive: true });
 
   // 1. Copy self-hosted variable Latin .woff2 fonts & collect SIL OFL 1.1 notices.
   const fontNotices = [];
@@ -600,6 +603,8 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
   }
   copyFileSync(join(publicDir, "packs", "index.html"), join(out, "packs", "index.html"));
   copyFileSync(join(publicDir, "privacy", "index.html"), join(out, "privacy", "index.html"));
+  copyFileSync(join(publicDir, "studio", "index.html"), join(out, "studio", "index.html"));
+  copyFileSync(join(publicDir, "studio", "studio.css"), join(out, "studio", "studio.css"));
   const toyPackResult = buildHostedToyPack({ toy, toyPackDir: toyPack, out });
 
   const mediaBundle = media ? bundleDeployMedia(media, out) : null;
@@ -851,6 +856,11 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
     ...shared,
     entryPoints: { inspect: join(browserRoot, "demo", "inspect.ts") },
     outdir: join(out, "inspect"),
+  });
+  await build({
+    ...shared,
+    entryPoints: { studio: join(siteRoot, "studio", "studio.ts") },
+    outdir: join(out, "studio"),
   });
   for (const name of ["theme.css", "demo.css", "inspect.css"]) {
     copyFileSync(join(browserRoot, "demo", name), join(out, "inspect", name));

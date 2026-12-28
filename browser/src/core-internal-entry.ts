@@ -4,6 +4,7 @@
 // hover-layer math, and tilted retry utilities. No semver stability guarantee.
 
 export { parseBank } from "./bank.js";
+export { crc32, encodeFp16, encodeFp16Vector, l2NormalizeFloat32 } from "./bank-writer.js";
 export { iou, nonMaxSuppression } from "./boxes.js";
 export {
   CROP_SIG_LEN,

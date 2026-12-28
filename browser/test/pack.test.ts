@@ -403,7 +403,7 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     });
     expect(browserCorsOk.ok).toBe(true);
 
-    // Browser CORS response with an explicit non-wildcard ACAO is rejected.
+    // Browser CORS response with an explicit non-wildcard ACAO is rejected when it does not match location.origin.
     const wrongOrigin = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
       maxBytes: PACK_LIMITS.bankBytes,
       requireCorsWildcard: true,
@@ -412,6 +412,58 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     });
     expect(wrongOrigin.ok).toBe(false);
     if (!wrongOrigin.ok) expect(wrongOrigin.issue.code).toBe("CORS_MISSING");
+
+    // Hugging Face git-tracked JSON echoes the request Origin header; accept exact match with location.origin.
+    const prevLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+    try {
+      for (const origin of ["https://tabletop.cv", "chrome-extension://abcdefghijklmnopabcdefghijklmnop"]) {
+        Object.defineProperty(globalThis, "location", {
+          configurable: true,
+          value: { origin },
+        });
+        const echoedOk = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+          maxBytes: PACK_LIMITS.manifestBytes,
+          expectedBytes: payload.byteLength,
+          expectedSha256: sha,
+          requireCorsWildcard: true,
+          fetchFn: async () =>
+            makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+              "access-control-allow-origin": origin,
+            }, "cors"),
+        });
+        expect(echoedOk.ok, origin).toBe(true);
+
+        const echoedMismatch = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+          maxBytes: PACK_LIMITS.manifestBytes,
+          requireCorsWildcard: true,
+          fetchFn: async () =>
+            makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+              "access-control-allow-origin": "https://evil.example",
+            }, "cors"),
+        });
+        expect(echoedMismatch.ok, `mismatch for ${origin}`).toBe(false);
+        if (!echoedMismatch.ok) expect(echoedMismatch.issue.code).toBe("CORS_MISSING");
+      }
+
+      // Opaque "null" page origin never permits ACAO: null.
+      Object.defineProperty(globalThis, "location", {
+        configurable: true,
+        value: { origin: "null" },
+      });
+      const nullOrigin = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+        maxBytes: PACK_LIMITS.manifestBytes,
+        requireCorsWildcard: true,
+        fetchFn: async () =>
+          makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+            "access-control-allow-origin": "null",
+          }, "cors"),
+      });
+      expect(nullOrigin.ok).toBe(false);
+      if (!nullOrigin.ok) expect(nullOrigin.issue.code).toBe("CORS_MISSING");
+    } finally {
+      if (prevLocation) Object.defineProperty(globalThis, "location", prevLocation);
+      else Reflect.deleteProperty(globalThis, "location");
+    }
 
     // Opaque responses (even with status 0) are rejected with CORS_MISSING.
     const opaqueResp = Object.assign(new Response(null, { status: 200 }), {});

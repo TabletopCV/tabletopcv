@@ -814,8 +814,132 @@ function initWalkthroughVideos() {
   }
 }
 
+// Centralized Community Packs directory. Swap Hugging Face URLs to pinned commit SHAs once uploaded.
+const TABLETOPCV_EXTENSION_ID = "";
+const EXT_ID_STORE = "tcv-ext-id";
+const EXT_ID_RE = /^[a-p]{32}$/;
+
+const PACK_DIRECTORY = {
+  toy: {
+    id: "toy-game",
+    name: "Toy Card Game",
+    cards: 20,
+    index: "Vector index",
+    url: "https://tabletop.cv/packs/toy/tabletopcv-pack.json",
+  },
+  riftbound: {
+    id: "riftbound",
+    name: "Riftbound",
+    cards: 1443,
+    index: "Vector index + spatial",
+    url: "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/main/packs/riftbound/tabletopcv-pack.json",
+  },
+  onepiece: {
+    id: "onepiece",
+    name: "One Piece",
+    cards: 4995,
+    index: "Vector index + spatial",
+    url: "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/main/packs/onepiece/tabletopcv-pack.json",
+  },
+  yugioh: {
+    id: "yugioh",
+    name: "Yu-Gi-Oh!",
+    cards: 14606,
+    index: "Vector index",
+    url: "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/main/packs/yugioh/tabletopcv-pack.json",
+  },
+};
+
+function resolveExtensionId() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const paramId = params.get("extId")?.trim() ?? "";
+    if (EXT_ID_RE.test(paramId)) {
+      try {
+        localStorage.setItem(EXT_ID_STORE, paramId);
+      } catch {
+        // Storage blocked; use query override for this page view.
+      }
+      return paramId;
+    }
+    const stored = localStorage.getItem(EXT_ID_STORE)?.trim() ?? "";
+    if (EXT_ID_RE.test(stored)) return stored;
+  } catch {
+    // Ignore storage/URL parsing errors.
+  }
+  return EXT_ID_RE.test(TABLETOPCV_EXTENSION_ID) ? TABLETOPCV_EXTENSION_ID : "";
+}
+
+function sendInstallPackMessage(extId, url) {
+  return new Promise((resolve) => {
+    const runtime = globalThis.chrome?.runtime;
+    if (!extId || !runtime || typeof runtime.sendMessage !== "function") {
+      resolve({ ok: false, reason: "missing" });
+      return;
+    }
+    try {
+      runtime.sendMessage(extId, { type: "install-pack", url }, (response) => {
+        const lastError = runtime.lastError;
+        if (lastError) {
+          resolve({ ok: false, reason: lastError.message || "unavailable" });
+          return;
+        }
+        resolve({ ok: true, response });
+      });
+    } catch {
+      resolve({ ok: false, reason: "exception" });
+    }
+  });
+}
+
+function initPackDirectory() {
+  const buttons = document.querySelectorAll(".pack-install-btn[data-pack-key]");
+  if (buttons.length === 0) return;
+
+  for (const btn of buttons) {
+    const key = btn.getAttribute("data-pack-key");
+    const entry = key ? PACK_DIRECTORY[key] : null;
+    if (!entry) continue;
+
+    btn.addEventListener("click", async () => {
+      const card = btn.closest(".pack-card");
+      const status = card?.querySelector(".pack-status");
+      const extId = resolveExtensionId();
+
+      if (extId) {
+        const res = await sendInstallPackMessage(extId, entry.url);
+        if (res.ok) {
+          if (status instanceof HTMLElement) {
+            status.textContent = `Sent ${entry.name} to TabletopCV. Confirm the origin prompt in the extension.`;
+            status.dataset.tone = "ready";
+            status.hidden = false;
+          }
+          return;
+        }
+      }
+
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(entry.url);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+
+      if (status instanceof HTMLElement) {
+        status.textContent = copied
+          ? "Copied pack URL. Open TabletopCV Pack Manager, choose Add Pack by HTTPS URL, or install the Chrome extension when live."
+          : `Pack URL: ${entry.url}`;
+        status.dataset.tone = copied ? "info" : "warn";
+        status.hidden = false;
+      }
+    });
+  }
+}
+
 initThemeToggle();
 initCommunityShowcase();
+initPackDirectory();
 void initHeroStage();
 initPathTabs();
 initCopyButtons();

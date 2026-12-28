@@ -158,6 +158,20 @@ export {
 } from "./board-graph.js";
 export { type AABB, type Candidate, iou, nonMaxSuppression, type Point, type Quad, type Rect } from "./boxes.js";
 export { type EmbeddingBank, parseBank } from "./bank.js";
+export {
+  buildBrowserPack,
+  type BrowserPackItem,
+  type BuildBrowserPackInput,
+  type BuiltBrowserPack,
+  buildZipBytes,
+  crc32,
+  encodeBankBinary,
+  type EncodeBankBinaryInput,
+  encodeFp16,
+  encodeFp16Vector,
+  l2NormalizeFloat32,
+  type ZipEntryInput,
+} from "./bank-writer.js";
 export { languageName, viewerLanguage } from "./language.js";
 export { type AnalysisMode, cadenceMs, type GeometricScope, type MeasuredPacingOption, type SessionMode } from "./cadence.js";
 export { analysisSize, captureFrame, type FrameSource, MAX_ANALYSIS_WIDTH, MIN_ANALYSIS_WIDTH } from "./capture.js";

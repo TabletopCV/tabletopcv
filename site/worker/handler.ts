@@ -75,6 +75,21 @@ export function cspForPath(pathname: string): string {
       "frame-ancestors 'none'",
     ].join("; ");
   }
+  if (pathname === "/studio" || pathname.startsWith("/studio/")) {
+    return [
+      "default-src 'none'",
+      "script-src 'self' 'wasm-unsafe-eval'",
+      "worker-src 'self' blob:",
+      "connect-src 'self' https://huggingface.co/ https://*.hf.co https://api.scryfall.com https://cards.scryfall.io",
+      "img-src 'self' blob: data:",
+      "media-src 'self' blob:",
+      "style-src 'self'",
+      "font-src 'self'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'none'",
+    ].join("; ");
+  }
   return [
     "default-src 'none'",
     "script-src 'self'",
@@ -94,12 +109,21 @@ export function isPublicPackPath(pathname: string): boolean {
   return pathname === "/packs/toy" || pathname.startsWith("/packs/toy/");
 }
 
+function isStudioPath(pathname: string): boolean {
+  return pathname === "/studio" || pathname.startsWith("/studio/");
+}
+
 function withSecurityHeaders(response: Response, pathname: string): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Frame-Options", "DENY");
-  headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  headers.set(
+    "Permissions-Policy",
+    isStudioPath(pathname)
+      ? "camera=(self), microphone=(), geolocation=()"
+      : "camera=(), microphone=(), geolocation=()",
+  );
 
   if (isPublicPackPath(pathname)) {
     headers.set("Access-Control-Allow-Origin", "*");

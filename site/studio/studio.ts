@@ -1,0 +1,1599 @@
+// SPDX-License-Identifier: Apache-2.0
+// TabletopCV Studio (/studio/): 100% browser-local Analyze + No-Code Game Pack Builder.
+// Reuses `@tabletopcv/core` modules and the shared chunked ONNX Runtime WebGPU/WASM assets at /lib/.
+// Zero images, card art, or video frames ever leave the user's device.
+
+import { type EmbeddingBank, parseBankBinary } from "../../browser/src/bank.js";
+import {
+  buildBrowserPack,
+  type BrowserPackItem,
+  type BuiltBrowserPack,
+} from "../../browser/src/bank-writer.js";
+import { type Point, type Quad } from "../../browser/src/boxes.js";
+import { analysisSize } from "../../browser/src/capture.js";
+import { HAND_CLASS } from "../../browser/src/detector/decode.js";
+import { Detector, type DetectorSettings, type Frame } from "../../browser/src/detector/detector.js";
+import { pointInQuad, quadTiltDeg } from "../../browser/src/detector/quad.js";
+import { Embedder, type EmbedderSettings } from "../../browser/src/embedder.js";
+import { groupsByKey } from "../../browser/src/identity.js";
+import {
+  createModelSessionCache,
+  loadRelease,
+  loadSpatial,
+  type LoadedRelease,
+} from "../../browser/src/load.js";
+import { configureOrt } from "../../browser/src/ort.js";
+import {
+  UNIVERSAL_MODEL_PROFILE,
+  validatePackBankBytes,
+  validatePackCatalog,
+  validatePackManifest,
+} from "../../browser/src/pack.js";
+import { type BoxResult, type FrameAnalysis, Pipeline } from "../../browser/src/pipeline.js";
+import {
+  type CatalogCard,
+  parseCatalog,
+  sha256HexWebCrypto,
+} from "../../browser/src/release.js";
+import { type CardAppearance, CardAppearanceScanner } from "../../browser/src/scanner.js";
+
+// Pinned Hugging Face revision matching browser/scripts/pages.mjs and site/worker/handler.ts.
+const DEMO_V020_BASE =
+  "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/12628bdd2afaabbb43f75ffc53c80ad9a2af3928";
+
+const REMOTE_GAMES = {
+  riftbound: {
+    label: "Riftbound",
+    releaseUrl: `${DEMO_V020_BASE}/riftbound-release.json`,
+    spatialUrl: `${DEMO_V020_BASE}/riftbound-spatial.json`,
+  },
+  onepiece: {
+    label: "One Piece",
+    releaseUrl: `${DEMO_V020_BASE}/onepiece-release.json`,
+    spatialUrl: `${DEMO_V020_BASE}/onepiece-spatial.json`,
+  },
+  yugioh: {
+    label: "Yu-Gi-Oh!",
+    releaseUrl: `${DEMO_V020_BASE}/yugioh-release.json`,
+    spatialUrl: `${DEMO_V020_BASE}/yugioh-spatial.json`,
+  },
+} as const;
+
+type RemoteGameKey = keyof typeof REMOTE_GAMES;
+
+const PINNED_DETECTOR = {
+  url: `${DEMO_V020_BASE}/detector.onnx`,
+  sha256: "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03",
+  bytes: 9_117_668,
+  settings: {
+    inputName: "images",
+    outputName: "output",
+    letterbox: { width: 960, height: 544, pad: 114 },
+    anchors: 10710,
+    classes: ["face", "back", "hand"],
+    decode: { threshold: 0.3, nmsIou: 0.45, maxProposals: 80, handThreshold: 0.55 },
+    faceClass: 0,
+    minCropPx: 24,
+    quadOutput: true,
+    handClass: 2,
+  } satisfies DetectorSettings,
+};
+
+const PINNED_RECOGNIZER = {
+  url: `${DEMO_V020_BASE}/recognizer.onnx`,
+  id: "univ-occ-v2-dinov2-s",
+  sha256: "bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06",
+  bytes: 22_331_558,
+  settings: {
+    inputName: "image",
+    outputName: "embedding",
+    inputSize: 224,
+    dim: 256,
+  } satisfies EmbedderSettings,
+};
+
+const RESERVED_IDS = new Set([
+  "tabletopcv",
+  "cardvision",
+  "default",
+  "system",
+  "builtin",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+interface ActiveEngine {
+  key: string;
+  label: string;
+  pipeline: Pipeline;
+  names: Map<string, string>;
+  analysisWidth: { min: number; max: number };
+}
+
+interface CustomPackBundle {
+  label: string;
+  packId: string;
+  bank: EmbeddingBank;
+  cards: CatalogCard[];
+  acceptTau: number;
+  acceptDelta: number;
+  rotationRetry: boolean;
+}
+
+interface QueuedCard {
+  file: File;
+  filename: string;
+  id: string;
+  name: string;
+  externalIds?: Record<string, string>;
+}
+
+const byId = <T extends HTMLElement>(id: string): T => {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`Missing required element #${id}`);
+  return el as T;
+};
+
+// Shared DOM references.
+const tabAnalyze = byId<HTMLButtonElement>("studio-tab-analyze");
+const tabBuild = byId<HTMLButtonElement>("studio-tab-build");
+const panelAnalyze = byId<HTMLElement>("panel-analyze");
+const panelBuild = byId<HTMLElement>("panel-build");
+
+// Analyze DOM.
+const gameSelect = byId<HTMLSelectElement>("analyze-game");
+const optBuiltPack = byId<HTMLOptionElement>("opt-built-pack");
+const localPackInput = byId<HTMLInputElement>("local-pack-input");
+const statusWrap = byId<HTMLDivElement>("analyze-status");
+const statusDot = byId<HTMLElement>("analyze-status-dot");
+const statusText = byId<HTMLSpanElement>("analyze-status-text");
+const analyzeStage = byId<HTMLDivElement>("analyze-stage");
+const analyzeDrop = byId<HTMLDivElement>("analyze-drop");
+const mediaInput = byId<HTMLInputElement>("media-input");
+const btnWebcamStart = byId<HTMLButtonElement>("btn-webcam-start");
+const analyzeMediaWrap = byId<HTMLDivElement>("analyze-media-wrap");
+const analyzeImg = byId<HTMLImageElement>("analyze-img");
+const analyzeVideo = byId<HTMLVideoElement>("analyze-video");
+const analyzeCanvas = byId<HTMLCanvasElement>("analyze-canvas");
+const hoverPill = byId<HTMLDivElement>("analyze-hover-pill");
+const hoverPillName = byId<HTMLElement>("hover-pill-name");
+const hoverPillMeta = byId<HTMLSpanElement>("hover-pill-meta");
+const analyzeStageBar = byId<HTMLDivElement>("analyze-stage-bar");
+const mediaLabel = byId<HTMLSpanElement>("media-label");
+const btnWebcamPause = byId<HTMLButtonElement>("btn-webcam-pause");
+const btnWebcamMirror = byId<HTMLButtonElement>("btn-webcam-mirror");
+const btnWebcamStop = byId<HTMLButtonElement>("btn-webcam-stop");
+const btnAnalyzeClear = byId<HTMLButtonElement>("btn-analyze-clear");
+const toggleAllBoxes = byId<HTMLInputElement>("toggle-all-boxes");
+const analyzeError = byId<HTMLParagraphElement>("analyze-error");
+const detectedCount = byId<HTMLSpanElement>("detected-count");
+const detectedEmpty = byId<HTMLParagraphElement>("detected-empty");
+const detectedList = byId<HTMLUListElement>("detected-list");
+const timelineCount = byId<HTMLSpanElement>("timeline-count");
+const timelineEmpty = byId<HTMLParagraphElement>("timeline-empty");
+const timelineList = byId<HTMLUListElement>("timeline-list");
+const btnCopyChapters = byId<HTMLButtonElement>("btn-copy-chapters");
+const btnExportCsv = byId<HTMLButtonElement>("btn-export-csv");
+const btnExportJson = byId<HTMLButtonElement>("btn-export-json");
+const exportNote = byId<HTMLParagraphElement>("export-note");
+
+// Build DOM.
+const buildDrop = byId<HTMLDivElement>("build-drop");
+const cardFolderInput = byId<HTMLInputElement>("card-folder-input");
+const cardFilesInput = byId<HTMLInputElement>("card-files-input");
+const csvMapInput = byId<HTMLInputElement>("csv-map-input");
+const scryfallFileInput = byId<HTMLInputElement>("scryfall-file-input");
+const scryfallSetInput = byId<HTMLInputElement>("scryfall-set-input");
+const btnFetchScryfall = byId<HTMLButtonElement>("btn-fetch-scryfall");
+const mappingStatus = byId<HTMLParagraphElement>("mapping-status");
+const queuedCount = byId<HTMLSpanElement>("queued-count");
+const queuedEmpty = byId<HTMLParagraphElement>("queued-empty");
+const queuedList = byId<HTMLUListElement>("queued-list");
+const packDisplayName = byId<HTMLInputElement>("pack-display-name");
+const packShortName = byId<HTMLInputElement>("pack-short-name");
+const packFormat = byId<HTMLSelectElement>("pack-format");
+const packTwitchCat = byId<HTMLInputElement>("pack-twitch-cat");
+const btnBuildPack = byId<HTMLButtonElement>("btn-build-pack");
+const btnBuildCancel = byId<HTMLButtonElement>("btn-build-cancel");
+const buildProgressWrap = byId<HTMLDivElement>("build-progress-wrap");
+const buildProgressBar = byId<HTMLDivElement>("build-progress-bar");
+const buildProgressFill = byId<HTMLDivElement>("build-progress-fill");
+const buildProgressText = byId<HTMLParagraphElement>("build-progress-text");
+const buildError = byId<HTMLParagraphElement>("build-error");
+const buildReceipt = byId<HTMLDivElement>("build-receipt");
+const receiptPackId = byId<HTMLElement>("receipt-pack-id");
+const receiptCardCount = byId<HTMLElement>("receipt-card-count");
+const receiptBankSize = byId<HTMLElement>("receipt-bank-size");
+const receiptSha = byId<HTMLElement>("receipt-sha");
+const btnTestAnalyze = byId<HTMLButtonElement>("btn-test-analyze");
+const btnDownloadZip = byId<HTMLButtonElement>("btn-download-zip");
+
+// Runtime state.
+configureOrt({ wasmPaths: "/lib/", wasmThreads: 1 });
+const modelCache = createModelSessionCache();
+let cachedCustomDetector: Detector | null = null;
+let cachedCustomEmbedder: Embedder | null = null;
+let activeEngine: ActiveEngine | null = null;
+let activeLoadedRelease: LoadedRelease | null = null;
+let activeScanner: CardAppearanceScanner | null = null;
+let customBuiltBundle: CustomPackBundle | null = null;
+let customLocalBundle: CustomPackBundle | null = null;
+let lastBuiltPack: BuiltBrowserPack | null = null;
+let lastAnalysis: FrameAnalysis | null = null;
+let hoveredBoxIdx: number | null = null;
+
+// Media state.
+let mediaMode: "none" | "image" | "video" | "webcam" = "none";
+let mediaObjectUrl: string | null = null;
+let webcamStream: MediaStream | null = null;
+let webcamPaused = false;
+let webcamMirrored = false;
+let loopTimer: number | null = null;
+let analyzeInFlight = false;
+let lastWebcamStartMs = 0;
+
+// Build state.
+let queuedCards: QueuedCard[] = [];
+let buildAbort: AbortController | null = null;
+
+const offscreenCanvas = document.createElement("canvas");
+const offscreenCtx = offscreenCanvas.getContext("2d", { willReadFrequently: true });
+
+// ---- Utilities ---------------------------------------------------------------
+
+function setStatus(tone: "idle" | "busy" | "ready" | "error", text: string): void {
+  statusWrap.dataset.tone = tone;
+  statusDot.dataset.tone = tone;
+  statusText.textContent = text;
+}
+
+function showError(el: HTMLElement, text: string | null): void {
+  el.textContent = text ?? "";
+  el.hidden = text === null;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatTimestamp(sec: number): string {
+  const whole = Math.max(0, Math.floor(sec));
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function csvCell(value: string): string {
+  const neutralized = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  if (/[",\n\r]/.test(neutralized)) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
+function slugifyPackId(raw: string): string {
+  const slug = raw
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/g, "");
+  if (!slug || slug.length < 2) return "custom-tcg-pack";
+  if (RESERVED_IDS.has(slug)) return `${slug}-pack`;
+  return slug;
+}
+
+function deriveCardFromFilename(filename: string, index: number): { id: string; name: string } {
+  const base = filename.split(/[\\/]/).pop() ?? filename;
+  const stem = base.replace(/\.[^.]+$/, "").trim();
+  const cleanId = stem
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48) || `CARD-${String(index + 1).padStart(3, "0")}`;
+
+  // Strip trailing numeric collector suffixes like "_001" or "-12a" when building display name.
+  const withoutTrailingNum = stem
+    .replace(/[_.\-\s]+(?:v?\d+[a-z]?)$/i, "")
+    .replace(/[_.\-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const title = (withoutTrailingNum || stem || `Card ${index + 1}`)
+    .split(" ")
+    .map((w) => (w.length > 0 ? w[0]!.toUpperCase() + w.slice(1) : ""))
+    .join(" ");
+  return { id: cleanId, name: title };
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---- Mode switching ----------------------------------------------------------
+
+function setStudioMode(mode: "analyze" | "build", updateHash = true): void {
+  const isAnalyze = mode === "analyze";
+  tabAnalyze.setAttribute("aria-selected", String(isAnalyze));
+  tabBuild.setAttribute("aria-selected", String(!isAnalyze));
+  panelAnalyze.hidden = !isAnalyze;
+  panelBuild.hidden = isAnalyze;
+  if (updateHash) {
+    const nextHash = isAnalyze ? "#analyze" : "#build";
+    if (location.hash !== nextHash) history.replaceState(null, "", nextHash);
+  }
+}
+
+tabAnalyze.addEventListener("click", () => setStudioMode("analyze"));
+tabBuild.addEventListener("click", () => setStudioMode("build"));
+window.addEventListener("hashchange", () => {
+  if (location.hash === "#build") setStudioMode("build", false);
+  else if (location.hash === "#analyze") setStudioMode("analyze", false);
+});
+
+// ---- Model fetching & caching ------------------------------------------------
+
+async function fetchPinnedBytes(url: string, expectedBytes: number, expectedSha256: string, label: string): Promise<Uint8Array> {
+  const resp = await fetch(url, { mode: "cors", credentials: "omit", referrerPolicy: "no-referrer" });
+  if (!resp.ok) throw new Error(`${label}: HTTP ${resp.status}`);
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength !== expectedBytes) {
+    throw new Error(`${label}: received ${buf.byteLength} bytes, expected ${expectedBytes}`);
+  }
+  const actualSha = await sha256HexWebCrypto(buf);
+  if (actualSha !== expectedSha256) {
+    throw new Error(`${label}: SHA-256 verification failed`);
+  }
+  return new Uint8Array(buf);
+}
+
+async function ensureCustomEmbedder(): Promise<Embedder> {
+  if (cachedCustomEmbedder) return cachedCustomEmbedder;
+  for (const cached of modelCache.embedders.values()) {
+    if (cached instanceof Embedder) {
+      cachedCustomEmbedder = cached;
+      return cached;
+    }
+  }
+  buildProgressText.textContent = "Downloading universal recognizer (~22 MB, cached in session)...";
+  const bytes = await fetchPinnedBytes(
+    PINNED_RECOGNIZER.url,
+    PINNED_RECOGNIZER.bytes,
+    PINNED_RECOGNIZER.sha256,
+    "recognizer",
+  );
+  buildProgressText.textContent = "Starting local recognizer (WebGPU / WASM)...";
+  const emb = await Embedder.create(bytes, PINNED_RECOGNIZER.settings, ["webgpu", "wasm"]);
+  if (!emb) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
+  cachedCustomEmbedder = emb;
+  return emb;
+}
+
+async function ensureCustomDetector(): Promise<Detector> {
+  if (cachedCustomDetector) return cachedCustomDetector;
+  for (const cached of modelCache.detectors.values()) {
+    if (cached instanceof Detector) {
+      cachedCustomDetector = cached;
+      return cached;
+    }
+  }
+  setStatus("busy", "Downloading card detector (~9 MB, cached across games)...");
+  const bytes = await fetchPinnedBytes(
+    PINNED_DETECTOR.url,
+    PINNED_DETECTOR.bytes,
+    PINNED_DETECTOR.sha256,
+    "detector",
+  );
+  const det = await Detector.create(bytes, PINNED_DETECTOR.settings, ["webgpu", "wasm"]);
+  if (!det) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
+  cachedCustomDetector = det;
+  return det;
+}
+
+function buildPipelineFromBundle(bundle: CustomPackBundle, detector: Detector, embedder: Embedder): ActiveEngine {
+  const names = new Map(bundle.cards.map((c) => [c.id, c.name]));
+  const groupsList = groupsByKey(bundle.bank.ids, names);
+  const representative = new Map<string, string>();
+  for (const members of groupsList) {
+    const rep = members[0]!;
+    for (let i = 1; i < members.length; i += 1) {
+      representative.set(members[i]!, rep);
+    }
+  }
+  const pipeline = new Pipeline({
+    detector,
+    embedder,
+    bank: bundle.bank,
+    names,
+    identityGroups: { version: 1, groups: groupsList, representative },
+    identityDisplay: "best-printing",
+    classNames: PINNED_DETECTOR.settings.classes,
+    accept: {
+      tau: bundle.acceptTau,
+      delta: bundle.acceptDelta,
+      rotationRetry: bundle.rotationRetry,
+    },
+    minCropPx: PINNED_DETECTOR.settings.minCropPx,
+    hoverSelection: "accepted-nms",
+  });
+  return {
+    key: bundle.packId,
+    label: bundle.label,
+    pipeline,
+    names,
+    analysisWidth: { min: 720, max: 1920 },
+  };
+}
+
+async function ensureActiveEngine(): Promise<ActiveEngine> {
+  const choice = gameSelect.value;
+  if (activeEngine && activeEngine.key === choice) return activeEngine;
+
+  showError(analyzeError, null);
+  activeScanner = null;
+  resetTimelineUi();
+
+  if (choice === "built" && customBuiltBundle) {
+    setStatus("busy", `Preparing ${customBuiltBundle.label}...`);
+    const [detector, embedder] = await Promise.all([ensureCustomDetector(), ensureCustomEmbedder()]);
+    activeLoadedRelease = null;
+    activeEngine = buildPipelineFromBundle(customBuiltBundle, detector, embedder);
+    activeEngine.key = "built";
+    setStatus("ready", `${customBuiltBundle.label} ready (${customBuiltBundle.bank.ids.length} cards, ${detector.ep}).`);
+    return activeEngine;
+  }
+
+  if (choice === "local-pack" && customLocalBundle) {
+    setStatus("busy", `Preparing ${customLocalBundle.label}...`);
+    const [detector, embedder] = await Promise.all([ensureCustomDetector(), ensureCustomEmbedder()]);
+    activeLoadedRelease = null;
+    activeEngine = buildPipelineFromBundle(customLocalBundle, detector, embedder);
+    activeEngine.key = "local-pack";
+    setStatus("ready", `${customLocalBundle.label} ready (${customLocalBundle.bank.ids.length} cards, ${detector.ep}).`);
+    return activeEngine;
+  }
+
+  const key: RemoteGameKey = choice in REMOTE_GAMES ? (choice as RemoteGameKey) : "riftbound";
+  const cfg = REMOTE_GAMES[key];
+  setStatus("busy", `Loading ${cfg.label} models (~32 MB once, cached across games)...`);
+  const loaded = await loadRelease(cfg.releaseUrl, {
+    wasmPaths: "/lib/",
+    modelCache,
+    onProgress: (p) => {
+      if (p.phase === "downloading" && p.bytes) {
+        setStatus("busy", `Downloading ${cfg.label} (${formatBytes(p.bytes)})...`);
+      } else if (p.phase === "preparing") {
+        setStatus("busy", `Preparing ${cfg.label} on your device...`);
+      }
+    },
+  });
+  try {
+    const sp = await loadSpatial(loaded, cfg.spatialUrl, { lazy: true });
+    loaded.pipeline.setSpatial(sp.stage);
+  } catch {
+    // Spatial reranking is optional; continue with base vector matching.
+  }
+
+  activeLoadedRelease = loaded;
+  activeEngine = {
+    key,
+    label: cfg.label,
+    pipeline: loaded.pipeline,
+    names: loaded.names,
+    analysisWidth: loaded.release.runtime.analysisWidth,
+  };
+  setStatus("ready", `${cfg.label} ready (${loaded.release.bank.cardCount.toLocaleString()} cards, ${loaded.backend.detector}).`);
+  return activeEngine;
+}
+
+gameSelect.addEventListener("change", () => {
+  activeEngine = null;
+  lastAnalysis = null;
+  hoveredBoxIdx = null;
+  activeScanner = null;
+  resetTimelineUi();
+  clearCanvas();
+  renderDetectedList([]);
+  if (mediaMode !== "none") {
+    void ensureActiveEngine().then(() => {
+      if (mediaMode === "image") void analyzeCurrentImage();
+    }).catch((err) => {
+      setStatus("error", "Could not load selected game.");
+      showError(analyzeError, err instanceof Error ? err.message : String(err));
+    });
+  } else {
+    setStatus("idle", "Choose a photo, clip, or webcam to start.");
+  }
+});
+
+// Load a local Pack v1 folder into Analyze mode.
+localPackInput.addEventListener("change", async () => {
+  const files = Array.from(localPackInput.files ?? []);
+  localPackInput.value = "";
+  if (files.length === 0) return;
+  showError(analyzeError, null);
+  try {
+    const byName = new Map<string, File>();
+    for (const f of files) {
+      const base = f.name;
+      if (!byName.has(base)) byName.set(base, f);
+    }
+    const manifestFile = byName.get("tabletopcv-pack.json");
+    if (!manifestFile) throw new Error("Selected folder is missing tabletopcv-pack.json.");
+    const manifestRaw = JSON.parse(await manifestFile.text()) as unknown;
+    const val = validatePackManifest(manifestRaw, { expectedMode: "local", modelProfile: UNIVERSAL_MODEL_PROFILE });
+    if (!val.ok || !val.manifest) {
+      throw new Error(val.issues.map((i) => i.message).join("; "));
+    }
+    const catPath = val.manifest.catalog.path!;
+    const bankRef = val.manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE) ?? val.manifest.banks[0]!;
+    const bankPath = bankRef.path!;
+    const catFile = byName.get(catPath);
+    const bankFile = byName.get(bankPath);
+    if (!catFile || !bankFile) throw new Error(`Folder must contain ${catPath} and ${bankPath}.`);
+
+    const catBytes = new Uint8Array(await catFile.arrayBuffer());
+    const bankBytes = new Uint8Array(await bankFile.arrayBuffer());
+    const catCheck = await validatePackCatalog(catBytes, val.manifest.catalog);
+    const bankIssues = await validatePackBankBytes(bankBytes, bankRef, {
+      ...(catCheck.cardIds ? { catalogCardIds: catCheck.cardIds } : {}),
+    });
+    const allIssues = [...catCheck.issues, ...bankIssues];
+    if (allIssues.length > 0) throw new Error(allIssues.map((i) => i.message).join("; "));
+
+    const parsedCat = parseCatalog(JSON.parse(new TextDecoder().decode(catBytes)));
+    if (typeof parsedCat === "string") throw new Error(parsedCat);
+    const parsedBank = parseBankBinary(bankBytes);
+    if (!parsedBank) throw new Error("Could not parse bank.bin (expected binary CVBANK v1).");
+
+    customLocalBundle = {
+      label: val.manifest.displayName,
+      packId: val.manifest.packId,
+      bank: parsedBank,
+      cards: parsedCat.cards,
+      acceptTau: bankRef.acceptTau,
+      acceptDelta: bankRef.acceptDelta,
+      rotationRetry: bankRef.rotationRetry ?? true,
+    };
+
+    let opt = document.getElementById("opt-local-pack") as HTMLOptionElement | null;
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.id = "opt-local-pack";
+      opt.value = "local-pack";
+      gameSelect.append(opt);
+    }
+    opt.textContent = `${val.manifest.displayName} (local folder)`;
+    gameSelect.value = "local-pack";
+    activeEngine = null;
+    await ensureActiveEngine();
+    if (mediaMode === "image") await analyzeCurrentImage();
+  } catch (err) {
+    setStatus("error", "Local pack rejected.");
+    showError(analyzeError, err instanceof Error ? err.message : String(err));
+  }
+});
+
+// ---- Frame capture, drawing & hover ------------------------------------------
+
+function captureSourceFrame(source: HTMLImageElement | HTMLVideoElement, target: { width: number; height: number }): Frame | null {
+  if (!offscreenCtx) return null;
+  offscreenCanvas.width = target.width;
+  offscreenCanvas.height = target.height;
+  offscreenCtx.drawImage(source, 0, 0, target.width, target.height);
+  const img = offscreenCtx.getImageData(0, 0, target.width, target.height);
+  return { data: img.data, width: img.width, height: img.height };
+}
+
+function clearCanvas(): void {
+  const ctx = analyzeCanvas.getContext("2d");
+  if (ctx) ctx.clearRect(0, 0, analyzeCanvas.width, analyzeCanvas.height);
+  hoverPill.hidden = true;
+}
+
+function displayQuad(box: BoxResult, frameW: number): Quad {
+  const rawQuad: Quad = box.quad
+    ? box.quad
+    : [
+        [box.box[0], box.box[1]],
+        [box.box[0] + box.box[2], box.box[1]],
+        [box.box[0] + box.box[2], box.box[1] + box.box[3]],
+        [box.box[0], box.box[1] + box.box[3]],
+      ];
+  if (mediaMode === "webcam" && webcamMirrored) {
+    return [
+      [frameW - rawQuad[0][0], rawQuad[0][1]],
+      [frameW - rawQuad[1][0], rawQuad[1][1]],
+      [frameW - rawQuad[2][0], rawQuad[2][1]],
+      [frameW - rawQuad[3][0], rawQuad[3][1]],
+    ] satisfies readonly [Point, Point, Point, Point];
+  }
+  return rawQuad;
+}
+
+function boxState(box: BoxResult): "lock" | "rot" | "hold" | "hand" {
+  if (box.cls === HAND_CLASS) return "hand";
+  if (box.face && box.face.accepted) {
+    const tilt = box.quad ? Math.abs(quadTiltDeg(box.quad)) : 0;
+    return tilt >= 12 ? "rot" : "lock";
+  }
+  return "hold";
+}
+
+function drawAnalysis(analysis: FrameAnalysis): void {
+  const w = analysis.frame.width;
+  const h = analysis.frame.height;
+  if (analyzeCanvas.width !== w || analyzeCanvas.height !== h) {
+    analyzeCanvas.width = w;
+    analyzeCanvas.height = h;
+  }
+  const ctx = analyzeCanvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, w, h);
+
+  const showAll = toggleAllBoxes.checked;
+  const lineScale = Math.max(1.5, Math.min(4, w / 480));
+
+  analysis.boxes.forEach((box, idx) => {
+    const isHovered = hoveredBoxIdx === idx;
+    if (!showAll && !isHovered) return;
+    const state = boxState(box);
+    const pts = displayQuad(box, w);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0]![0]!, pts[0]![1]!);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i]![0]!, pts[i]![1]!);
+    ctx.closePath();
+
+    const color =
+      state === "lock" ? "#C4B5FD"
+      : state === "rot" ? "#5CE1E6"
+      : "#FF6B9D";
+
+    // Dark casing under-stroke for high contrast over any playmat.
+    ctx.strokeStyle = "rgba(8, 7, 12, 0.78)";
+    ctx.lineWidth = lineScale * 2.4;
+    ctx.lineJoin = "round";
+    ctx.stroke();
+
+    if (state === "hand") {
+      ctx.fillStyle = "rgba(255, 107, 157, 0.16)";
+      ctx.setLineDash([lineScale * 3, lineScale * 2]);
+      ctx.fill();
+    } else if (state === "hold") {
+      ctx.fillStyle = "rgba(255, 107, 157, 0.08)";
+      ctx.setLineDash([lineScale * 4, lineScale * 2.5]);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = state === "rot" ? "rgba(92, 225, 230, 0.10)" : "rgba(196, 181, 253, 0.10)";
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineScale * (isHovered ? 1.4 : 1.0);
+    ctx.stroke();
+
+    if (isHovered) {
+      ctx.setLineDash([]);
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = lineScale * 0.9;
+      ctx.stroke();
+    }
+
+    // Heavy top edge (color-independent orientation marker).
+    if (state !== "hand") {
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(pts[0]![0]!, pts[0]![1]!);
+      ctx.lineTo(pts[1]![0]!, pts[1]![1]!);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineScale * 2.2;
+      ctx.lineCap = "round";
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  });
+}
+
+function renderDetectedList(boxes: readonly BoxResult[]): void {
+  const accepted = boxes
+    .filter((b) => b.face && b.face.accepted && b.face.cardId)
+    .sort((a, b) => (b.face?.similarity ?? 0) - (a.face?.similarity ?? 0));
+  detectedCount.textContent = String(accepted.length);
+  detectedList.replaceChildren();
+  if (accepted.length === 0) {
+    detectedEmpty.hidden = false;
+    detectedList.hidden = true;
+    return;
+  }
+  detectedEmpty.hidden = true;
+  detectedList.hidden = false;
+  for (const b of accepted) {
+    const f = b.face!;
+    const li = document.createElement("li");
+    const main = document.createElement("div");
+    main.className = "studio-item-main";
+    const nameEl = document.createElement("span");
+    nameEl.className = "studio-item-name";
+    nameEl.textContent = f.name ?? f.cardId!;
+    const metaEl = document.createElement("span");
+    metaEl.className = "studio-item-meta";
+    metaEl.textContent = f.cardId!;
+    main.append(nameEl, metaEl);
+
+    const scoreEl = document.createElement("span");
+    scoreEl.className = "studio-item-score";
+    scoreEl.dataset.state = boxState(b);
+    scoreEl.textContent = `${Math.round(f.similarity * 100)}%`;
+
+    li.append(main, scoreEl);
+    detectedList.append(li);
+  }
+}
+
+function resetTimelineUi(): void {
+  timelineCount.textContent = "0";
+  timelineList.replaceChildren();
+  timelineList.hidden = true;
+  timelineEmpty.hidden = false;
+  btnCopyChapters.disabled = true;
+  btnExportCsv.disabled = true;
+  btnExportJson.disabled = true;
+  exportNote.hidden = true;
+}
+
+function renderTimeline(appearances: readonly CardAppearance[]): void {
+  timelineCount.textContent = String(appearances.length);
+  timelineList.replaceChildren();
+  const hasItems = appearances.length > 0;
+  timelineEmpty.hidden = hasItems;
+  timelineList.hidden = !hasItems;
+  btnCopyChapters.disabled = !hasItems;
+  btnExportCsv.disabled = !hasItems;
+  btnExportJson.disabled = !hasItems;
+
+  for (const app of appearances) {
+    const li = document.createElement("li");
+    const main = document.createElement("div");
+    main.className = "studio-item-main";
+    const nameEl = document.createElement("span");
+    nameEl.className = "studio-item-name";
+    nameEl.textContent = app.name ?? app.cardId;
+    const metaEl = document.createElement("span");
+    metaEl.className = "studio-item-meta";
+    metaEl.textContent = `${formatTimestamp(app.tFirstSec)} · ${app.cardId}`;
+    main.append(nameEl, metaEl);
+
+    const scoreEl = document.createElement("span");
+    scoreEl.className = "studio-item-score";
+    scoreEl.textContent = `${app.sightings}x`;
+    li.append(main, scoreEl);
+    timelineList.append(li);
+  }
+}
+
+// Hover hit-testing over rotated quads.
+analyzeCanvas.addEventListener("pointermove", (event) => {
+  if (!lastAnalysis) return;
+  const rect = analyzeCanvas.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return;
+  const fx = ((event.clientX - rect.left) / rect.width) * lastAnalysis.frame.width;
+  const fy = ((event.clientY - rect.top) / rect.height) * lastAnalysis.frame.height;
+
+  let hitIdx: number | null = null;
+  for (let i = lastAnalysis.boxes.length - 1; i >= 0; i -= 1) {
+    const b = lastAnalysis.boxes[i]!;
+    if (b.cls === HAND_CLASS) continue;
+    const pts = displayQuad(b, lastAnalysis.frame.width);
+    if (pointInQuad(fx, fy, pts)) {
+      hitIdx = i;
+      break;
+    }
+  }
+
+  if (hitIdx !== hoveredBoxIdx) {
+    hoveredBoxIdx = hitIdx;
+    drawAnalysis(lastAnalysis);
+  }
+
+  if (hitIdx === null) {
+    hoverPill.hidden = true;
+    return;
+  }
+  const hit = lastAnalysis.boxes[hitIdx]!;
+  if (hit.face && hit.face.accepted && hit.face.cardId) {
+    hoverPillName.textContent = hit.face.name ?? hit.face.cardId;
+    const tilt = hit.quad ? Math.round(Math.abs(quadTiltDeg(hit.quad))) : 0;
+    hoverPillMeta.textContent = tilt >= 12
+      ? `${hit.face.cardId} · ${Math.round(hit.face.similarity * 100)}% · ${tilt}°`
+      : `${hit.face.cardId} · ${Math.round(hit.face.similarity * 100)}%`;
+  } else {
+    hoverPillName.textContent = "Unrecognized card";
+    hoverPillMeta.textContent = `${Math.round(hit.score * 100)}% detect`;
+  }
+  const pillX = Math.min(rect.width - 210, Math.max(8, event.clientX - rect.left + 12));
+  const pillY = Math.min(rect.height - 64, Math.max(8, event.clientY - rect.top + 12));
+  hoverPill.style.left = `${pillX}px`;
+  hoverPill.style.top = `${pillY}px`;
+  hoverPill.hidden = false;
+});
+
+analyzeCanvas.addEventListener("pointerleave", () => {
+  if (hoveredBoxIdx !== null && lastAnalysis) {
+    hoveredBoxIdx = null;
+    drawAnalysis(lastAnalysis);
+  }
+  hoverPill.hidden = true;
+});
+
+toggleAllBoxes.addEventListener("change", () => {
+  if (lastAnalysis) drawAnalysis(lastAnalysis);
+});
+
+// ---- Media lifecycle (image, video, webcam) ----------------------------------
+
+function stopMedia(): void {
+  if (loopTimer !== null) {
+    window.clearInterval(loopTimer);
+    loopTimer = null;
+  }
+  if (webcamStream) {
+    for (const track of webcamStream.getTracks()) track.stop();
+    webcamStream = null;
+  }
+  analyzeVideo.pause();
+  analyzeVideo.srcObject = null;
+  analyzeVideo.removeAttribute("src");
+  analyzeVideo.hidden = true;
+  analyzeImg.removeAttribute("src");
+  analyzeImg.hidden = true;
+  if (mediaObjectUrl) {
+    URL.revokeObjectURL(mediaObjectUrl);
+    mediaObjectUrl = null;
+  }
+  mediaMode = "none";
+  webcamPaused = false;
+  hoveredBoxIdx = null;
+  lastAnalysis = null;
+  activeScanner = null;
+  clearCanvas();
+  renderDetectedList([]);
+  resetTimelineUi();
+  analyzeDrop.hidden = false;
+  analyzeMediaWrap.hidden = true;
+  analyzeStageBar.hidden = true;
+  analyzeStage.dataset.empty = "true";
+  btnWebcamPause.hidden = true;
+  btnWebcamMirror.hidden = true;
+  btnWebcamStop.hidden = true;
+}
+
+async function analyzeCurrentImage(): Promise<void> {
+  if (mediaMode !== "image" || !analyzeImg.naturalWidth) return;
+  try {
+    const engine = await ensureActiveEngine();
+    const target = analysisSize(analyzeImg.naturalWidth, analyzeImg.naturalHeight, engine.analysisWidth);
+    const frame = captureSourceFrame(analyzeImg, target);
+    if (!frame) return;
+    setStatus("busy", `Analyzing frame with ${engine.label}...`);
+    const result = await engine.pipeline.analyze(frame, 0, { tracks: false, reuseCropDiff: false });
+    lastAnalysis = result;
+    drawAnalysis(result);
+    renderDetectedList(result.boxes);
+    const hits = result.boxes.filter((b) => b.face?.accepted).length;
+    setStatus("ready", `${hits} card${hits === 1 ? "" : "s"} recognized in ${Math.round(result.timings.analyzeMs)} ms.`);
+  } catch (err) {
+    setStatus("error", "Analysis failed.");
+    showError(analyzeError, err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function analyzeVideoStep(): Promise<void> {
+  if (analyzeInFlight || (mediaMode !== "video" && mediaMode !== "webcam")) return;
+  if (mediaMode === "webcam" && webcamPaused) return;
+  if (mediaMode === "video" && (analyzeVideo.paused || analyzeVideo.ended)) return;
+  if (!(analyzeVideo.videoWidth > 0 && analyzeVideo.videoHeight > 0)) return;
+
+  analyzeInFlight = true;
+  try {
+    const engine = await ensureActiveEngine();
+    if (!activeScanner) {
+      activeScanner = new CardAppearanceScanner(engine.pipeline, {
+        confirmFrames: 2,
+        confirmWindowSec: 3.0,
+        disappearAfterSec: 4.0,
+      });
+    }
+    const target = analysisSize(analyzeVideo.videoWidth, analyzeVideo.videoHeight, engine.analysisWidth);
+    const frame = captureSourceFrame(analyzeVideo, target);
+    if (!frame) return;
+    const tSec = mediaMode === "webcam"
+      ? (performance.now() - lastWebcamStartMs) / 1000
+      : analyzeVideo.currentTime;
+    const step = await activeScanner.push(frame, tSec);
+    if (step.analysis) {
+      lastAnalysis = step.analysis;
+      drawAnalysis(step.analysis);
+      renderDetectedList(step.analysis.boxes);
+    }
+    renderTimeline(activeScanner.appearances());
+  } catch (err) {
+    setStatus("error", "Frame analysis interrupted.");
+    showError(analyzeError, err instanceof Error ? err.message : String(err));
+  } finally {
+    analyzeInFlight = false;
+  }
+}
+
+function openMediaFile(file: File): void {
+  showError(analyzeError, null);
+  stopMedia();
+  const url = URL.createObjectURL(file);
+  mediaObjectUrl = url;
+  mediaLabel.textContent = file.name || "Pasted image";
+  analyzeDrop.hidden = true;
+  analyzeMediaWrap.hidden = false;
+  analyzeStageBar.hidden = false;
+  analyzeStage.dataset.empty = "false";
+
+  if (file.type.startsWith("video/")) {
+    mediaMode = "video";
+    analyzeVideo.src = url;
+    analyzeVideo.controls = true;
+    analyzeVideo.muted = true;
+    analyzeVideo.hidden = false;
+    analyzeVideo.dataset.mirror = "false";
+    analyzeVideo.addEventListener(
+      "loadedmetadata",
+      () => {
+        void ensureActiveEngine().catch((err) => {
+          setStatus("error", "Could not load models.");
+          showError(analyzeError, err instanceof Error ? err.message : String(err));
+        });
+      },
+      { once: true },
+    );
+    loopTimer = window.setInterval(() => void analyzeVideoStep(), 450);
+  } else {
+    mediaMode = "image";
+    analyzeImg.onload = () => void analyzeCurrentImage();
+    analyzeImg.onerror = () => {
+      showError(analyzeError, "Could not decode that image file.");
+      setStatus("error", "Image unreadable.");
+    };
+    analyzeImg.src = url;
+    analyzeImg.hidden = false;
+  }
+}
+
+btnWebcamStart.addEventListener("click", async () => {
+  showError(analyzeError, null);
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+    showError(analyzeError, "Webcam access is unavailable in this browser or context. Drop a photo or clip instead.");
+    setStatus("error", "Webcam unavailable.");
+    return;
+  }
+  stopMedia();
+  setStatus("busy", "Requesting camera access...");
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    webcamStream = stream;
+    mediaMode = "webcam";
+    webcamPaused = false;
+    webcamMirrored = false;
+    lastWebcamStartMs = performance.now();
+    analyzeVideo.srcObject = stream;
+    analyzeVideo.controls = false;
+    analyzeVideo.muted = true;
+    analyzeVideo.dataset.mirror = "false";
+    analyzeVideo.hidden = false;
+    await analyzeVideo.play();
+    mediaLabel.textContent = "Live webcam";
+    analyzeDrop.hidden = true;
+    analyzeMediaWrap.hidden = false;
+    analyzeStageBar.hidden = false;
+    analyzeStage.dataset.empty = "false";
+    btnWebcamPause.hidden = false;
+    btnWebcamPause.textContent = "Pause";
+    btnWebcamMirror.hidden = false;
+    btnWebcamMirror.setAttribute("aria-pressed", "false");
+    btnWebcamStop.hidden = false;
+    await ensureActiveEngine();
+    setStatus("ready", "Webcam active (local only).");
+    loopTimer = window.setInterval(() => void analyzeVideoStep(), 500);
+  } catch (err) {
+    stopMedia();
+    const isDenied = err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError");
+    showError(
+      analyzeError,
+      isDenied
+        ? "Camera permission was denied. Allow camera access in your browser settings or drop an image or video clip instead."
+        : "Could not start the webcam. Check that a camera is connected and not in use by another app.",
+    );
+    setStatus("error", isDenied ? "Camera permission denied." : "Webcam unavailable.");
+  }
+});
+
+btnWebcamPause.addEventListener("click", () => {
+  webcamPaused = !webcamPaused;
+  btnWebcamPause.textContent = webcamPaused ? "Resume" : "Pause";
+  if (webcamPaused) {
+    analyzeVideo.pause();
+    setStatus("idle", "Webcam paused.");
+  } else {
+    void analyzeVideo.play().catch(() => {});
+    setStatus("ready", "Webcam active (local only).");
+  }
+});
+
+btnWebcamMirror.addEventListener("click", () => {
+  webcamMirrored = !webcamMirrored;
+  analyzeVideo.dataset.mirror = String(webcamMirrored);
+  btnWebcamMirror.setAttribute("aria-pressed", String(webcamMirrored));
+  if (lastAnalysis) drawAnalysis(lastAnalysis);
+});
+
+btnWebcamStop.addEventListener("click", () => {
+  stopMedia();
+  setStatus("idle", "Webcam stopped.");
+});
+
+btnAnalyzeClear.addEventListener("click", () => {
+  stopMedia();
+  setStatus("idle", "Choose a photo, clip, or webcam to start.");
+});
+
+mediaInput.addEventListener("change", () => {
+  const file = mediaInput.files?.[0];
+  mediaInput.value = "";
+  if (file) openMediaFile(file);
+});
+
+// Drag & drop + Cmd+V paste for Analyze.
+analyzeStage.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  analyzeStage.dataset.drag = "true";
+});
+analyzeStage.addEventListener("dragleave", () => {
+  delete analyzeStage.dataset.drag;
+});
+analyzeStage.addEventListener("drop", (e) => {
+  e.preventDefault();
+  delete analyzeStage.dataset.drag;
+  const file = e.dataTransfer?.files?.[0];
+  if (file) openMediaFile(file);
+});
+
+document.addEventListener("paste", (e) => {
+  if (panelAnalyze.hidden) return;
+  const items = Array.from(e.clipboardData?.items ?? []);
+  const imageItem = items.find((it) => it.type.startsWith("image/"));
+  if (!imageItem) return;
+  const file = imageItem.getAsFile();
+  if (file) {
+    e.preventDefault();
+    openMediaFile(file);
+  }
+});
+
+// Timeline exports.
+function showExportNote(text: string): void {
+  exportNote.textContent = text;
+  exportNote.hidden = false;
+  window.setTimeout(() => {
+    exportNote.hidden = true;
+  }, 2600);
+}
+
+btnCopyChapters.addEventListener("click", async () => {
+  const apps = activeScanner?.appearances() ?? [];
+  if (apps.length === 0) return;
+  const seenNames = new Set<string>();
+  const lines: string[] = [];
+  for (const app of apps) {
+    const label = app.name ?? app.cardId;
+    if (seenNames.has(label)) continue;
+    seenNames.add(label);
+    const stamp = lines.length === 0 ? "00:00" : formatTimestamp(app.tFirstSec);
+    lines.push(`${stamp} ${label}`);
+  }
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    showExportNote(`Copied ${lines.length} YouTube chapter line${lines.length === 1 ? "" : "s"}.`);
+  } catch {
+    showExportNote("Could not access clipboard.");
+  }
+});
+
+btnExportCsv.addEventListener("click", () => {
+  const apps = activeScanner?.appearances() ?? [];
+  if (apps.length === 0) return;
+  const grouped = new Map<string, { name: string; sightings: number; firstSec: number; bestScore: number }>();
+  for (const app of apps) {
+    const prev = grouped.get(app.cardId);
+    if (!prev) {
+      grouped.set(app.cardId, {
+        name: app.name ?? app.cardId,
+        sightings: app.sightings,
+        firstSec: app.tFirstSec,
+        bestScore: app.bestScore,
+      });
+    } else {
+      prev.sightings += app.sightings;
+      prev.firstSec = Math.min(prev.firstSec, app.tFirstSec);
+      prev.bestScore = Math.max(prev.bestScore, app.bestScore);
+    }
+  }
+  const rows = [
+    ["card_id", "card_name", "appearances", "first_seen", "best_score"].join(","),
+    ...[...grouped.entries()].map(([id, info]) =>
+      [csvCell(id), csvCell(info.name), String(info.sightings), formatTimestamp(info.firstSec), info.bestScore.toFixed(4)].join(","),
+    ),
+  ];
+  downloadBlob(new Blob([`${rows.join("\n")}\n`], { type: "text/csv;charset=utf-8" }), "tabletopcv-decklist.csv");
+  showExportNote("Exported decklist CSV.");
+});
+
+btnExportJson.addEventListener("click", () => {
+  const apps = activeScanner?.appearances() ?? [];
+  if (apps.length === 0) return;
+  const payload = {
+    game: activeEngine?.label ?? gameSelect.value,
+    generatedAt: new Date().toISOString(),
+    appearances: apps.map((a) => ({
+      cardId: a.cardId,
+      name: a.name,
+      tFirstSec: Number(a.tFirstSec.toFixed(2)),
+      tLastSec: Number(a.tLastSec.toFixed(2)),
+      sightings: a.sightings,
+      bestScore: Number(a.bestScore.toFixed(4)),
+    })),
+  };
+  downloadBlob(new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: "application/json" }), "tabletopcv-timeline.json");
+  showExportNote("Exported appearance JSON.");
+});
+
+// ---- Build a Game Pack mode --------------------------------------------------
+
+function renderQueuedCards(): void {
+  queuedCount.textContent = String(queuedCards.length);
+  btnBuildPack.disabled = queuedCards.length === 0 || buildAbort !== null;
+  queuedList.replaceChildren();
+  if (queuedCards.length === 0) {
+    queuedEmpty.hidden = false;
+    queuedList.hidden = true;
+    return;
+  }
+  queuedEmpty.hidden = true;
+  queuedList.hidden = false;
+  const preview = queuedCards.slice(0, 120);
+  for (let i = 0; i < preview.length; i += 1) {
+    const item = preview[i]!;
+    const li = document.createElement("li");
+    const idEl = document.createElement("span");
+    idEl.className = "studio-queue-id";
+    idEl.title = item.id;
+    idEl.textContent = item.id;
+    const nameInput = document.createElement("input");
+    nameInput.className = "studio-queue-name";
+    nameInput.type = "text";
+    nameInput.value = item.name;
+    nameInput.setAttribute("aria-label", `Card name for ${item.id}`);
+    nameInput.addEventListener("input", () => {
+      item.name = nameInput.value;
+    });
+    li.append(idEl, nameInput);
+    queuedList.append(li);
+  }
+  if (queuedCards.length > preview.length) {
+    const more = document.createElement("li");
+    const msg = document.createElement("span");
+    msg.className = "studio-item-meta";
+    msg.textContent = `+ ${queuedCards.length - preview.length} more cards queued`;
+    more.append(msg);
+    queuedList.append(more);
+  }
+}
+
+function addImageFiles(files: readonly File[]): void {
+  showError(buildError, null);
+  const imgs = files
+    .filter((f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp|avif)$/i.test(f.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  if (imgs.length === 0) {
+    showError(buildError, "No supported image files found (use PNG, JPEG, or WebP).");
+    return;
+  }
+  const usedIds = new Set<string>();
+  queuedCards = imgs.map((file, idx) => {
+    const derived = deriveCardFromFilename(file.name, idx);
+    let id = derived.id;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${derived.id}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
+    return { file, filename: file.name.toLowerCase(), id, name: derived.name };
+  });
+
+  if (!packDisplayName.value.trim()) {
+    const folderGuess = (imgs[0]?.webkitRelativePath ?? "").split("/")[0]?.trim() ?? "";
+    if (folderGuess) {
+      packDisplayName.value = folderGuess;
+      packShortName.value = folderGuess.slice(0, 24);
+    }
+  }
+  buildReceipt.hidden = true;
+  renderQueuedCards();
+}
+
+cardFolderInput.addEventListener("change", () => {
+  addImageFiles(Array.from(cardFolderInput.files ?? []));
+  cardFolderInput.value = "";
+});
+cardFilesInput.addEventListener("change", () => {
+  addImageFiles(Array.from(cardFilesInput.files ?? []));
+  cardFilesInput.value = "";
+});
+buildDrop.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  buildDrop.dataset.drag = "true";
+});
+buildDrop.addEventListener("dragleave", () => {
+  delete buildDrop.dataset.drag;
+});
+buildDrop.addEventListener("drop", (e) => {
+  e.preventDefault();
+  delete buildDrop.dataset.drag;
+  addImageFiles(Array.from(e.dataTransfer?.files ?? []));
+});
+
+function parseCsvRows(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"' && text[i + 1] === '"') {
+        field += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field.trim());
+      field = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(field.trim());
+      field = "";
+      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field.trim());
+    if (row.some((cell) => cell.length > 0)) rows.push(row);
+  }
+  return rows;
+}
+
+csvMapInput.addEventListener("change", async () => {
+  const file = csvMapInput.files?.[0];
+  csvMapInput.value = "";
+  if (!file) return;
+  try {
+    const rows = parseCsvRows(await file.text());
+    if (rows.length < 2) throw new Error("CSV needs a header row and at least one card row.");
+    const headers = rows[0]!.map((h) => h.toLowerCase());
+    const idCol = headers.indexOf("id");
+    const nameCol = headers.indexOf("name");
+    const imgCol = headers.findIndex((h) => h === "image" || h === "filename" || h === "file");
+    if (idCol < 0 || nameCol < 0) throw new Error('CSV header must include "id" and "name" columns.');
+
+    const byKey = new Map<string, { id: string; name: string; externalIds: Record<string, string> }>();
+    for (let r = 1; r < rows.length; r += 1) {
+      const cells = rows[r]!;
+      const id = cells[idCol] ?? "";
+      const name = cells[nameCol] ?? "";
+      if (!id || !name) continue;
+      const ext: Record<string, string> = {};
+      for (let c = 0; c < headers.length; c += 1) {
+        if (c === idCol || c === nameCol || c === imgCol) continue;
+        const val = cells[c];
+        if (val) ext[headers[c]!] = val;
+      }
+      const entry = { id, name, externalIds: ext };
+      byKey.set(id.toLowerCase(), entry);
+      if (imgCol >= 0 && cells[imgCol]) {
+        byKey.set((cells[imgCol]!.split(/[\\/]/).pop() ?? cells[imgCol]!).toLowerCase(), entry);
+      }
+    }
+
+    let matched = 0;
+    const usedIds = new Set<string>();
+    for (const q of queuedCards) {
+      const stem = q.filename.replace(/\.[^.]+$/, "");
+      const found = byKey.get(q.filename) ?? byKey.get(q.id.toLowerCase()) ?? byKey.get(stem);
+      if (found && !usedIds.has(found.id)) {
+        q.id = found.id;
+        q.name = found.name;
+        if (Object.keys(found.externalIds).length > 0) q.externalIds = found.externalIds;
+        matched += 1;
+      }
+      usedIds.add(q.id);
+    }
+    renderQueuedCards();
+    mappingStatus.textContent = `CSV loaded: matched ${matched} of ${queuedCards.length} queued image${queuedCards.length === 1 ? "" : "s"}.`;
+    mappingStatus.hidden = false;
+  } catch (err) {
+    showError(buildError, err instanceof Error ? err.message : String(err));
+  }
+});
+
+interface ScryfallCard {
+  id?: string;
+  oracle_id?: string;
+  name?: string;
+  set?: string;
+  collector_number?: string;
+}
+
+function applyScryfallCards(cards: readonly ScryfallCard[]): number {
+  const byCollector = new Map<string, ScryfallCard>();
+  const byName = new Map<string, ScryfallCard>();
+  for (const c of cards) {
+    if (!c || typeof c.name !== "string") continue;
+    if (c.set && c.collector_number) {
+      byCollector.set(`${c.set.toUpperCase()}-${c.collector_number.toUpperCase()}`, c);
+      byCollector.set(c.collector_number.toLowerCase(), c);
+    }
+    byName.set(c.name.toLowerCase().replace(/[^a-z0-9]+/g, ""), c);
+  }
+  let matched = 0;
+  for (const q of queuedCards) {
+    const stemNorm = q.filename.replace(/\.[^.]+$/, "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+    const numMatch = /(\d+[a-z]?)$/.exec(q.filename.replace(/\.[^.]+$/, ""));
+    const hit =
+      byCollector.get(q.id.toUpperCase()) ??
+      (numMatch ? byCollector.get(numMatch[1]!.toLowerCase()) : undefined) ??
+      byName.get(stemNorm);
+    if (hit && typeof hit.name === "string") {
+      q.name = hit.name;
+      if (hit.set && hit.collector_number) {
+        q.id = `${hit.set.toUpperCase()}-${hit.collector_number.toUpperCase()}`;
+      }
+      const ext: Record<string, string> = { ...(q.externalIds ?? {}) };
+      if (hit.id) ext.scryfall_id = hit.id;
+      if (hit.oracle_id) ext.oracle_id = hit.oracle_id;
+      if (hit.collector_number) ext.collector_number = hit.collector_number;
+      if (Object.keys(ext).length > 0) q.externalIds = ext;
+      matched += 1;
+    }
+  }
+  renderQueuedCards();
+  return matched;
+}
+
+scryfallFileInput.addEventListener("change", async () => {
+  const file = scryfallFileInput.files?.[0];
+  scryfallFileInput.value = "";
+  if (!file) return;
+  try {
+    const raw = JSON.parse(await file.text()) as { data?: ScryfallCard[] } | ScryfallCard[];
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : null;
+    if (!list) throw new Error("Expected a Scryfall card list or { data: [...] } export.");
+    const matched = applyScryfallCards(list);
+    mappingStatus.textContent = `Scryfall export loaded: matched ${matched} of ${queuedCards.length} card${queuedCards.length === 1 ? "" : "s"}.`;
+    mappingStatus.hidden = false;
+  } catch (err) {
+    showError(buildError, err instanceof Error ? err.message : String(err));
+  }
+});
+
+btnFetchScryfall.addEventListener("click", async () => {
+  const setCode = scryfallSetInput.value.trim().toLowerCase();
+  if (!/^[a-z0-9]{2,10}$/.test(setCode)) {
+    showError(buildError, "Enter a valid Scryfall set code (for example: fdn, lea, mh3).");
+    return;
+  }
+  showError(buildError, null);
+  mappingStatus.textContent = `Fetching card names for set ${setCode.toUpperCase()}...`;
+  mappingStatus.hidden = false;
+  try {
+    let nextUrl: string | null = `https://api.scryfall.com/cards/search?q=set%3A${encodeURIComponent(setCode)}`;
+    const collected: ScryfallCard[] = [];
+    for (let page = 0; page < 5 && nextUrl; page += 1) {
+      if (!nextUrl.startsWith("https://api.scryfall.com/")) break;
+      const resp = await fetch(nextUrl, { credentials: "omit", referrerPolicy: "no-referrer" });
+      if (!resp.ok) throw new Error(`Scryfall returned HTTP ${resp.status}.`);
+      const json = (await resp.json()) as { data?: ScryfallCard[]; has_more?: boolean; next_page?: string };
+      if (Array.isArray(json.data)) collected.push(...json.data);
+      nextUrl = json.has_more && typeof json.next_page === "string" ? json.next_page : null;
+    }
+    const matched = applyScryfallCards(collected);
+    mappingStatus.textContent = `Fetched ${collected.length} Scryfall records: matched ${matched} of ${queuedCards.length} queued image${queuedCards.length === 1 ? "" : "s"}.`;
+  } catch (err) {
+    showError(buildError, err instanceof Error ? err.message : String(err));
+    mappingStatus.hidden = true;
+  }
+});
+
+async function decodeFileToImageData(file: File): Promise<{ data: Uint8ClampedArray; width: number; height: number }> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const w = bitmap.width;
+    const h = bitmap.height;
+    if (!offscreenCtx) throw new Error("Canvas 2D context unavailable.");
+    offscreenCanvas.width = w;
+    offscreenCanvas.height = h;
+    offscreenCtx.clearRect(0, 0, w, h);
+    offscreenCtx.drawImage(bitmap, 0, 0, w, h);
+    const img = offscreenCtx.getImageData(0, 0, w, h);
+    return { data: img.data, width: img.width, height: img.height };
+  } finally {
+    bitmap.close();
+  }
+}
+
+btnBuildPack.addEventListener("click", async () => {
+  if (queuedCards.length === 0 || buildAbort) return;
+  const displayName = packDisplayName.value.trim() || "Custom Game Pack";
+  const shortName = (packShortName.value.trim() || displayName).slice(0, 24);
+  const packId = slugifyPackId(displayName);
+  const cardFormat = packFormat.value === "japanese" ? "japanese" : "standard";
+  const twitchCat = packTwitchCat.value.trim();
+
+  showError(buildError, null);
+  buildReceipt.hidden = true;
+  buildProgressWrap.hidden = false;
+  buildProgressFill.style.width = "0%";
+  buildProgressBar.setAttribute("aria-valuenow", "0");
+  buildAbort = new AbortController();
+  btnBuildPack.disabled = true;
+  btnBuildCancel.hidden = false;
+
+  try {
+    const embedder = await ensureCustomEmbedder();
+    const total = queuedCards.length;
+    const items: BrowserPackItem[] = [];
+    for (let i = 0; i < total; i += 1) {
+      if (buildAbort.signal.aborted) throw new DOMException("Pack build cancelled", "AbortError");
+      const q = queuedCards[i]!;
+      const pixels = await decodeFileToImageData(q.file);
+      items.push({
+        id: q.id,
+        name: q.name.trim() || q.id,
+        imageData: pixels,
+        ...(q.externalIds ? { externalIds: q.externalIds } : {}),
+      });
+      if (i % 4 === 0 || i === total - 1) {
+        buildProgressText.textContent = `Prepared ${i + 1} / ${total} card images...`;
+      }
+    }
+
+    const twitchCategories = twitchCat.length >= 4 && twitchCat.length <= 80 ? [twitchCat] : [];
+    const built = await buildBrowserPack({
+      embedder,
+      items,
+      packId,
+      displayName,
+      shortName,
+      cardFormat,
+      languages: ["en"],
+      license: "Apache-2.0",
+      modelProfile: UNIVERSAL_MODEL_PROFILE,
+      recognizerId: PINNED_RECOGNIZER.id,
+      dim: PINNED_RECOGNIZER.settings.dim,
+      preprocessing: "dinov2_224",
+      acceptTau: 0.56,
+      acceptDelta: 0.05,
+      rotationRetry: true,
+      streamMatchers: { twitchCategories, youtubeTitlePatterns: [] },
+      batchSize: 8,
+      signal: buildAbort.signal,
+      onProgress: (done, count, elapsedMs) => {
+        const pct = Math.round((done / count) * 100);
+        buildProgressFill.style.width = `${pct}%`;
+        buildProgressBar.setAttribute("aria-valuenow", String(pct));
+        buildProgressText.textContent = `Embedded ${done} / ${count} cards (${(elapsedMs / 1000).toFixed(1)}s on ${embedder.ep})...`;
+      },
+    });
+
+    lastBuiltPack = built;
+    const parsedBank = parseBankBinary(built.bankBytes)!;
+    const parsedCat = parseCatalog(JSON.parse(new TextDecoder().decode(built.catalogBytes)));
+    if (typeof parsedCat === "string") throw new Error(parsedCat);
+
+    customBuiltBundle = {
+      label: displayName,
+      packId,
+      bank: parsedBank,
+      cards: parsedCat.cards,
+      acceptTau: built.manifest.banks[0]!.acceptTau,
+      acceptDelta: built.manifest.banks[0]!.acceptDelta,
+      rotationRetry: built.manifest.banks[0]!.rotationRetry ?? true,
+    };
+
+    optBuiltPack.hidden = false;
+    optBuiltPack.textContent = `${displayName} (in memory)`;
+
+    receiptPackId.textContent = built.manifest.packId;
+    receiptCardCount.textContent = String(parsedCat.cards.length);
+    receiptBankSize.textContent = formatBytes(built.bankBytes.byteLength);
+    receiptSha.textContent = built.manifest.banks[0]!.sha256.slice(0, 12);
+    buildReceipt.hidden = false;
+    buildProgressText.textContent = `Done: ${parsedCat.cards.length} cards verified locally.`;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      buildProgressText.textContent = "Build cancelled.";
+    } else {
+      showError(buildError, err instanceof Error ? err.message : String(err));
+      buildProgressText.textContent = "Build failed.";
+    }
+  } finally {
+    buildAbort = null;
+    btnBuildCancel.hidden = true;
+    btnBuildPack.disabled = queuedCards.length === 0;
+  }
+});
+
+btnBuildCancel.addEventListener("click", () => {
+  buildAbort?.abort();
+});
+
+btnDownloadZip.addEventListener("click", () => {
+  if (!lastBuiltPack) return;
+  const copy = new Uint8Array(lastBuiltPack.zipBytes);
+  downloadBlob(
+    new Blob([copy], { type: "application/zip" }),
+    `${lastBuiltPack.manifest.packId}-pack.zip`,
+  );
+});
+
+btnTestAnalyze.addEventListener("click", async () => {
+  if (!customBuiltBundle) return;
+  setStudioMode("analyze");
+  gameSelect.value = "built";
+  activeEngine = null;
+  try {
+    await ensureActiveEngine();
+    if (mediaMode === "image") await analyzeCurrentImage();
+  } catch (err) {
+    setStatus("error", "Could not initialize built pack in Analyze.");
+    showError(analyzeError, err instanceof Error ? err.message : String(err));
+  }
+});
+
+// Honor initial hash deep-link (e.g. /studio/#build).
+if (location.hash === "#build") {
+  setStudioMode("build", false);
+}
+void activeLoadedRelease;

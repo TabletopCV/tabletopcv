@@ -43,6 +43,7 @@
       </a>
       <nav class="tcv-nav" aria-label="Primary">
         <a href="/demo/">Demo</a>
+        <a href="/studio/">Studio</a>
         <a href="/docs/">Docs</a>
         <a href="https://github.com/ryangswe/tabletopcv" target="_blank" rel="noopener noreferrer">GitHub</a>
         <button type="button" class="tcv-theme-toggle" id="theme-toggle">
@@ -69,9 +70,120 @@
           models. Zero custom weights, verified before download.
         </p>
         <div class="actions">
-          <a class="btn primary" href="#build">Build &amp; verify</a>
-          <a class="btn" href="/docs/pack-spec/">Read Pack v1 spec</a>
+          <a class="btn primary" href="/studio/#build">Build a pack in browser (no CLI)</a>
+          <a class="btn" href="#community-packs">Community packs</a>
+          <a class="btn" href="#build">CLI workflow</a>
         </div>
+      </div>
+    </section>
+
+    <section class="proof packs-directory" id="community-packs" aria-labelledby="community-packs-title">
+      <div class="wrap">
+        <h2 id="community-packs-title">Community Packs</h2>
+        <p class="packs-intro">
+          Mathematical vector index only · zero card artwork · Apache-2.0.
+          Add any verified pack to the TabletopCV extension or copy its HTTPS URL to test locally.
+        </p>
+
+        <div class="pack-grid" id="pack-directory-grid">
+          <article class="pack-card" data-pack-id="toy-game">
+            <div>
+              <div class="pack-head">
+                <h3>Toy Card Game</h3>
+                <span class="pack-badge pack-badge--starter">Apache-2.0</span>
+              </div>
+              <p>Synthetic geometric cards for testing pack verification, hosting, and local browser imports.</p>
+              <dl class="pack-facts">
+                <div><dt>Cards</dt><dd>20 synthetic</dd></div>
+                <div><dt>Index</dt><dd>Vector index</dd></div>
+                <div><dt>Host</dt><dd>tabletop.cv</dd></div>
+                <div><dt>Artwork</dt><dd>None</dd></div>
+              </dl>
+            </div>
+            <div>
+              <div class="pack-actions">
+                <button type="button" class="btn primary pack-install-btn" data-pack-key="toy">Add to TabletopCV</button>
+                <a class="btn" href="/packs/toy/tabletopcv-pack.json">Manifest</a>
+              </div>
+              <p class="pack-status" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
+
+          <article class="pack-card" data-pack-id="riftbound">
+            <div>
+              <div class="pack-head">
+                <h3>Riftbound</h3>
+                <span class="pack-badge">Vector + spatial</span>
+              </div>
+              <p>Names-only reference index built for the shared universal recognizer with spatial reranking.</p>
+              <dl class="pack-facts">
+                <div><dt>Cards</dt><dd>1,443</dd></div>
+                <div><dt>Index</dt><dd>Vector + spatial</dd></div>
+                <div><dt>Host</dt><dd>Hugging Face</dd></div>
+                <div><dt>Artwork</dt><dd>None</dd></div>
+              </dl>
+            </div>
+            <div>
+              <div class="pack-actions">
+                <button type="button" class="btn primary pack-install-btn" data-pack-key="riftbound">Add to TabletopCV</button>
+                <a class="btn" href="/studio/">Test in Studio</a>
+              </div>
+              <p class="pack-status" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
+
+          <article class="pack-card" data-pack-id="onepiece">
+            <div>
+              <div class="pack-head">
+                <h3>One Piece</h3>
+                <span class="pack-badge">Vector + spatial</span>
+              </div>
+              <p>Names-only reference index covering One Piece Card Game with spatial reranking enabled.</p>
+              <dl class="pack-facts">
+                <div><dt>Cards</dt><dd>4,995</dd></div>
+                <div><dt>Index</dt><dd>Vector + spatial</dd></div>
+                <div><dt>Host</dt><dd>Hugging Face</dd></div>
+                <div><dt>Artwork</dt><dd>None</dd></div>
+              </dl>
+            </div>
+            <div>
+              <div class="pack-actions">
+                <button type="button" class="btn primary pack-install-btn" data-pack-key="onepiece">Add to TabletopCV</button>
+                <a class="btn" href="/studio/">Test in Studio</a>
+              </div>
+              <p class="pack-status" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
+
+          <article class="pack-card" data-pack-id="yugioh">
+            <div>
+              <div class="pack-head">
+                <h3>Yu-Gi-Oh!</h3>
+                <span class="pack-badge">Vector index</span>
+              </div>
+              <p>Names-only reference index covering Yu-Gi-Oh! printings for local hover recognition.</p>
+              <dl class="pack-facts">
+                <div><dt>Cards</dt><dd>14,606</dd></div>
+                <div><dt>Index</dt><dd>Vector index</dd></div>
+                <div><dt>Host</dt><dd>Hugging Face</dd></div>
+                <div><dt>Artwork</dt><dd>None</dd></div>
+              </dl>
+            </div>
+            <div>
+              <div class="pack-actions">
+                <button type="button" class="btn primary pack-install-btn" data-pack-key="yugioh">Add to TabletopCV</button>
+                <a class="btn" href="/studio/">Test in Studio</a>
+              </div>
+              <p class="pack-status" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
+        </div>
+
+        <p class="pack-disclaimer">
+          Community packs are independent fan and developer indexes carrying mathematical vector
+          data only (zero copyrighted card images). Not affiliated with or endorsed by Riot Games,
+          Bandai, Konami, The Pokémon Company, or Bushiroad.
+        </p>
       </div>
     </section>
 

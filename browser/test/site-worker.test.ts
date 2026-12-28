@@ -170,6 +170,7 @@ describe("tabletop.cv Cloudflare Worker", () => {
       "/docs/search-index.json": { body: "[]", contentType: "application/json" },
       "/demo/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/inspect/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
+      "/studio/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/fonts/inter-latin-wght-normal.woff2": { body: "woff", contentType: "font/woff2" },
       "/media/manifest.json": { body: "{}", contentType: "application/json" },
       "/media/reel-web.mp4": { body: "mp4", contentType: "video/mp4" },
@@ -187,6 +188,22 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(rootRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(rootRes.headers.get("Referrer-Policy")).toBe("no-referrer");
     expect(rootRes.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(rootRes.headers.get("Permissions-Policy")).toBe("camera=(), microphone=(), geolocation=()");
+
+    const studioRes = await handleRequest(new Request("https://tabletop.cv/studio/"), { ASSETS: assets }, ctx);
+    const studioCsp = studioRes.headers.get("Content-Security-Policy") ?? "";
+    expect(studioCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(studioCsp).toContain("worker-src 'self' blob:");
+    expect(studioCsp).toContain("https://huggingface.co/");
+    expect(studioCsp).toContain("https://api.scryfall.com");
+    expect(studioCsp).toContain("https://cards.scryfall.io");
+    expect(studioCsp).toContain("img-src 'self' blob: data:");
+    expect(studioCsp).toContain("media-src 'self' blob:");
+    expect(studioCsp).toContain("font-src 'self'");
+    expect(studioRes.headers.get("Permissions-Policy")).toBe("camera=(self), microphone=(), geolocation=()");
+
+    const demoHeaderRes = await handleRequest(new Request("https://tabletop.cv/demo/"), { ASSETS: assets }, ctx);
+    expect(demoHeaderRes.headers.get("Permissions-Policy")).toBe("camera=(), microphone=(), geolocation=()");
 
     const packsRes = await handleRequest(new Request("https://tabletop.cv/packs/"), { ASSETS: assets }, ctx);
     expect(packsRes.headers.get("Content-Security-Policy")).toBe(rootCsp);
@@ -286,7 +303,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).toContain('command="--copy"');
     expect(html).toContain('property="og:image" content="https://tabletop.cv/og-image.png"');
     expect(html).toContain('name="twitter:card" content="summary_large_image"');
-    // Global 3-item primary navbar (Demo | Docs | GitHub) + theme toggle; /inspect/ & /packs/ live in footer & docs.
+    // Global 4-item primary navbar (Demo | Studio | Docs | GitHub) + theme toggle; /inspect/ & /packs/ live in footer & docs.
     const primaryNav = (doc: string) => doc.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
     for (const [label, doc] of [
       ["/", html],
@@ -294,6 +311,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       const nav = primaryNav(doc);
       expect(Array.from(nav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1]), `${label} nav`).toEqual([
         "Demo",
+        "Studio",
         "Docs",
         "GitHub",
       ]);
@@ -317,14 +335,27 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).not.toContain("hello@");
     expect(html).toContain('id="community-projects"');
 
-    // /packs/ page shares the same Palette #1 Warm Paper + Dark Mode system, 3-item top nav,
-    // builder-focused Pack v1 CLI commands ($WORK/tabletopcv-try), and Toy Game reference pack URL.
+    // /packs/ page shares the same Palette #1 Warm Paper + Dark Mode system, 4-item top nav,
+    // Community Packs directory, builder-focused Pack v1 CLI commands ($WORK/tabletopcv-try), and Toy Game reference pack URL.
     const packsHtml = readFileSync(join(publicDir, "packs", "index.html"), "utf-8");
     expect(Array.from(primaryNav(packsHtml).matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual([
       "Demo",
+      "Studio",
       "Docs",
       "GitHub",
     ]);
+    expect(packsHtml).toContain("Community Packs");
+    expect(packsHtml).toContain("Build a pack in browser (no CLI)");
+    expect(packsHtml).toContain('href="/studio/#build"');
+    expect(packsHtml).toContain("Toy Card Game");
+    expect(packsHtml).toContain("Riftbound");
+    expect(packsHtml).toContain("1,443");
+    expect(packsHtml).toContain("One Piece");
+    expect(packsHtml).toContain("4,995");
+    expect(packsHtml).toContain("Yu-Gi-Oh!");
+    expect(packsHtml).toContain("14,606");
+    expect(packsHtml).toContain("Add to TabletopCV");
+    expect(packsHtml).toContain("Mathematical vector index only");
     expect(packsHtml).not.toMatch(/\sstyle="/i);
     expect(packsHtml).not.toMatch(/\sonclick="/i);
     expect(packsHtml).not.toMatch(/\d\s+%/);
@@ -355,11 +386,12 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain(supportEmail);
     expect(packsHtml).toContain('command="--copy"');
 
-    // /privacy/ page shares the same Palette #1 Warm Paper + Dark Mode system, 3-item top nav,
+    // /privacy/ page shares the same Palette #1 Warm Paper + Dark Mode system, 4-item top nav,
     // strict CSP hygiene, honest website + extension disclosures, and contact links.
     const privacyHtml = readFileSync(join(publicDir, "privacy", "index.html"), "utf-8");
     expect(Array.from(primaryNav(privacyHtml).matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual([
       "Demo",
+      "Studio",
       "Docs",
       "GitHub",
     ]);
@@ -521,7 +553,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(demoHtml).not.toContain("#documentation");
     expect(demoHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
     const demoNav = demoHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
-    expect(Array.from(demoNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Docs", "GitHub"]);
+    expect(Array.from(demoNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
 
     const inspectHtml = readFileSync(join(out, "inspect", "index.html"), "utf-8");
     expect(inspectHtml).toContain("<title>Vision Debug Inspector | TabletopCV</title>");
@@ -535,17 +567,33 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(inspectHtml).not.toContain("#documentation");
     expect(inspectHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
     const inspectNav = inspectHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
-    expect(Array.from(inspectNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Docs", "GitHub"]);
+    expect(Array.from(inspectNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
+
+    const studioHtml = readFileSync(join(out, "studio", "index.html"), "utf-8");
+    expect(studioHtml).toContain("<title>Studio | TabletopCV</title>");
+    expect(studioHtml).toContain("Build a Game Pack");
+    expect(studioHtml).toContain("Start Webcam");
+    expect(studioHtml).toContain("Copy YouTube Chapters");
+    expect(studioHtml).toContain("Export Decklist CSV");
+    expect(studioHtml).toContain("Test in Analyze");
+    expect(studioHtml).toContain("Download Pack (.zip)");
+    expect(studioHtml).not.toMatch(/\sstyle="/i);
+    expect(studioHtml).not.toMatch(/\sonclick="/i);
+    expect(studioHtml).not.toContain("—");
+    const studioNav = studioHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
+    expect(Array.from(studioNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
+    expect(existsSync(join(out, "studio", "studio.js"))).toBe(true);
+    expect(existsSync(join(out, "studio", "studio.css"))).toBe(true);
 
     // Verify every top-level footer credits Bushiroad alongside Riot Games, Pokemon, Bandai, and Konami.
-    for (const rel of ["index.html", "packs/index.html", "privacy/index.html", "docs/index.html", "demo/index.html"]) {
+    for (const rel of ["index.html", "packs/index.html", "privacy/index.html", "docs/index.html", "demo/index.html", "studio/index.html"]) {
       expect(readFileSync(join(out, rel), "utf-8"), `${rel} footer must credit Bushiroad`).toContain("Bushiroad");
     }
 
     const docsOverviewHtml = readFileSync(join(out, "docs", "index.html"), "utf-8");
     expect(docsOverviewHtml).not.toContain("Chrome Mode A");
     const docsNav = docsOverviewHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
-    expect(Array.from(docsNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Docs", "GitHub"]);
+    expect(Array.from(docsNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
 
     // Verify native /docs/ compilation: 30 curated sidebar pages, valid search index, internal link
     // verification, zero internal cws-reviewer-notes exposure, and all 17 Mermaid diagrams rendered
