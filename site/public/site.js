@@ -816,7 +816,6 @@ function initWalkthroughVideos() {
 
 // Centralized Community Packs directory. Swap Hugging Face URLs to pinned commit SHAs once uploaded.
 const TABLETOPCV_EXTENSION_ID = "";
-const EXT_ID_STORE = "tcv-ext-id";
 const EXT_ID_RE = /^[a-p]{32}$/;
 
 const PACK_DIRECTORY = {
@@ -851,23 +850,17 @@ const PACK_DIRECTORY = {
 };
 
 function resolveExtensionId() {
+  if (EXT_ID_RE.test(TABLETOPCV_EXTENSION_ID)) return TABLETOPCV_EXTENSION_ID;
+  // Local unpacked QA override only: in-memory, never persisted, localhost/127.0.0.1 only.
   try {
+    const host = window.location.hostname;
+    if (host !== "localhost" && host !== "127.0.0.1") return "";
     const params = new URLSearchParams(window.location.search);
     const paramId = params.get("extId")?.trim() ?? "";
-    if (EXT_ID_RE.test(paramId)) {
-      try {
-        localStorage.setItem(EXT_ID_STORE, paramId);
-      } catch {
-        // Storage blocked; use query override for this page view.
-      }
-      return paramId;
-    }
-    const stored = localStorage.getItem(EXT_ID_STORE)?.trim() ?? "";
-    if (EXT_ID_RE.test(stored)) return stored;
+    return EXT_ID_RE.test(paramId) ? paramId : "";
   } catch {
-    // Ignore storage/URL parsing errors.
+    return "";
   }
-  return EXT_ID_RE.test(TABLETOPCV_EXTENSION_ID) ? TABLETOPCV_EXTENSION_ID : "";
 }
 
 function sendInstallPackMessage(extId, url) {
@@ -884,7 +877,11 @@ function sendInstallPackMessage(extId, url) {
           resolve({ ok: false, reason: lastError.message || "unavailable" });
           return;
         }
-        resolve({ ok: true, response });
+        if (response?.ok === true) {
+          resolve({ ok: true, response });
+          return;
+        }
+        resolve({ ok: false, reason: "rejected" });
       });
     } catch {
       resolve({ ok: false, reason: "exception" });
@@ -898,8 +895,8 @@ function initPackDirectory() {
 
   for (const btn of buttons) {
     const key = btn.getAttribute("data-pack-key");
-    const entry = key ? PACK_DIRECTORY[key] : null;
-    if (!entry) continue;
+    if (!key || !Object.hasOwn(PACK_DIRECTORY, key)) continue;
+    const entry = PACK_DIRECTORY[key];
 
     btn.addEventListener("click", async () => {
       const card = btn.closest(".pack-card");

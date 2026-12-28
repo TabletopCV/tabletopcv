@@ -194,7 +194,7 @@
 }
 
 .studio-status[data-tone="error"] {
-  color: var(--secondary-deep);
+  color: var(--error-fg);
 }
 
 /* Analyze 2-col workbench */
@@ -276,7 +276,9 @@
 
 .studio-media-wrap {
   position: relative;
-  width: 100%;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
   display: grid;
   place-items: center;
   background: var(--stage);
@@ -380,6 +382,32 @@
 .studio-rail-section,
 .studio-card,
 .studio-card-preview,
+.studio-mapping-disclosure {
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.studio-mapping-summary {
+  padding: 13px 16px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--fg-2);
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.studio-mapping-summary:hover {
+  color: var(--fg);
+}
+
+.studio-mapping-disclosure .studio-mapping-bar {
+  padding: 0 16px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
 .studio-mapping-bar {
   padding: 18px;
   border-radius: var(--radius-md);
@@ -485,7 +513,7 @@
 }
 
 .studio-item-score[data-state="hold"] {
-  color: var(--secondary-deep);
+  color: var(--error-fg);
 }
 
 .studio-export-row {
@@ -509,7 +537,7 @@
   border-radius: 8px;
   border: 1px solid var(--hold);
   background: var(--bg-card);
-  color: var(--secondary-deep);
+  color: var(--error-fg);
   font-size: 0.84375rem;
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -548,6 +576,32 @@
   color: var(--fg-2);
   margin: 8px auto 18px;
   max-width: 52ch;
+}
+
+.studio-mapping-disclosure {
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.studio-mapping-summary {
+  padding: 13px 16px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--fg-2);
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.studio-mapping-summary:hover {
+  color: var(--fg);
+}
+
+.studio-mapping-disclosure .studio-mapping-bar {
+  padding: 0 16px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .studio-mapping-bar {

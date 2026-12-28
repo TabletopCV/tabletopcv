@@ -196,7 +196,7 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(studioCsp).toContain("worker-src 'self' blob:");
     expect(studioCsp).toContain("https://huggingface.co/");
     expect(studioCsp).toContain("https://api.scryfall.com");
-    expect(studioCsp).toContain("https://cards.scryfall.io");
+    expect(studioCsp).not.toContain("https://cards.scryfall.io");
     expect(studioCsp).toContain("img-src 'self' blob: data:");
     expect(studioCsp).toContain("media-src 'self' blob:");
     expect(studioCsp).toContain("font-src 'self'");
@@ -345,7 +345,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       "GitHub",
     ]);
     expect(packsHtml).toContain("Community Packs");
-    expect(packsHtml).toContain("Build a pack in browser (no CLI)");
+    expect(packsHtml).toContain("Build a pack</a>");
     expect(packsHtml).toContain('href="/studio/#build"');
     expect(packsHtml).toContain("Toy Card Game");
     expect(packsHtml).toContain("Riftbound");
@@ -355,7 +355,10 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain("Yu-Gi-Oh!");
     expect(packsHtml).toContain("14,606");
     expect(packsHtml).toContain("Add to TabletopCV");
-    expect(packsHtml).toContain("Mathematical vector index only");
+    expect(packsHtml).toContain("Card names only");
+    expect(packsHtml).not.toContain("Mathematical vector index only");
+    expect(packsHtml).not.toContain("38 hostile test cases");
+    expect(packsHtml).not.toContain("Build a pack in browser (no CLI)");
     expect(packsHtml).not.toMatch(/\sstyle="/i);
     expect(packsHtml).not.toMatch(/\sonclick="/i);
     expect(packsHtml).not.toMatch(/\d\s+%/);
@@ -571,10 +574,20 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     const studioHtml = readFileSync(join(out, "studio", "index.html"), "utf-8");
     expect(studioHtml).toContain("<title>Studio | TabletopCV</title>");
+    expect(studioHtml).toContain("Recognize cards right in your");
+    expect(studioHtml).toContain("Runs on your device");
     expect(studioHtml).toContain("Build a Game Pack");
     expect(studioHtml).toContain("Start Webcam");
     expect(studioHtml).toContain("Copy YouTube Chapters");
     expect(studioHtml).toContain("Export Decklist CSV");
+    expect(studioHtml).toContain("Download data");
+    expect(studioHtml).toContain("Import card list");
+    expect(studioHtml).toContain("Pack size");
+    expect(studioHtml).toContain("<details");
+    expect(studioHtml).not.toContain("$0 server cost");
+    expect(studioHtml).not.toContain("Export JSON");
+    expect(studioHtml).not.toContain("Import CSV (id,name,image)");
+    expect(studioHtml).not.toContain("names-only vector index");
     expect(studioHtml).toContain("Test in Analyze");
     expect(studioHtml).toContain("Download Pack (.zip)");
     expect(studioHtml).not.toMatch(/\sstyle="/i);
@@ -584,6 +597,15 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(Array.from(studioNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
     expect(existsSync(join(out, "studio", "studio.js"))).toBe(true);
     expect(existsSync(join(out, "studio", "studio.css"))).toBe(true);
+
+    // Security & CSS regression checks for /packs/ and /studio/.
+    const studioCss = readFileSync(join(out, "studio", "studio.css"), "utf-8");
+    expect(studioCss).toContain("width: fit-content");
+    expect(studioCss).toContain("--error-fg");
+    const siteJsCheck = readFileSync(join(publicDir, "site.js"), "utf-8");
+    expect(siteJsCheck).not.toContain("EXT_ID_STORE");
+    expect(siteJsCheck).toContain("Object.hasOwn(PACK_DIRECTORY");
+    expect(siteJsCheck).toContain("response?.ok === true");
 
     // Verify every top-level footer credits Bushiroad alongside Riot Games, Pokemon, Bandai, and Konami.
     for (const rel of ["index.html", "packs/index.html", "privacy/index.html", "docs/index.html", "demo/index.html", "studio/index.html"]) {

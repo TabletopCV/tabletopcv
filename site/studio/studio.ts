@@ -20,10 +20,10 @@ import {
   createModelSessionCache,
   loadRelease,
   loadSpatial,
-  type LoadedRelease,
 } from "../../browser/src/load.js";
 import { configureOrt } from "../../browser/src/ort.js";
 import {
+  PACK_LIMITS,
   UNIVERSAL_MODEL_PROFILE,
   validatePackBankBytes,
   validatePackCatalog,
@@ -32,6 +32,7 @@ import {
 import { type BoxResult, type FrameAnalysis, Pipeline } from "../../browser/src/pipeline.js";
 import {
   type CatalogCard,
+  externalIdsError,
   parseCatalog,
   sha256HexWebCrypto,
 } from "../../browser/src/release.js";
@@ -215,7 +216,6 @@ const modelCache = createModelSessionCache();
 let cachedCustomDetector: Detector | null = null;
 let cachedCustomEmbedder: Embedder | null = null;
 let activeEngine: ActiveEngine | null = null;
-let activeLoadedRelease: LoadedRelease | null = null;
 let activeScanner: CardAppearanceScanner | null = null;
 let customBuiltBundle: CustomPackBundle | null = null;
 let customLocalBundle: CustomPackBundle | null = null;
@@ -227,6 +227,7 @@ let hoveredBoxIdx: number | null = null;
 let mediaMode: "none" | "image" | "video" | "webcam" = "none";
 let mediaObjectUrl: string | null = null;
 let webcamStream: MediaStream | null = null;
+let webcamStartToken = 0;
 let webcamPaused = false;
 let webcamMirrored = false;
 let loopTimer: number | null = null;
@@ -269,7 +270,7 @@ function formatTimestamp(sec: number): string {
 }
 
 function csvCell(value: string): string {
-  const neutralized = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  const neutralized = /^[ \t\r\n]*[=+\-@\t\r\n]/.test(value) ? `'${value}` : value;
   if (/[",\n\r]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }
@@ -327,8 +328,14 @@ function downloadBlob(blob: Blob, filename: string): void {
 
 function setStudioMode(mode: "analyze" | "build", updateHash = true): void {
   const isAnalyze = mode === "analyze";
+  if (!isAnalyze && mediaMode !== "none") {
+    stopMedia();
+    setStatus("idle", "Choose a photo, clip, or webcam to start.");
+  }
   tabAnalyze.setAttribute("aria-selected", String(isAnalyze));
+  tabAnalyze.tabIndex = isAnalyze ? 0 : -1;
   tabBuild.setAttribute("aria-selected", String(!isAnalyze));
+  tabBuild.tabIndex = isAnalyze ? -1 : 0;
   panelAnalyze.hidden = !isAnalyze;
   panelBuild.hidden = isAnalyze;
   if (updateHash) {
@@ -337,11 +344,58 @@ function setStudioMode(mode: "analyze" | "build", updateHash = true): void {
   }
 }
 
+tabAnalyze.tabIndex = 0;
+tabBuild.tabIndex = -1;
 tabAnalyze.addEventListener("click", () => setStudioMode("analyze"));
 tabBuild.addEventListener("click", () => setStudioMode("build"));
+for (const tab of [tabAnalyze, tabBuild]) {
+  tab.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft" || event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      const target =
+        event.key === "Home" ? tabAnalyze
+        : event.key === "End" ? tabBuild
+        : tab === tabAnalyze ? tabBuild : tabAnalyze;
+      setStudioMode(target === tabAnalyze ? "analyze" : "build");
+      target.focus();
+    }
+  });
+}
 window.addEventListener("hashchange", () => {
   if (location.hash === "#build") setStudioMode("build", false);
   else if (location.hash === "#analyze") setStudioMode("analyze", false);
+});
+
+window.addEventListener("pagehide", () => {
+  webcamStartToken += 1;
+  stopMedia();
+  buildAbort?.abort();
+  const seenEmb = new Set<unknown>();
+  if (cachedCustomEmbedder) {
+    seenEmb.add(cachedCustomEmbedder);
+    void cachedCustomEmbedder.release();
+    cachedCustomEmbedder = null;
+  }
+  for (const emb of modelCache.embedders.values()) {
+    if (!seenEmb.has(emb)) {
+      seenEmb.add(emb);
+      void emb.release?.();
+    }
+  }
+  modelCache.embedders.clear();
+  const seenDet = new Set<unknown>();
+  if (cachedCustomDetector) {
+    seenDet.add(cachedCustomDetector);
+    void cachedCustomDetector.release();
+    cachedCustomDetector = null;
+  }
+  for (const det of modelCache.detectors.values()) {
+    if (!seenDet.has(det)) {
+      seenDet.add(det);
+      void det.release?.();
+    }
+  }
+  modelCache.detectors.clear();
 });
 
 // ---- Model fetching & caching ------------------------------------------------
@@ -379,6 +433,7 @@ async function ensureCustomEmbedder(): Promise<Embedder> {
   const emb = await Embedder.create(bytes, PINNED_RECOGNIZER.settings, ["webgpu", "wasm"]);
   if (!emb) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
   cachedCustomEmbedder = emb;
+  modelCache.embedders.set(PINNED_RECOGNIZER.sha256, emb);
   return emb;
 }
 
@@ -400,6 +455,7 @@ async function ensureCustomDetector(): Promise<Detector> {
   const det = await Detector.create(bytes, PINNED_DETECTOR.settings, ["webgpu", "wasm"]);
   if (!det) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
   cachedCustomDetector = det;
+  modelCache.detectors.set(PINNED_DETECTOR.sha256, det);
   return det;
 }
 
@@ -449,7 +505,6 @@ async function ensureActiveEngine(): Promise<ActiveEngine> {
   if (choice === "built" && customBuiltBundle) {
     setStatus("busy", `Preparing ${customBuiltBundle.label}...`);
     const [detector, embedder] = await Promise.all([ensureCustomDetector(), ensureCustomEmbedder()]);
-    activeLoadedRelease = null;
     activeEngine = buildPipelineFromBundle(customBuiltBundle, detector, embedder);
     activeEngine.key = "built";
     setStatus("ready", `${customBuiltBundle.label} ready (${customBuiltBundle.bank.ids.length} cards, ${detector.ep}).`);
@@ -459,7 +514,6 @@ async function ensureActiveEngine(): Promise<ActiveEngine> {
   if (choice === "local-pack" && customLocalBundle) {
     setStatus("busy", `Preparing ${customLocalBundle.label}...`);
     const [detector, embedder] = await Promise.all([ensureCustomDetector(), ensureCustomEmbedder()]);
-    activeLoadedRelease = null;
     activeEngine = buildPipelineFromBundle(customLocalBundle, detector, embedder);
     activeEngine.key = "local-pack";
     setStatus("ready", `${customLocalBundle.label} ready (${customLocalBundle.bank.ids.length} cards, ${detector.ep}).`);
@@ -487,7 +541,6 @@ async function ensureActiveEngine(): Promise<ActiveEngine> {
     // Spatial reranking is optional; continue with base vector matching.
   }
 
-  activeLoadedRelease = loaded;
   activeEngine = {
     key,
     label: cfg.label,
@@ -533,6 +586,9 @@ localPackInput.addEventListener("change", async () => {
     }
     const manifestFile = byName.get("tabletopcv-pack.json");
     if (!manifestFile) throw new Error("Selected folder is missing tabletopcv-pack.json.");
+    if (manifestFile.size > PACK_LIMITS.manifestBytes) {
+      throw new Error(`tabletopcv-pack.json exceeds ${formatBytes(PACK_LIMITS.manifestBytes)} cap.`);
+    }
     const manifestRaw = JSON.parse(await manifestFile.text()) as unknown;
     const val = validatePackManifest(manifestRaw, { expectedMode: "local", modelProfile: UNIVERSAL_MODEL_PROFILE });
     if (!val.ok || !val.manifest) {
@@ -544,6 +600,12 @@ localPackInput.addEventListener("change", async () => {
     const catFile = byName.get(catPath);
     const bankFile = byName.get(bankPath);
     if (!catFile || !bankFile) throw new Error(`Folder must contain ${catPath} and ${bankPath}.`);
+    if (catFile.size > PACK_LIMITS.catalogBytes) {
+      throw new Error(`${catPath} exceeds ${formatBytes(PACK_LIMITS.catalogBytes)} cap.`);
+    }
+    if (bankFile.size > PACK_LIMITS.bankBytes) {
+      throw new Error(`${bankPath} exceeds ${formatBytes(PACK_LIMITS.bankBytes)} cap.`);
+    }
 
     const catBytes = new Uint8Array(await catFile.arrayBuffer());
     const bankBytes = new Uint8Array(await bankFile.arrayBuffer());
@@ -826,8 +888,8 @@ analyzeCanvas.addEventListener("pointermove", (event) => {
     hoverPillName.textContent = "Unrecognized card";
     hoverPillMeta.textContent = `${Math.round(hit.score * 100)}% detect`;
   }
-  const pillX = Math.min(rect.width - 210, Math.max(8, event.clientX - rect.left + 12));
-  const pillY = Math.min(rect.height - 64, Math.max(8, event.clientY - rect.top + 12));
+  const pillX = Math.max(8, Math.min(rect.width - 210, event.clientX - rect.left + 12));
+  const pillY = Math.max(8, Math.min(rect.height - 64, event.clientY - rect.top + 12));
   hoverPill.style.left = `${pillX}px`;
   hoverPill.style.top = `${pillY}px`;
   hoverPill.hidden = false;
@@ -989,12 +1051,17 @@ btnWebcamStart.addEventListener("click", async () => {
     return;
   }
   stopMedia();
+  const startToken = ++webcamStartToken;
   setStatus("busy", "Requesting camera access...");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false,
     });
+    if (startToken !== webcamStartToken || panelAnalyze.hidden) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
     webcamStream = stream;
     mediaMode = "webcam";
     webcamPaused = false;
@@ -1006,6 +1073,10 @@ btnWebcamStart.addEventListener("click", async () => {
     analyzeVideo.dataset.mirror = "false";
     analyzeVideo.hidden = false;
     await analyzeVideo.play();
+    if (startToken !== webcamStartToken || panelAnalyze.hidden) {
+      stopMedia();
+      return;
+    }
     mediaLabel.textContent = "Live webcam";
     analyzeDrop.hidden = true;
     analyzeMediaWrap.hidden = false;
@@ -1017,9 +1088,11 @@ btnWebcamStart.addEventListener("click", async () => {
     btnWebcamMirror.setAttribute("aria-pressed", "false");
     btnWebcamStop.hidden = false;
     await ensureActiveEngine();
+    if (startToken !== webcamStartToken || panelAnalyze.hidden) return;
     setStatus("ready", "Webcam active (local only).");
     loopTimer = window.setInterval(() => void analyzeVideoStep(), 500);
   } catch (err) {
+    if (startToken !== webcamStartToken) return;
     stopMedia();
     const isDenied = err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError");
     showError(
@@ -1052,11 +1125,13 @@ btnWebcamMirror.addEventListener("click", () => {
 });
 
 btnWebcamStop.addEventListener("click", () => {
+  webcamStartToken += 1;
   stopMedia();
   setStatus("idle", "Webcam stopped.");
 });
 
 btnAnalyzeClear.addEventListener("click", () => {
+  webcamStartToken += 1;
   stopMedia();
   setStatus("idle", "Choose a photo, clip, or webcam to start.");
 });
@@ -1318,6 +1393,19 @@ csvMapInput.addEventListener("change", async () => {
     const imgCol = headers.findIndex((h) => h === "image" || h === "filename" || h === "file");
     if (idCol < 0 || nameCol < 0) throw new Error('CSV header must include "id" and "name" columns.');
 
+    const CANONICAL_EXT_HEADERS: Record<string, string> = {
+      scryfall_id: "scryfallId",
+      scryfallid: "scryfallId",
+      oracle_id: "oracleId",
+      oracleid: "oracleId",
+      tcgplayer_id: "tcgplayerId",
+      tcgplayerid: "tcgplayerId",
+      ygoprodeck_id: "ygoprodeckId",
+      ygoprodeckid: "ygoprodeckId",
+      decklog_id: "decklogId",
+      decklogid: "decklogId",
+    };
+
     const byKey = new Map<string, { id: string; name: string; externalIds: Record<string, string> }>();
     for (let r = 1; r < rows.length; r += 1) {
       const cells = rows[r]!;
@@ -1327,8 +1415,15 @@ csvMapInput.addEventListener("change", async () => {
       const ext: Record<string, string> = {};
       for (let c = 0; c < headers.length; c += 1) {
         if (c === idCol || c === nameCol || c === imgCol) continue;
-        const val = cells[c];
-        if (val) ext[headers[c]!] = val;
+        const val = (cells[c] ?? "").trim();
+        if (!val) continue;
+        const rawHeader = headers[c] ?? "";
+        const key = CANONICAL_EXT_HEADERS[rawHeader] ?? rawHeader.replace(/[^a-zA-Z0-9_.-]+/g, "");
+        if (!key) continue;
+        const candidate = { ...ext, [key]: val };
+        if (externalIdsError(candidate, `CSV row ${r + 1}`) === null) {
+          ext[key] = val;
+        }
       }
       const entry = { id, name, externalIds: ext };
       byKey.set(id.toLowerCase(), entry);
@@ -1391,10 +1486,11 @@ function applyScryfallCards(cards: readonly ScryfallCard[]): number {
         q.id = `${hit.set.toUpperCase()}-${hit.collector_number.toUpperCase()}`;
       }
       const ext: Record<string, string> = { ...(q.externalIds ?? {}) };
-      if (hit.id) ext.scryfall_id = hit.id;
-      if (hit.oracle_id) ext.oracle_id = hit.oracle_id;
-      if (hit.collector_number) ext.collector_number = hit.collector_number;
-      if (Object.keys(ext).length > 0) q.externalIds = ext;
+      if (hit.id) ext.scryfallId = hit.id;
+      if (hit.oracle_id) ext.oracleId = hit.oracle_id;
+      if (Object.keys(ext).length > 0 && externalIdsError(ext, `card ${q.id}`) === null) {
+        q.externalIds = ext;
+      }
       matched += 1;
     }
   }
@@ -1483,21 +1579,13 @@ btnBuildPack.addEventListener("click", async () => {
   try {
     const embedder = await ensureCustomEmbedder();
     const total = queuedCards.length;
-    const items: BrowserPackItem[] = [];
-    for (let i = 0; i < total; i += 1) {
-      if (buildAbort.signal.aborted) throw new DOMException("Pack build cancelled", "AbortError");
-      const q = queuedCards[i]!;
-      const pixels = await decodeFileToImageData(q.file);
-      items.push({
-        id: q.id,
-        name: q.name.trim() || q.id,
-        imageData: pixels,
-        ...(q.externalIds ? { externalIds: q.externalIds } : {}),
-      });
-      if (i % 4 === 0 || i === total - 1) {
-        buildProgressText.textContent = `Prepared ${i + 1} / ${total} card images...`;
-      }
-    }
+    const items: BrowserPackItem[] = queuedCards.map((q) => ({
+      id: q.id,
+      name: q.name.trim() || q.id,
+      loadPixels: () => decodeFileToImageData(q.file),
+      ...(q.externalIds ? { externalIds: q.externalIds } : {}),
+    }));
+    buildProgressText.textContent = `Embedding 0 / ${total} cards on ${embedder.ep}...`;
 
     const twitchCategories = twitchCat.length >= 4 && twitchCat.length <= 80 ? [twitchCat] : [];
     const built = await buildBrowserPack({
@@ -1596,4 +1684,3 @@ btnTestAnalyze.addEventListener("click", async () => {
 if (location.hash === "#build") {
   setStudioMode("build", false);
 }
-void activeLoadedRelease;

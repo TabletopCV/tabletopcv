@@ -850,6 +850,18 @@ export async function validatePackCatalog(
     if (idXss !== null) issues.push({ code: "XSS_MARKUP", path: `catalog.cards[${i}].id`, message: idXss });
     const nameXss = textXssProblem(card.name);
     if (nameXss !== null) issues.push({ code: "XSS_MARKUP", path: `catalog.cards[${i}].name`, message: nameXss });
+    if (card.externalIds !== undefined) {
+      for (const [extKey, extVal] of Object.entries(card.externalIds)) {
+        const keyXss = textXssProblem(extKey);
+        if (keyXss !== null) {
+          issues.push({ code: "XSS_MARKUP", path: `catalog.cards[${i}].externalIds.${extKey}`, message: keyXss });
+        }
+        const valXss = textXssProblem(extVal);
+        if (valXss !== null) {
+          issues.push({ code: "XSS_MARKUP", path: `catalog.cards[${i}].externalIds.${extKey}`, message: valXss });
+        }
+      }
+    }
     cardIds.push(card.id);
   }
   return { issues, cardIds: issues.length === 0 ? cardIds : null };
@@ -1026,7 +1038,7 @@ export async function fetchVerifiedPackBytes(
     const acao = resp.headers?.get("access-control-allow-origin")?.trim() || null;
     const rawOrigin = typeof globalThis.location?.origin === "string" ? globalThis.location.origin.trim() : "";
     const pageOrigin = rawOrigin !== "" && rawOrigin !== "null" ? rawOrigin : null;
-    const allowedEcho = pageOrigin !== null && acao === pageOrigin;
+    const allowedEcho = resp.type === "cors" && pageOrigin !== null && acao === pageOrigin;
     if (acao !== null) {
       if (acao !== "*" && !allowedEcho) {
         try {

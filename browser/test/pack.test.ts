@@ -460,6 +460,22 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
       });
       expect(nullOrigin.ok).toBe(false);
       if (!nullOrigin.ok) expect(nullOrigin.issue.code).toBe("CORS_MISSING");
+
+      // Echoed origin requires resp.type === "cors"; non-CORS ("default"/"basic") is rejected.
+      Object.defineProperty(globalThis, "location", {
+        configurable: true,
+        value: { origin: "https://tabletop.cv" },
+      });
+      const nonCorsEcho = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+        maxBytes: PACK_LIMITS.manifestBytes,
+        requireCorsWildcard: true,
+        fetchFn: async () =>
+          makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+            "access-control-allow-origin": "https://tabletop.cv",
+          }, "default"),
+      });
+      expect(nonCorsEcho.ok).toBe(false);
+      if (!nonCorsEcho.ok) expect(nonCorsEcho.issue.code).toBe("CORS_MISSING");
     } finally {
       if (prevLocation) Object.defineProperty(globalThis, "location", prevLocation);
       else Reflect.deleteProperty(globalThis, "location");
@@ -503,6 +519,41 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     });
     expect(big.ok).toBe(false);
     if (!big.ok) expect(big.issue.code).toBe("BYTE_CAP_EXCEEDED");
+  });
+  it("validates top-level card.externalIds and rejects hostile keys, values, XSS, and excess entries", async () => {
+    const enc = new TextEncoder();
+    const checkCatalog = async (externalIds: unknown) => {
+      const card = { id: "CARD-1", name: "Card One", art: null, printingOf: null, externalIds };
+      const bytes = enc.encode(JSON.stringify({ game: "ext-test", locale: "en", cards: [card] }));
+      const sha256 = sha256HexSync(bytes);
+      return validatePackCatalog(bytes, { path: "catalog.json", sha256, bytes: bytes.byteLength, cardCount: 1 });
+    };
+
+    const good = await checkCatalog({ scryfallId: "abc-123", oracleId: "def-456", tcgplayerId: "9981" });
+    expect(good.issues).toEqual([]);
+    expect(good.cardIds).toEqual(["CARD-1"]);
+
+    const hostileCases: Array<[string, unknown]> = [
+      ["xss-value", { scryfallId: "<script>alert(1)</script>" }],
+      ["js-uri-value", { scryfallId: "javascript:alert(1)" }],
+      ["constructor-key", JSON.parse('{"constructor":"x"}')],
+      ["proto-key", JSON.parse('{"__proto__":"x"}')],
+      ["prototype-key", JSON.parse('{"prototype":"x"}')],
+      ["bad-key-format", { "bad key": "val" }],
+      ["too-many-keys", Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"]))],
+      ["control-char", { scryfallId: "abc\u0007def" }],
+      ["bidi-char", { scryfallId: "abc\u202edef" }],
+      ["whitespace-padded", { scryfallId: " abc " }],
+      ["empty-val", { scryfallId: "" }],
+      ["too-long-val", { scryfallId: "x".repeat(129) }],
+      ["non-string-val", { scryfallId: 12345 }],
+      ["array", ["abc"]],
+    ];
+    for (const [label, payload] of hostileCases) {
+      const res = await checkCatalog(payload);
+      expect(res.issues.length, `expected rejection for ${label}`).toBeGreaterThan(0);
+      expect(res.cardIds, `expected null cardIds for ${label}`).toBeNull();
+    }
   });
 });
 

@@ -289,18 +289,104 @@ describe("buildBrowserPack", () => {
     });
     expect(bankIssues).toEqual([]);
 
-    // Verify externalIds landed inside card.extra.externalIds while art stays null.
+    // Verify externalIds landed at top-level card.externalIds (NOT card.extra.externalIds) while art stays null.
     const catalogJson = JSON.parse(new TextDecoder().decode(built.catalogBytes)) as {
-      cards: Array<{ id: string; art: string | null; extra?: { externalIds?: Record<string, string> } }>;
+      cards: Array<{ id: string; art: string | null; externalIds?: Record<string, string>; extra?: Record<string, unknown> }>;
     };
     expect(catalogJson.cards[0]!.art).toBeNull();
-    expect(catalogJson.cards[0]!.extra?.externalIds).toEqual({ scryfall: "abc-123", collector: "001" });
+    expect(catalogJson.cards[0]!.externalIds).toEqual({ scryfall: "abc-123", collector: "001" });
+    expect(catalogJson.cards[0]!.extra).toBeUndefined();
 
     // Verify ZIP entries match emitted bytes bit-for-bit.
     const zipEntries = parseZipEntries(built.zipBytes);
     expect(zipEntries.get("tabletopcv-pack.json")!.bytes).toEqual(built.manifestBytes);
     expect(zipEntries.get("catalog.json")!.bytes).toEqual(built.catalogBytes);
     expect(zipEntries.get("bank.bin")!.bytes).toEqual(built.bankBytes);
+  });
+
+  it("streams lazy loadPixels callbacks batch-by-batch instead of decoding all images up front", async () => {
+    const events: string[] = [];
+    const mockEmbedder: BatchEmbedder = {
+      async embedBatch(_data, n) {
+        events.push(`embed:${n}`);
+        const out = new Float32Array(n * 256);
+        for (let i = 0; i < n; i += 1) out[i * 256 + i] = 1;
+        return out;
+      },
+    };
+    const makePixels = () => ({ data: new Uint8ClampedArray(2 * 2 * 4), width: 2, height: 2 });
+    const built = await buildBrowserPack({
+      embedder: mockEmbedder,
+      packId: "lazy-stream-test",
+      displayName: "Lazy Stream Test",
+      shortName: "Lazy",
+      batchSize: 2,
+      items: [0, 1, 2, 3].map((i) => ({
+        id: `LZ-${i}`,
+        name: `Card ${i}`,
+        loadPixels: async () => {
+          events.push(`load:${i}`);
+          return makePixels();
+        },
+      })),
+    });
+    expect(built.issues).toEqual([]);
+    expect(events).toEqual([
+      "load:0",
+      "load:1",
+      "embed:2",
+      "load:2",
+      "load:3",
+      "embed:2",
+    ]);
+  });
+
+  it("rejects invalid manifest, hostile externalIds, non-finite tau, and oversized ZIP names before embedding", async () => {
+    let embedCalls = 0;
+    const mockEmbedder: BatchEmbedder = {
+      async embedBatch(_data, n) {
+        embedCalls += 1;
+        return new Float32Array(n * 256);
+      },
+    };
+    const px = { data: new Uint8ClampedArray(16), width: 2, height: 2 };
+
+    await expect(
+      buildBrowserPack({
+        embedder: mockEmbedder,
+        packId: "tabletopcv",
+        displayName: "Reserved",
+        shortName: "Res",
+        items: [{ id: "A-1", name: "One", imageData: px }],
+      }),
+    ).rejects.toThrow(/reserved/i);
+
+    await expect(
+      buildBrowserPack({
+        embedder: mockEmbedder,
+        packId: "bad-ext",
+        displayName: "Bad Ext",
+        shortName: "Bad",
+        items: [{ id: "A-1", name: "One", imageData: px, externalIds: { bad: "<script>x</script>" } }],
+      }),
+    ).rejects.toThrow(/externalIds/i);
+
+    expect(embedCalls).toBe(0);
+
+    expect(() =>
+      encodeBankBinary({
+        ids: ["A"],
+        vectors: [[1, 0, 0, 0]],
+        dim: 4,
+        model: "m",
+        preprocessing: "dinov2_224",
+        tau: Number.NaN,
+      }),
+    ).toThrow(/tau/);
+
+    expect(() =>
+      buildZipBytes([{ name: "a".repeat(0x10000), bytes: new Uint8Array([1]) }]),
+    ).toThrow(/65535/);
   });
 
   it("supports AbortSignal cancellation cleanly", async () => {

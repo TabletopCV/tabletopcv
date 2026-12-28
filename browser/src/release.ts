@@ -459,9 +459,39 @@ export interface CatalogCard {
   art: string | null;
   /** The id of the card this one is an alternate printing of, or null. */
   printingOf: string | null;
+  /** Optional flat map of external catalog identifiers (e.g. `scryfallId`, `tcgplayerId`). */
+  externalIds?: Record<string, string>;
   /** The card's `extra` object as the catalog gives it (any keys and values), when it has one.
    *  The runtime never reads it; it is the game's own data, kept with the card. */
   extra?: Record<string, unknown>;
+}
+
+const EXTERNAL_ID_MAX_KEYS = 16;
+const EXTERNAL_ID_MAX_LEN = 128;
+const EXTERNAL_ID_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,31}$/;
+const EXTERNAL_ID_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const EXTERNAL_ID_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+/** Validate a card's optional `externalIds` map; returns an error message or null when valid. */
+export function externalIdsError(raw: unknown, where: string): string | null {
+  if (!isObj(raw)) return `${where}: "externalIds" must be a flat object of string identifiers`;
+  const keys = Object.keys(raw);
+  if (keys.length > EXTERNAL_ID_MAX_KEYS) {
+    return `${where}: "externalIds" has ${keys.length} keys (maximum ${EXTERNAL_ID_MAX_KEYS})`;
+  }
+  for (const key of keys) {
+    if (EXTERNAL_ID_FORBIDDEN_KEYS.has(key) || !EXTERNAL_ID_KEY_RE.test(key)) {
+      return `${where}: invalid externalIds key ${show(key)}`;
+    }
+    const val = raw[key];
+    if (typeof val !== "string" || val.length === 0 || val !== val.trim() || val.length > EXTERNAL_ID_MAX_LEN) {
+      return `${where}: externalIds.${key} must be a trimmed non-empty string up to ${EXTERNAL_ID_MAX_LEN} chars`;
+    }
+    if (EXTERNAL_ID_CONTROL_RE.test(val)) {
+      return `${where}: externalIds.${key} contains control or bidi characters`;
+    }
+  }
+  return null;
 }
 
 /** Everything a release loaded, checked against the document and against each other. */
@@ -646,10 +676,19 @@ export function parseCatalog(raw: unknown): { game: string; locale: string; iden
     if (printingOf !== null && !isText(printingOf)) return `card ${entry.id}: "printingOf" must be a card id or null`;
     const facetProblem = entry.facets === undefined ? null : checkCardFacets(entry.facets, decls, entry.id, seen);
     if (facetProblem !== null) return facetProblem;
+    if (entry.externalIds !== undefined) {
+      const extErr = externalIdsError(entry.externalIds, `card ${entry.id}`);
+      if (extErr !== null) return extErr;
+    }
     if (entry.extra !== undefined && !isObj(entry.extra)) {
       return `card ${entry.id}: "extra" must be an object (any keys and values), not ${show(entry.extra)}`;
     }
     const card: CatalogCard = { id: entry.id, name: entry.name, art: entry.art, printingOf };
+    if (entry.externalIds !== undefined) {
+      const cleanExt: Record<string, string> = {};
+      for (const [k, v] of Object.entries(entry.externalIds as Record<string, string>)) cleanExt[k] = v;
+      card.externalIds = cleanExt;
+    }
     if (entry.extra !== undefined) card.extra = entry.extra as Record<string, unknown>;
     byId.set(card.id, card);
     cards.push(card);

@@ -14,6 +14,7 @@
   --fg-2: var(--ink-2);
   --fg-3: var(--ink-3);
   --link: var(--primary-deep);
+  --error-fg: var(--secondary-deep);
   --link-underline: rgba(91, 33, 182, 0.38);
   --border-subtle: var(--rule);
   --keyline: var(--ink);
@@ -68,6 +69,7 @@
     --fg-2: var(--stage-ink-2);
     --fg-3: var(--stage-muted);
     --link: var(--lock);
+    --error-fg: var(--hold);
     --link-underline: rgba(196, 181, 253, 0.42);
     --border-subtle: var(--stage-rule);
     --keyline: rgba(247, 244, 250, 0.28);
@@ -118,6 +120,7 @@
   --fg-2: var(--stage-ink-2);
   --fg-3: var(--stage-muted);
   --link: var(--lock);
+  --error-fg: var(--hold);
   --link-underline: rgba(196, 181, 253, 0.42);
   --border-subtle: var(--stage-rule);
   --keyline: rgba(247, 244, 250, 0.28);
@@ -1550,8 +1553,8 @@ h2 {
 }
 
 .pack-status[data-tone="warn"] {
-  border-color: var(--secondary-deep);
-  color: var(--secondary-deep);
+  border-color: var(--error-fg);
+  color: var(--error-fg);
 }
 
 .pack-disclaimer {

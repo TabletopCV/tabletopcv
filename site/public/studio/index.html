@@ -65,15 +65,15 @@
     <section class="studio-head" aria-labelledby="studio-title">
       <div class="wrap studio-head-row">
         <div>
-          <h1 id="studio-title">TabletopCV <span class="lockon">Studio.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>
+          <h1 id="studio-title">Recognize cards right in your <span class="lockon">browser.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>
           <p class="studio-lead">
-            Test photos, video clips, or your webcam, or build a custom game pack directly from
-            card images. Runs locally on your device. Zero uploads.
+            Drop a photo, clip, or webcam feed to identify cards live, or turn a folder of card
+            images into a shareable pack.
           </p>
         </div>
         <div class="studio-privacy-tag">
           <i class="studio-dot" data-tone="ready" aria-hidden="true"></i>
-          <span>Local only · $0 server cost</span>
+          <span>Runs on your device · nothing uploaded</span>
         </div>
       </div>
     </section>
@@ -162,7 +162,7 @@
                 <div class="studio-export-row">
                   <button type="button" class="btn studio-btn-sm" id="btn-copy-chapters" disabled>Copy YouTube Chapters</button>
                   <button type="button" class="btn studio-btn-sm" id="btn-export-csv" disabled>Export Decklist CSV</button>
-                  <button type="button" class="btn studio-btn-sm" id="btn-export-json" disabled>Export JSON</button>
+                  <button type="button" class="btn studio-btn-sm" id="btn-export-json" disabled>Download data</button>
                 </div>
                 <p class="studio-export-note" id="export-note" role="status" aria-live="polite" hidden></p>
               </div>
@@ -185,22 +185,24 @@
                 </div>
               </div>
 
-              <div class="studio-mapping-bar">
-                <div class="studio-mapping-group">
-                  <span class="studio-label">Optional metadata mapping</span>
-                  <div class="studio-drop-actions">
-                    <input id="csv-map-input" class="visually-hidden" type="file" accept=".csv,text/csv">
-                    <label class="btn studio-btn-sm" for="csv-map-input">Import CSV (id,name,image)</label>
-                    <input id="scryfall-file-input" class="visually-hidden" type="file" accept=".json,application/json">
-                    <label class="btn studio-btn-sm" for="scryfall-file-input">Import Scryfall set file</label>
+              <details class="studio-mapping-disclosure">
+                <summary class="studio-mapping-summary">Optional: match card names from a list or Scryfall</summary>
+                <div class="studio-mapping-bar">
+                  <div class="studio-mapping-group">
+                    <div class="studio-drop-actions">
+                      <input id="csv-map-input" class="visually-hidden" type="file" accept=".csv,text/csv">
+                      <label class="btn studio-btn-sm" for="csv-map-input">Import card list</label>
+                      <input id="scryfall-file-input" class="visually-hidden" type="file" accept=".json,application/json">
+                      <label class="btn studio-btn-sm" for="scryfall-file-input">Import Scryfall set file</label>
+                    </div>
                   </div>
+                  <div class="studio-scryfall-row">
+                    <input id="scryfall-set-input" class="studio-input" type="text" placeholder="Scryfall set code (e.g. fdn)" maxlength="12" aria-label="Scryfall set code">
+                    <button type="button" class="btn studio-btn-sm" id="btn-fetch-scryfall">Fetch set names</button>
+                  </div>
+                  <p class="studio-hint" id="mapping-status" role="status" aria-live="polite" hidden></p>
                 </div>
-                <div class="studio-scryfall-row">
-                  <input id="scryfall-set-input" class="studio-input" type="text" placeholder="Scryfall set code (e.g. fdn)" maxlength="12" aria-label="Scryfall set code">
-                  <button type="button" class="btn studio-btn-sm" id="btn-fetch-scryfall">Fetch set names</button>
-                </div>
-                <p class="studio-hint" id="mapping-status" role="status" aria-live="polite" hidden></p>
-              </div>
+              </details>
 
               <div class="studio-card-preview">
                 <div class="studio-rail-head">
@@ -259,7 +261,7 @@
                   <dl class="studio-receipt-facts">
                     <div><dt>Pack ID</dt><dd id="receipt-pack-id">-</dd></div>
                     <div><dt>Cards</dt><dd id="receipt-card-count">0</dd></div>
-                    <div><dt>Bank size</dt><dd id="receipt-bank-size">0 KB</dd></div>
+                    <div><dt>Pack size</dt><dd id="receipt-bank-size">0 KB</dd></div>
                     <div><dt>SHA-256</dt><dd id="receipt-sha">-</dd></div>
                   </dl>
                   <div class="studio-receipt-actions">
@@ -269,9 +271,9 @@
                 </div>
               </div>
               <p class="studio-footnote">
-                Builds a names-only vector index locally on your device. No card artwork is copied
-                into the pack or uploaded anywhere. The downloaded archive opens directly in the
-                TabletopCV extension or on Hugging Face and GitHub Pages.
+                Builds a pack with card names only on your device. No card artwork is copied into
+                the pack or uploaded anywhere. Load the downloaded archive in the TabletopCV
+                extension or host it online.
               </p>
             </aside>
           </div>

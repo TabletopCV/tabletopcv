@@ -80,7 +80,7 @@ export function cspForPath(pathname: string): string {
       "default-src 'none'",
       "script-src 'self' 'wasm-unsafe-eval'",
       "worker-src 'self' blob:",
-      "connect-src 'self' https://huggingface.co/ https://*.hf.co https://api.scryfall.com https://cards.scryfall.io",
+      "connect-src 'self' https://huggingface.co/ https://*.hf.co https://api.scryfall.com",
       "img-src 'self' blob: data:",
       "media-src 'self' blob:",
       "style-src 'self'",

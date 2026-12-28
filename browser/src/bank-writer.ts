@@ -25,7 +25,7 @@ import {
   validatePackManifest,
 } from "./pack.js";
 import { PREPROCESSING, type PreprocessingId, toContractTensor } from "./preprocess.js";
-import { sha256HexWebCrypto } from "./release.js";
+import { externalIdsError, sha256HexWebCrypto } from "./release.js";
 
 const BANK_MAGIC_PREFIX = [0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00] as const;
 const ART_VERSION_RE = /^[0-9a-f]{16}$/;
@@ -147,6 +147,9 @@ export function encodeBankBinary(input: EncodeBankBinaryInput): Uint8Array {
   const version = input.version ?? 1;
   if (!Number.isInteger(version) || version <= 0) {
     throw new RangeError(`bank version ${version} must be a positive integer`);
+  }
+  if (input.tau !== undefined && !Number.isFinite(input.tau)) {
+    throw new RangeError(`bank tau ${String(input.tau)} must be a finite number`);
   }
   const payloadBytes = ids.length * dim * 2;
   if (payloadBytes > MAX_BANK_PAYLOAD_BYTES) {
@@ -281,6 +284,9 @@ function validateZipEntryName(name: string): void {
 
 /** Build a deterministic, zero-dependency STORE-only (uncompressed) ZIP archive with UTF-8 filenames and CRC-32. */
 export function buildZipBytes(entries: readonly ZipEntryInput[]): Uint8Array {
+  if (entries.length >= 0xffff) {
+    throw new RangeError(`ZIP entry count ${entries.length} exceeds ZIP32 uint16 limit (65534)`);
+  }
   const enc = new TextEncoder();
   const seen = new Set<string>();
   const prepared = entries.map((entry) => {
@@ -290,6 +296,9 @@ export function buildZipBytes(entries: readonly ZipEntryInput[]): Uint8Array {
     }
     seen.add(entry.name);
     const nameBytes = enc.encode(entry.name);
+    if (nameBytes.byteLength > 0xffff) {
+      throw new RangeError(`ZIP entry name length ${nameBytes.byteLength} exceeds ZIP32 uint16 limit (65535)`);
+    }
     const size = entry.bytes.byteLength;
     if (size > 0xffffffff) {
       throw new RangeError(`ZIP entry ${JSON.stringify(entry.name)} exceeds 4 GiB ZIP32 limit`);
@@ -369,17 +378,25 @@ export function buildZipBytes(entries: readonly ZipEntryInput[]): Uint8Array {
   return out;
 }
 
+export interface RgbaImagePixels {
+  readonly data: Uint8ClampedArray | Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface BrowserPackItem {
   readonly id: string;
   readonly name: string;
-  /** Standard `ImageData` (or `{ data, width, height }`). Provide this or `rgba` + `width` + `height`. */
-  readonly imageData?: { readonly data: Uint8ClampedArray | Uint8Array; readonly width: number; readonly height: number };
+  /** Lazy per-item RGBA decoder invoked batch-by-batch so large folders avoid OOM. */
+  readonly loadPixels?: () => Promise<RgbaImagePixels>;
+  /** Standard `ImageData` (or `{ data, width, height }`). Provide `loadPixels`, `imageData`, or `rgba` + `width` + `height`. */
+  readonly imageData?: RgbaImagePixels;
   readonly rgba?: Uint8ClampedArray | Uint8Array;
   readonly width?: number;
   readonly height?: number;
   readonly printingOf?: string | null;
   readonly artV?: string | null;
-  /** Optional external catalog identifiers (e.g. Scryfall ID, collector number) preserved under `card.extra.externalIds`. */
+  /** Optional external catalog identifiers emitted at top-level `card.externalIds`. */
   readonly externalIds?: Readonly<Record<string, string>>;
   /** Optional extra card metadata preserved under `card.extra`. */
   readonly extra?: Readonly<Record<string, unknown>>;
@@ -428,12 +445,14 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-function resolveItemPixels(item: BrowserPackItem, index: number): { data: Uint8ClampedArray | Uint8Array; width: number; height: number } {
-  const src = item.imageData ?? (item.rgba !== undefined && item.width !== undefined && item.height !== undefined
-    ? { data: item.rgba, width: item.width, height: item.height }
-    : null);
+async function resolveItemPixels(item: BrowserPackItem, index: number): Promise<RgbaImagePixels> {
+  const src = item.loadPixels
+    ? await item.loadPixels()
+    : (item.imageData ?? (item.rgba !== undefined && item.width !== undefined && item.height !== undefined
+        ? { data: item.rgba, width: item.width, height: item.height }
+        : null));
   if (!src) {
-    throw new TypeError(`pack item ${index} (${JSON.stringify(item.id)}) needs imageData or rgba+width+height`);
+    throw new TypeError(`pack item ${index} (${JSON.stringify(item.id)}) needs loadPixels, imageData, or rgba+width+height`);
   }
   if (!Number.isInteger(src.width) || !Number.isInteger(src.height) || src.width <= 0 || src.height <= 0) {
     throw new RangeError(`pack item ${index} (${JSON.stringify(item.id)}) has invalid dimensions ${src.width}x${src.height}`);
@@ -473,7 +492,50 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     youtubeTitlePatterns: [],
   };
 
-  // Validate unique non-empty ids up front before spending GPU/WASM embedding time.
+  // Pre-flight manifest validation before running expensive GPU/WASM embedding batches.
+  const preflightSha = "0".repeat(64);
+  const preflightManifest: PackManifestV1 = {
+    schemaVersion: PACK_SCHEMA_VERSION,
+    packId: input.packId,
+    displayName: input.displayName,
+    shortName: input.shortName,
+    version: input.version ?? `1.0.0+${preflightSha.slice(0, 8)}`,
+    cardFormat,
+    languages,
+    catalog: {
+      path: "catalog.json",
+      sha256: preflightSha,
+      bytes: 1,
+      cardCount: input.items.length,
+    },
+    banks: [
+      {
+        modelProfile,
+        recognizerId,
+        dim,
+        path: "bank.bin",
+        sha256: preflightSha,
+        bytes: 1,
+        acceptTau,
+        acceptDelta,
+        rotationRetry,
+      },
+    ],
+    art: { mode: "namesOnly" },
+    streamMatchers,
+    homepage,
+    license,
+  };
+  const preflightCheck = validatePackManifest(preflightManifest, {
+    expectedMode: "local",
+    modelProfile,
+  });
+  if (!preflightCheck.ok) {
+    const summary = preflightCheck.issues.map((i) => `${i.code} at ${i.path}: ${i.message}`).join("; ");
+    throw new Error(`Invalid pack manifest before embedding: ${summary}`);
+  }
+
+  // Validate unique non-empty ids and top-level externalIds up front before embedding.
   const seenIds = new Set<string>();
   const catalogCards = input.items.map((item, i) => {
     const id = item.id.trim();
@@ -483,18 +545,22 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     if (seenIds.has(id)) throw new RangeError(`duplicate card id ${JSON.stringify(id)}`);
     seenIds.add(id);
     const hasExt = item.externalIds !== undefined && Object.keys(item.externalIds).length > 0;
-    const extraObj = item.extra || hasExt
-      ? {
-          ...(item.extra ?? {}),
-          ...(hasExt ? { externalIds: { ...item.externalIds } } : {}),
+    if (hasExt) {
+      const extErr = externalIdsError(item.externalIds, `pack item ${i} (${JSON.stringify(id)})`);
+      if (extErr !== null) throw new Error(extErr);
+      for (const [extKey, extVal] of Object.entries(item.externalIds!)) {
+        if (/[<>]|\b(?:javascript|vbscript|data)\s*:/i.test(extVal)) {
+          throw new Error(`pack item ${i} (${JSON.stringify(id)}): externalIds.${extKey} contains forbidden markup or URI scheme`);
         }
-      : undefined;
+      }
+    }
     return {
       id,
       name,
       art: null as null,
       printingOf: item.printingOf ?? null,
-      ...(extraObj !== undefined ? { extra: extraObj } : {}),
+      ...(hasExt ? { externalIds: { ...item.externalIds } } : {}),
+      ...(item.extra !== undefined ? { extra: { ...item.extra } } : {}),
     };
   });
 
@@ -515,10 +581,16 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     const count = end - start;
     const batchTensor = new Float32Array(count * plane);
     for (let j = 0; j < count; j += 1) {
+      if (input.signal?.aborted) {
+        throw new DOMException("Pack build cancelled", "AbortError");
+      }
       const idx = start + j;
-      const pixels = resolveItemPixels(input.items[idx]!, idx);
+      const pixels = await resolveItemPixels(input.items[idx]!, idx);
       const cropTensor = toContractTensor(pixels.data, pixels.width, pixels.height, contract);
       batchTensor.set(cropTensor, j * plane);
+    }
+    if (input.signal?.aborted) {
+      throw new DOMException("Pack build cancelled", "AbortError");
     }
     const embedded = await input.embedder.embedBatch(batchTensor, count);
     if (embedded.length !== count * dim) {
@@ -526,6 +598,11 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     }
     flatVectors.set(embedded, start * dim);
     input.onProgress?.(end, total, nowMs());
+    if (end < total) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    }
   }
 
   const bankBytes = encodeBankBinary({

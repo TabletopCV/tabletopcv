@@ -65,12 +65,11 @@
       <div class="wrap">
         <h1 id="packs-title">Build a <span class="lockon">game pack.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>
         <p class="lead">
-          One flat <code>tabletopcv-pack.json</code> manifest packages a game's card catalog,
-          reference embedding bank, and optional spatial index for TabletopCV's shared universal
-          models. Zero custom weights, verified before download.
+          Add any card game to TabletopCV with a lightweight, verified pack.
+          No custom model training, zero card artwork included.
         </p>
         <div class="actions">
-          <a class="btn primary" href="/studio/#build">Build a pack in browser (no CLI)</a>
+          <a class="btn primary" href="/studio/#build">Build a pack</a>
           <a class="btn" href="#community-packs">Community packs</a>
           <a class="btn" href="#build">CLI workflow</a>
         </div>
@@ -81,8 +80,8 @@
       <div class="wrap">
         <h2 id="community-packs-title">Community Packs</h2>
         <p class="packs-intro">
-          Mathematical vector index only · zero card artwork · Apache-2.0.
-          Add any verified pack to the TabletopCV extension or copy its HTTPS URL to test locally.
+          Card names only · zero card artwork · open source (Apache-2.0).
+          Add a verified pack to the TabletopCV extension or copy its link to try it locally.
         </p>
 
         <div class="pack-grid" id="pack-directory-grid">
@@ -90,12 +89,12 @@
             <div>
               <div class="pack-head">
                 <h3>Toy Card Game</h3>
-                <span class="pack-badge pack-badge--starter">Apache-2.0</span>
+                <span class="pack-badge pack-badge--starter">Starter</span>
               </div>
               <p>Synthetic geometric cards for testing pack verification, hosting, and local browser imports.</p>
               <dl class="pack-facts">
-                <div><dt>Cards</dt><dd>20 synthetic</dd></div>
-                <div><dt>Index</dt><dd>Vector index</dd></div>
+                <div><dt>Indexed cards</dt><dd>20 synthetic</dd></div>
+                <div><dt>Detail matching</dt><dd>Base</dd></div>
                 <div><dt>Host</dt><dd>tabletop.cv</dd></div>
                 <div><dt>Artwork</dt><dd>None</dd></div>
               </dl>
@@ -113,12 +112,12 @@
             <div>
               <div class="pack-head">
                 <h3>Riftbound</h3>
-                <span class="pack-badge">Vector + spatial</span>
+                <span class="pack-badge">Community</span>
               </div>
-              <p>Names-only reference index built for the shared universal recognizer with spatial reranking.</p>
+              <p>Names-only reference pack built for the shared recognizer with fine-detail matching.</p>
               <dl class="pack-facts">
-                <div><dt>Cards</dt><dd>1,443</dd></div>
-                <div><dt>Index</dt><dd>Vector + spatial</dd></div>
+                <div><dt>Indexed cards</dt><dd>1,443</dd></div>
+                <div><dt>Detail matching</dt><dd>Spatial</dd></div>
                 <div><dt>Host</dt><dd>Hugging Face</dd></div>
                 <div><dt>Artwork</dt><dd>None</dd></div>
               </dl>
@@ -136,12 +135,12 @@
             <div>
               <div class="pack-head">
                 <h3>One Piece</h3>
-                <span class="pack-badge">Vector + spatial</span>
+                <span class="pack-badge">Community</span>
               </div>
-              <p>Names-only reference index covering One Piece Card Game with spatial reranking enabled.</p>
+              <p>Names-only reference pack covering One Piece Card Game with fine-detail matching.</p>
               <dl class="pack-facts">
-                <div><dt>Cards</dt><dd>4,995</dd></div>
-                <div><dt>Index</dt><dd>Vector + spatial</dd></div>
+                <div><dt>Indexed cards</dt><dd>4,995</dd></div>
+                <div><dt>Detail matching</dt><dd>Spatial</dd></div>
                 <div><dt>Host</dt><dd>Hugging Face</dd></div>
                 <div><dt>Artwork</dt><dd>None</dd></div>
               </dl>
@@ -159,12 +158,12 @@
             <div>
               <div class="pack-head">
                 <h3>Yu-Gi-Oh!</h3>
-                <span class="pack-badge">Vector index</span>
+                <span class="pack-badge">Community</span>
               </div>
-              <p>Names-only reference index covering Yu-Gi-Oh! printings for local hover recognition.</p>
+              <p>Names-only reference pack covering Yu-Gi-Oh! printings for local hover recognition.</p>
               <dl class="pack-facts">
-                <div><dt>Cards</dt><dd>14,606</dd></div>
-                <div><dt>Index</dt><dd>Vector index</dd></div>
+                <div><dt>Indexed cards</dt><dd>14,606</dd></div>
+                <div><dt>Detail matching</dt><dd>Base</dd></div>
                 <div><dt>Host</dt><dd>Hugging Face</dd></div>
                 <div><dt>Artwork</dt><dd>None</dd></div>
               </dl>
@@ -180,9 +179,9 @@
         </div>
 
         <p class="pack-disclaimer">
-          Community packs are independent fan and developer indexes carrying mathematical vector
-          data only (zero copyrighted card images). Not affiliated with or endorsed by Riot Games,
-          Bandai, Konami, The Pokémon Company, or Bushiroad.
+          Community packs carry card names and numeric index data only (zero copyrighted card
+          images). Independent fan and developer indexes, not affiliated with or endorsed by Riot
+          Games, Bandai, Konami, The Pokémon Company, or Bushiroad.
         </p>
       </div>
     </section>
@@ -286,7 +285,7 @@ tabletopcv pack verify https://tabletop.cv/packs/toy/tabletopcv-pack.json</code>
           </div>
           <div>
             <dt>Python &amp; browser parity</dt>
-            <dd><code>tabletopcv pack verify</code> and <code>@tabletopcv/core</code> enforce identical rules and machine-readable error codes across 38 hostile test cases.</dd>
+            <dd><code>tabletopcv pack verify</code> and <code>@tabletopcv/core</code> enforce identical rules and machine-readable error codes across the full security test suite.</dd>
           </div>
         </dl>
       </div>
