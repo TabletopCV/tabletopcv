@@ -60,6 +60,47 @@ h3 {
   padding: 20px;
 }
 
+.get-packs-panel {
+  border-color: rgba(196, 181, 253, 0.28);
+}
+
+.get-packs-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.get-pack-card {
+  background: #13111c;
+  border: 1px solid rgba(247, 244, 250, 0.12);
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.get-pack-card-primary {
+  border-color: rgba(196, 181, 253, 0.42);
+  background: #1a1628;
+}
+
+.get-pack-card .btn {
+  margin-top: auto;
+  align-self: flex-start;
+}
+
+.card-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.card-top-row h3 {
+  margin-bottom: 0;
+}
+
 .add-grid {
   display: grid;
   grid-template-columns: 1.35fr 1fr;
@@ -67,6 +108,7 @@ h3 {
 }
 
 @media (max-width: 740px) {
+  .get-packs-grid,
   .add-grid {
     grid-template-columns: 1fr;
   }
@@ -327,6 +369,7 @@ code {
   font-weight: 600;
   padding: 2px 9px;
   border-radius: 999px;
+  white-space: nowrap;
 }
 
 .pill-on,
@@ -334,6 +377,12 @@ code {
   background: rgba(196, 181, 253, 0.18);
   color: #c4b5fd;
   border: 1px solid rgba(196, 181, 253, 0.4);
+}
+
+.pill-cyan {
+  background: rgba(92, 225, 230, 0.14);
+  color: #5ce1e6;
+  border: 1px solid rgba(92, 225, 230, 0.4);
 }
 
 .pill-off {

@@ -10,7 +10,11 @@ import { describe, expect, it } from "vitest";
 import {
   canonicalizePackUrl,
   diffConsent,
+  diffPreflightConsent,
   downloadRemotePackAssets,
+  evaluateRemoteRedirectConsent,
+  formatConsentOrigins,
+  isHuggingFaceCdnOrigin,
   preflightRemotePack,
   remotePackKey,
   safeHomepageHref,
@@ -301,5 +305,123 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     );
     expect(addedMatcher.changed).toBe(true);
     expect(addedMatcher.addedMatchers).toEqual(["Other TCG"]);
+  });
+
+  it("handles Hugging Face 302 -> us.aws.cdn.hf.co installs & updates cleanly while still re-prompting on unrelated redirect origins", async () => {
+    const catBytes = new TextEncoder().encode(JSON.stringify({ game: "hf-demo", locale: "en", cards: [{ id: "H-1", name: "Card", art: null }] }));
+    const bankBytes = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+    const spatialBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const hfBase = "https://huggingface.co/datasets/community/demo-pack/resolve/main";
+    const manifest = {
+      schemaVersion: 1,
+      packId: "hf-demo-pack",
+      displayName: "HF Demo Game",
+      shortName: "HF Demo",
+      version: "1.0.0",
+      cardFormat: "standard",
+      languages: ["en"],
+      catalog: {
+        url: `${hfBase}/catalog.json`,
+        sha256: sha256(catBytes),
+        bytes: catBytes.byteLength,
+        cardCount: 1,
+      },
+      banks: [
+        {
+          modelProfile: "universal-v0.20",
+          recognizerId: "universal_dinov2_s_spatial",
+          dim: 256,
+          url: `${hfBase}/bank.bin`,
+          sha256: sha256(bankBytes),
+          bytes: bankBytes.byteLength,
+          spatialUrl: `${hfBase}/spatial.bin`,
+          spatialSha256: sha256(spatialBytes),
+          spatialBytes: spatialBytes.byteLength,
+          acceptTau: 0.56,
+          acceptDelta: 0.05,
+          rotationRetry: true,
+        },
+      ],
+      art: { mode: "namesOnly" },
+      streamMatchers: {
+        twitchCategories: ["HF Demo TCG"],
+        youtubeTitlePatterns: [],
+      },
+      homepage: "https://huggingface.co/datasets/community/demo-pack",
+      license: "Apache-2.0",
+    };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+
+    // Step 1: Preflight resolves 307 on huggingface.co and discloses *.hf.co CDN upfront.
+    const pre = await preflightRemotePack(`${hfBase}/tabletopcv-pack.json`, {
+      fetchFn: async () =>
+        makeStreamingResponse([manifestBytes], {
+          url: "https://huggingface.co/api/resolve-cache/abc/tabletopcv-pack.json",
+          acao: null,
+          type: "cors",
+        }),
+    });
+    expect(pre.ok).toBe(true);
+    if (!pre.ok) return;
+    expect(pre.consent.origins).toEqual(["https://huggingface.co"]);
+    expect(formatConsentOrigins(pre.consent.origins)).toContain("*.hf.co");
+
+    // Step 2: Download follows 302 redirects to us.aws.cdn.hf.co for both bank.bin and spatial.bin.
+    const dl = await downloadRemotePackAssets(pre.manifest, pre.bank, {
+      fetchFn: async (input) => {
+        const u = String(input);
+        if (u.endsWith("catalog.json")) {
+          return makeStreamingResponse([catBytes], { url: "https://huggingface.co/api/resolve-cache/abc/catalog.json", acao: null, type: "cors" });
+        }
+        if (u.endsWith("bank.bin")) {
+          return makeStreamingResponse([bankBytes], { url: "https://us.aws.cdn.hf.co/xet-bridge-us/bank.bin", acao: null, type: "cors" });
+        }
+        return makeStreamingResponse([spatialBytes], { url: "https://us.aws.cdn.hf.co/xet-bridge-us/spatial.bin", acao: null, type: "cors" });
+      },
+    });
+    expect(dl.ok).toBe(true);
+    if (!dl.ok) return;
+    expect(dl.assets.finalOrigins).toContain("https://us.aws.cdn.hf.co");
+
+    // Step 3: Companion *.hf.co redirect requires no redundant second consent prompt, while recording the CDN origin.
+    const redirectEval = evaluateRemoteRedirectConsent(
+      pre.consent.origins,
+      dl.assets.finalOrigins,
+      pre.consent.twitchCategories,
+    );
+    expect(redirectEval.needsReconsent).toBe(false);
+    expect(redirectEval.mergedOrigins).toEqual(["https://huggingface.co", "https://us.aws.cdn.hf.co"]);
+
+    // Step 4: Subsequent "Check Update" does not falsely flag us.aws.cdn.hf.co as a removed origin.
+    const updateDiff = diffPreflightConsent(
+      { origins: redirectEval.mergedOrigins, twitchCategories: pre.consent.twitchCategories },
+      { origins: pre.consent.origins, twitchCategories: pre.consent.twitchCategories },
+    );
+    expect(updateDiff.changed).toBe(false);
+    expect(updateDiff.removedOrigins).toEqual([]);
+
+    // Step 5: Unrelated third-party redirect STILL triggers re-consent even from huggingface.co.
+    const untrustedEval = evaluateRemoteRedirectConsent(
+      ["https://huggingface.co"],
+      ["https://huggingface.co", "https://evil-cdn.example.com"],
+      ["HF Demo TCG"],
+    );
+    expect(untrustedEval.needsReconsent).toBe(true);
+    expect(untrustedEval.diff.addedOrigins).toEqual(["https://evil-cdn.example.com"]);
+
+    // Step 6: Spoofed domains, non-default ports, and non-HF packs redirecting to hf.co are NOT auto-covered.
+    expect(isHuggingFaceCdnOrigin("https://us.aws.cdn.hf.co")).toBe(true);
+    expect(isHuggingFaceCdnOrigin("https://cdn-lfs.hf.co")).toBe(true);
+    expect(isHuggingFaceCdnOrigin("https://evilhf.co")).toBe(false);
+    expect(isHuggingFaceCdnOrigin("https://us.aws.cdn.hf.co:8443")).toBe(false);
+    expect(isHuggingFaceCdnOrigin("http://us.aws.cdn.hf.co")).toBe(false);
+
+    const nonHfRedirect = evaluateRemoteRedirectConsent(
+      ["https://packs.example.com"],
+      ["https://packs.example.com", "https://us.aws.cdn.hf.co"],
+      [],
+    );
+    expect(nonHfRedirect.needsReconsent).toBe(true);
+    expect(nonHfRedirect.diff.addedOrigins).toEqual(["https://us.aws.cdn.hf.co"]);
   });
 });

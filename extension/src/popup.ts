@@ -4,7 +4,7 @@
 // Strictly uses `textContent` (zero `innerHTML`) and contains NO file inputs (folder picking
 // lives exclusively in the persistent full-tab Pack Manager `manager.html`).
 
-import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
+import { BUILTIN_TOY_PACK_KEY, COMMUNITY_PACKS_URL, STORAGE_KEYS } from "./constants.js";
 import type { TabWatchStatus } from "./messages.js";
 import type { ChannelPackPrefs, MatchablePack } from "./stream-match.js";
 
@@ -22,6 +22,8 @@ const packSelect = byId<HTMLSelectElement>("pack-select");
 const rememberWrap = byId<HTMLElement>("remember-wrap");
 const rememberCheck = byId<HTMLInputElement>("remember-check");
 const rememberLabel = byId<HTMLElement>("remember-label");
+const actionsWrap = byId<HTMLElement>("actions");
+const browseBtn = byId<HTMLButtonElement>("browse-btn");
 const toyBtn = byId<HTMLButtonElement>("toy-btn");
 const managerBtn = byId<HTMLButtonElement>("manager-btn");
 
@@ -80,10 +82,34 @@ async function applySelection(): Promise<void> {
   await loadState();
 }
 
+function renderActionHierarchy(hasUserPacks: boolean): void {
+  if (!hasUserPacks) {
+    actionsWrap.className = "actions actions-empty";
+    browseBtn.className = "btn btn-primary btn-browse";
+    browseBtn.textContent = "Browse Game Packs";
+    managerBtn.className = "btn btn-secondary";
+    managerBtn.textContent = "Manage Packs";
+    toyBtn.className = "btn btn-secondary btn-toy";
+    toyBtn.textContent = "Test on Toy Table";
+    return;
+  }
+  actionsWrap.className = "actions actions-ready";
+  browseBtn.className = "btn btn-secondary btn-browse";
+  browseBtn.textContent = "Browse Packs";
+  managerBtn.className = "btn btn-secondary";
+  managerBtn.textContent = "Manage Packs";
+  toyBtn.className = "btn btn-quiet btn-toy";
+  toyBtn.textContent = "Test on Toy Table";
+}
+
 async function loadState(): Promise<void> {
   const [tabs, packs] = await Promise.all([chrome.tabs.query({ active: true, currentWindow: true }), fetchPacks()]);
   const tab = tabs[0];
   currentTabId = tab?.id ?? null;
+
+  const hasUserPacks = packs.length > 0;
+  const enabledUserPacks = packs.filter((p) => p.enabled).length;
+  renderActionHierarchy(hasUserPacks);
 
   let tabStatus: TabWatchStatus | null = null;
   if (currentTabId !== null) {
@@ -97,10 +123,17 @@ async function loadState(): Promise<void> {
   currentStatus = tabStatus;
 
   if (!tabStatus) {
-    statusPill.className = "pill pill-idle";
-    statusPill.textContent = "Standby";
-    statusLine.textContent = "Open a YouTube or Twitch video, or test offline on the Toy Table.";
-    detailLine.textContent = "Card names only · zero remote image requests.";
+    if (!hasUserPacks) {
+      statusPill.className = "pill pill-info";
+      statusPill.textContent = "Get Started";
+      statusLine.textContent = "Install a game pack to hover cards on YouTube and Twitch.";
+      detailLine.textContent = "Browse community packs (names-only indexes, zero card artwork) or try the offline Toy Table.";
+    } else {
+      statusPill.className = "pill pill-idle";
+      statusPill.textContent = "Standby";
+      statusLine.textContent = "Open a YouTube or Twitch video to hover cards.";
+      detailLine.textContent = `${enabledUserPacks} of ${packs.length} pack(s) enabled · card names only · zero remote image requests.`;
+    }
     pickerSection.hidden = true;
     return;
   }
@@ -109,12 +142,12 @@ async function loadState(): Promise<void> {
   clearSelect(packSelect);
   addOption(packSelect, "", tabStatus.site === "twitch" ? "Auto (Twitch category)" : "Off (no pack active)");
   addOption(packSelect, "off", "Off on this tab");
-  addOption(packSelect, BUILTIN_TOY_PACK_KEY, "Toy Card Game (Built-in Demo)");
   for (const p of packs) {
     if (!p.enabled) continue;
-    const tag = tabStatus.matchingPackKeys.includes(p.packKey) ? " ★" : "";
+    const tag = tabStatus.matchingPackKeys.includes(p.packKey) ? " *" : "";
     addOption(packSelect, p.packKey, `${p.displayName}${tag}`);
   }
+  addOption(packSelect, BUILTIN_TOY_PACK_KEY, "Toy Card Game (Built-in Demo)");
 
   const selectedValue = tabStatus.tabOverride ?? tabStatus.activePackKey ?? "";
   packSelect.value = selectedValue;
@@ -132,16 +165,21 @@ async function loadState(): Promise<void> {
   } else if (tabStatus.state === "ambiguous") {
     statusPill.className = "pill pill-warn";
     statusPill.textContent = "Pick pack";
-    statusLine.textContent = `${tabStatus.matchingPackKeys.length} packs match — pick one`;
+    statusLine.textContent = `${tabStatus.matchingPackKeys.length} packs match. Pick one below.`;
     detailLine.textContent = tabStatus.twitchCategory ? `Twitch category: ${tabStatus.twitchCategory}` : "Choose which pack to run.";
   } else {
     statusPill.className = "pill pill-idle";
     statusPill.textContent = "Idle";
-    statusLine.textContent = tabStatus.site === "youtube" ? "Pick a pack to hover cards on this video" : "No matching pack for this stream";
-    detailLine.textContent =
-      tabStatus.site === "twitch" && tabStatus.twitchCategory
-        ? `Twitch category: ${tabStatus.twitchCategory}`
-        : "YouTube never auto-activates from titles in v0.1.";
+    if (!hasUserPacks) {
+      statusLine.textContent = "No game packs installed yet.";
+      detailLine.textContent = "Browse Game Packs below, or select Toy Card Game (Built-in Demo) for this tab.";
+    } else {
+      statusLine.textContent = tabStatus.site === "youtube" ? "Pick a pack to hover cards on this video" : "No matching pack for this stream";
+      detailLine.textContent =
+        tabStatus.site === "twitch" && tabStatus.twitchCategory
+          ? `Twitch category: ${tabStatus.twitchCategory}`
+          : "YouTube never auto-activates from titles in v0.1.";
+    }
   }
 
   if (tabStatus.channelKey) {
@@ -160,6 +198,11 @@ packSelect.addEventListener("change", () => {
 
 rememberCheck.addEventListener("change", () => {
   void applySelection();
+});
+
+browseBtn.addEventListener("click", () => {
+  void chrome.tabs.create({ url: COMMUNITY_PACKS_URL, active: true });
+  window.close();
 });
 
 toyBtn.addEventListener("click", () => {

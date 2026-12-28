@@ -12,6 +12,12 @@ export const BUILTIN_TOY_PACK_KEY: string = "builtin:" + "toy-game";
 /** Strictly pinned externally_connectable origin for 1-click pack install handoff. */
 export const EXTERNAL_CONNECTABLE_ORIGIN = "https://tabletop.cv";
 
+/** Public community pack directory on tabletop.cv (1-click Consent Card handoff). */
+export const COMMUNITY_PACKS_URL = `${EXTERNAL_CONNECTABLE_ORIGIN}/packs/`;
+
+/** Browser-based Pack v1 builder (no CLI required). */
+export const PACK_STUDIO_URL = `${EXTERNAL_CONNECTABLE_ORIGIN}/studio/#build`;
+
 /** Model profile supported by bundled universal v0.20.0 weights. */
 export const SUPPORTED_MODEL_PROFILE = UNIVERSAL_MODEL_PROFILE;
 

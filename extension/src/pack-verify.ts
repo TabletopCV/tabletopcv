@@ -147,6 +147,96 @@ export function buildConsentSummary(
   };
 }
 
+/**
+ * Companion HTTPS file-CDN redirect rule: when the user explicitly approves `https://huggingface.co`,
+ * Hugging Face LFS/Xet `resolve/` URLs 302-redirect binary files (`bank.bin`, `spatial.bin`) to
+ * `https://*.hf.co` (e.g. `https://us.aws.cdn.hf.co`, `https://cdn-lfs.hf.co`).
+ * All redirected URLs still pass HTTPS/non-IP validation, CORS enforcement, byte caps, and SHA-256.
+ */
+const HUGGING_FACE_ORIGIN = "https://huggingface.co";
+
+export function isHuggingFaceCdnOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "https:" || parsed.port !== "") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host.endsWith(".hf.co") && host.length > ".hf.co".length;
+  } catch {
+    return false;
+  }
+}
+
+/** True if `origin` is directly approved or is a disclosed companion CDN of an approved origin. */
+export function isCoveredRedirectOrigin(origin: string, approvedOrigins: readonly string[]): boolean {
+  const norm = origin.toLowerCase();
+  const approved = new Set(approvedOrigins.map((o) => o.toLowerCase()));
+  if (approved.has(norm)) return true;
+  if (approved.has(HUGGING_FACE_ORIGIN) && isHuggingFaceCdnOrigin(norm)) return true;
+  return false;
+}
+
+/** Format origins for the Consent Card, disclosing companion `*.hf.co` file CDN redirects upfront. */
+export function formatConsentOrigins(origins: readonly string[]): string {
+  if (origins.length === 0) return "None (local folder, zero network requests)";
+  const hasHfHub = origins.some((o) => o.toLowerCase() === HUGGING_FACE_ORIGIN);
+  const hasHfCdn = origins.some((o) => isHuggingFaceCdnOrigin(o));
+  const formatted = origins.map((o) =>
+    hasHfHub && !hasHfCdn && o.toLowerCase() === HUGGING_FACE_ORIGIN
+      ? `${o} (and *.hf.co file CDN redirects)`
+      : o,
+  );
+  return formatted.join(", ");
+}
+
+/**
+ * Evaluate whether final redirect origins seen while downloading assets require a second Consent
+ * Card prompt. Known Hugging Face `*.hf.co` file CDN redirects are covered when `https://huggingface.co`
+ * was approved (and recorded in `mergedOrigins`); any unrelated third-party redirect still forces
+ * explicit re-consent before saving.
+ */
+export function evaluateRemoteRedirectConsent(
+  approvedOrigins: readonly string[],
+  finalOrigins: readonly string[],
+  twitchCategories: readonly string[],
+): { readonly needsReconsent: boolean; readonly mergedOrigins: readonly string[]; readonly diff: ConsentDiff } {
+  const mergedSet = new Set<string>([
+    ...approvedOrigins.map((o) => o.toLowerCase()),
+    ...finalOrigins.map((o) => o.toLowerCase()),
+  ]);
+  const mergedOrigins = [...mergedSet].sort();
+  const uncovered = [...new Set(finalOrigins.map((o) => o.toLowerCase()))]
+    .filter((o) => !isCoveredRedirectOrigin(o, approvedOrigins))
+    .sort();
+  const diff: ConsentDiff = {
+    changed: uncovered.length > 0,
+    addedOrigins: uncovered,
+    removedOrigins: [],
+    addedMatchers: [],
+    removedMatchers: [],
+  };
+  void twitchCategories;
+  return { needsReconsent: uncovered.length > 0, mergedOrigins, diff };
+}
+
+/**
+ * Preflight consent diff for checking updates on an already-installed remote pack: ignores
+ * previously recorded `*.hf.co` download redirect origins while `https://huggingface.co` remains
+ * in the manifest, preventing spurious "Removed origins" warnings before assets are fetched.
+ */
+export function diffPreflightConsent(
+  prev: { origins: readonly string[]; twitchCategories: readonly string[] },
+  next: { origins: readonly string[]; twitchCategories: readonly string[] },
+): ConsentDiff {
+  const nextHasHf = next.origins.some((o) => o.toLowerCase() === HUGGING_FACE_ORIGIN);
+  const prevComparableOrigins = nextHasHf
+    ? prev.origins.filter((o) => !isHuggingFaceCdnOrigin(o))
+    : prev.origins;
+  return diffConsent(
+    { origins: prevComparableOrigins, twitchCategories: prev.twitchCategories },
+    next,
+  );
+}
+
 /** Detect whether an update adds/removes any origin or Twitch matcher (triggers Consent Card re-prompt). */
 export function diffConsent(
   prev: { origins: readonly string[]; twitchCategories: readonly string[] },

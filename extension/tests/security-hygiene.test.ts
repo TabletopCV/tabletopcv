@@ -48,6 +48,41 @@ describe("security hygiene: H5 XSS, H9 namesOnly CSP, popup focus wall", () => {
     expect(/webkitdirectory/i.test(managerHtml)).toBe(true);
   });
 
+  it("popup and manager expose zero-CLI pack discovery CTAs, zero em dashes in HTML, and Palette #1 (zero green) in CSS", () => {
+    const popupHtml = readFileSync(join(extRoot, "static", "popup.html"), "utf-8");
+    const managerHtml = readFileSync(join(extRoot, "static", "manager.html"), "utf-8");
+    expect(popupHtml).toContain('id="browse-btn"');
+    expect(popupHtml).toContain("Browse Game Packs");
+    expect(popupHtml).toContain('id="manager-btn"');
+    expect(popupHtml).toContain('id="toy-btn"');
+
+    expect(managerHtml).toContain('id="browse-packs-btn"');
+    expect(managerHtml).toContain("Browse Community Packs");
+    expect(managerHtml).toContain('id="open-studio-btn"');
+    expect(managerHtml).toContain("Build a Pack in Browser (No CLI)");
+    expect(managerHtml).toContain('id="open-toy-btn"');
+
+    const htmlFiles = readdirSync(join(extRoot, "static")).filter((f) => f.endsWith(".html"));
+    for (const file of htmlFiles) {
+      const html = readFileSync(join(extRoot, "static", file), "utf-8");
+      expect(html, `${file} must not contain em dashes`).not.toContain("\u2014");
+    }
+
+    const cssFiles = readdirSync(join(extRoot, "static")).filter((f) => f.endsWith(".css"));
+    const greenCheck = /#[0-9a-f]{6}\b/gi;
+    for (const file of cssFiles) {
+      const css = readFileSync(join(extRoot, "static", file), "utf-8");
+      for (const m of css.matchAll(greenCheck)) {
+        const hex = m[0].slice(1);
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        // Allow cyan (#5ce1e6 / #c7fafc where b >= g); reject green-dominant hues (g > r + 20 && g > b + 20).
+        expect(g > r + 20 && g > b + 20, `${file} uses green hex #${hex}`).toBe(false);
+      }
+    }
+  });
+
   it("all static HTML files have zero inline scripts or inline event handlers", () => {
     const htmlFiles = readdirSync(join(extRoot, "static")).filter((f) => f.endsWith(".html"));
     const allowedScriptLine = /^\s*<script\s+type="module"\s+src="[a-z0-9-]+\.js"><\/script>\s*$/;

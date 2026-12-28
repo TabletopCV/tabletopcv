@@ -6,7 +6,7 @@
 }
 
 body {
-  width: 312px;
+  width: 320px;
   background: #0e0d14;
   color: #f7f4fa;
   font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -51,6 +51,12 @@ body {
   background: rgba(255, 107, 157, 0.2);
   color: #ff6b9d;
   border: 1px solid rgba(255, 107, 157, 0.45);
+}
+
+.pill-info {
+  background: rgba(92, 225, 230, 0.16);
+  color: #5ce1e6;
+  border: 1px solid rgba(92, 225, 230, 0.4);
 }
 
 .pill-idle {
@@ -116,6 +122,14 @@ body {
   gap: 8px;
 }
 
+.actions-empty .btn-browse {
+  grid-column: 1 / -1;
+}
+
+.actions-ready .btn-toy {
+  grid-column: 1 / -1;
+}
+
 .btn {
   padding: 8px 10px;
   border-radius: 8px;
@@ -142,6 +156,19 @@ body {
 
 .btn-secondary:hover {
   background: #211d30;
+}
+
+.btn-quiet {
+  background: transparent;
+  color: #a4a0b3;
+  border-color: rgba(247, 244, 250, 0.14);
+  font-weight: 500;
+}
+
+.btn-quiet:hover {
+  background: #171521;
+  color: #c4b5fd;
+  border-color: rgba(196, 181, 253, 0.35);
 }
 
 .footer {
