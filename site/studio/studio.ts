@@ -1006,10 +1006,55 @@ async function analyzeVideoStep(): Promise<void> {
   }
 }
 
+const ALLOWED_VIDEO_MIMES: ReadonlyMap<string, string> = new Map([
+  ["video/mp4", "video/mp4"],
+  ["video/webm", "video/webm"],
+  ["video/quicktime", "video/quicktime"],
+]);
+
+const ALLOWED_IMAGE_MIMES: ReadonlyMap<string, string> = new Map([
+  ["image/png", "image/png"],
+  ["image/jpeg", "image/jpeg"],
+  ["image/webp", "image/webp"],
+  ["image/gif", "image/gif"],
+  ["image/avif", "image/avif"],
+  ["image/bmp", "image/bmp"],
+]);
+
+function safeMediaMime(file: File): { kind: "video" | "image"; mime: string } | null {
+  const rawType = file.type.toLowerCase().trim();
+  const videoMime = ALLOWED_VIDEO_MIMES.get(rawType);
+  if (videoMime) return { kind: "video", mime: videoMime };
+  const imageMime = ALLOWED_IMAGE_MIMES.get(rawType);
+  if (imageMime) return { kind: "image", mime: imageMime };
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".mp4")) return { kind: "video", mime: "video/mp4" };
+  if (lower.endsWith(".webm")) return { kind: "video", mime: "video/webm" };
+  if (lower.endsWith(".mov")) return { kind: "video", mime: "video/quicktime" };
+  if (lower.endsWith(".png")) return { kind: "image", mime: "image/png" };
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return { kind: "image", mime: "image/jpeg" };
+  if (lower.endsWith(".webp")) return { kind: "image", mime: "image/webp" };
+  if (lower.endsWith(".gif")) return { kind: "image", mime: "image/gif" };
+  if (lower.endsWith(".avif")) return { kind: "image", mime: "image/avif" };
+  if (lower.endsWith(".bmp")) return { kind: "image", mime: "image/bmp" };
+  return null;
+}
+
 function openMediaFile(file: File): void {
   showError(analyzeError, null);
   stopMedia();
-  const url = URL.createObjectURL(file);
+  const resolved = safeMediaMime(file);
+  if (!resolved) {
+    showError(analyzeError, "Unsupported file format. Choose a PNG, JPEG, WebP, MP4, or WebM file.");
+    setStatus("error", "Unsupported file.");
+    return;
+  }
+  const safeBlob = file.slice(0, file.size, resolved.mime);
+  const url = URL.createObjectURL(safeBlob);
+  if (!url.startsWith("blob:")) {
+    URL.revokeObjectURL(url);
+    return;
+  }
   mediaObjectUrl = url;
   mediaLabel.textContent = file.name || "Pasted image";
   analyzeDrop.hidden = true;
@@ -1017,9 +1062,9 @@ function openMediaFile(file: File): void {
   analyzeStageBar.hidden = false;
   analyzeStage.dataset.empty = "false";
 
-  if (file.type.startsWith("video/")) {
+  if (resolved.kind === "video") {
     mediaMode = "video";
-    analyzeVideo.src = url;
+    analyzeVideo.src = mediaObjectUrl;
     analyzeVideo.controls = true;
     analyzeVideo.muted = true;
     analyzeVideo.hidden = false;
@@ -1042,7 +1087,7 @@ function openMediaFile(file: File): void {
       showError(analyzeError, "Could not decode that image file.");
       setStatus("error", "Image unreadable.");
     };
-    analyzeImg.src = url;
+    analyzeImg.src = mediaObjectUrl;
     analyzeImg.hidden = false;
   }
 }
@@ -1164,12 +1209,15 @@ analyzeStage.addEventListener("drop", (e) => {
 document.addEventListener("paste", (e) => {
   if (panelAnalyze.hidden) return;
   const items = Array.from(e.clipboardData?.items ?? []);
-  const imageItem = items.find((it) => it.type.startsWith("image/"));
+  const imageItem = items.find((it) => ALLOWED_IMAGE_MIMES.has(it.type.toLowerCase().trim()));
   if (!imageItem) return;
   const file = imageItem.getAsFile();
-  if (file) {
+  const safeMime = ALLOWED_IMAGE_MIMES.get(imageItem.type.toLowerCase().trim());
+  if (file && safeMime) {
     e.preventDefault();
-    openMediaFile(file);
+    void file.arrayBuffer().then((buf) => {
+      openMediaFile(new File([new Uint8Array(buf)], "pasted-image", { type: safeMime }));
+    });
   }
 });
 
