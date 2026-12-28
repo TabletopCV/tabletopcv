@@ -565,7 +565,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       headings: Array<{ id: string; text: string }>;
       text: string;
     }>;
-    expect(searchIndex.length).toBe(30);
+    expect(searchIndex.length).toBe(31);
     expect(searchIndex.some((e) => e.slug === "cws-reviewer-notes" || e.slug === "overview")).toBe(false);
     expect(searchIndex.some((e) => e.slug === "pack-spec" && e.url === "/docs/pack-spec/")).toBe(true);
     expect(searchIndex.every((e) => e.title.length > 0 && e.section.length > 0 && e.text.length > 20)).toBe(true);
@@ -618,7 +618,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(docsJsText).toContain('closedBy" in HTMLDialogElement.prototype');
 
     const docsHtmlFiles = built.files.filter((f) => f.rel.startsWith("docs/") && f.rel.endsWith(".html"));
-    expect(docsHtmlFiles.length).toBe(32); // /docs/index.html + 30 sidebar pages + unlisted /docs/overview/
+    expect(docsHtmlFiles.length).toBe(33); // /docs/index.html + 31 sidebar pages + unlisted /docs/overview/
     let totalRenderedMermaid = 0;
     for (const file of docsHtmlFiles) {
       const docHtml = readFileSync(file.full, "utf-8");
