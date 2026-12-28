@@ -34,7 +34,16 @@ from cardvision.pack.schema import (
     validate_pack_manifest,
     validate_pack_spatial_bytes,
 )
-from cardvision.pack.verify import FetchedResource, _read_decoded_capped, verify_local_pack, verify_remote_pack
+from cardvision.pack.verify import (
+    CORS_PROBE_ORIGIN,
+    FetchedResource,
+    _FetchFailure,
+    _read_decoded_capped,
+    fetch_https_verified,
+    verify_local_pack,
+    verify_remote_pack,
+    verify_staged_remote_pack,
+)
 from cardvision.spatial import index as spatial_index
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -346,6 +355,23 @@ def test_remote_pack_verify_redirects_cors_and_downgrade_blocking() -> None:
     assert rep_cors.ok is False
     assert rep_cors.issues[0].code == "CORS_MISSING"
 
+    # Echoed probe Origin (as Hugging Face returns on git-tracked JSON files) must pass.
+    def echoed_origin_fetcher(url: str, _max_bytes: int, _path: str) -> FetchedResource:
+        final_url, body = table[url]
+        return FetchedResource(url, final_url, 200, {"Access-Control-Allow-Origin": CORS_PROBE_ORIGIN}, body)
+
+    rep_echo = verify_remote_pack(manifest_url, model_profile="universal-v0.20", fetcher=echoed_origin_fetcher)
+    assert rep_echo.ok is True, rep_echo.issues
+
+    # Closed single-origin ACAO (e.g. https://huggingface.co without echoing probe) must fail.
+    def closed_origin_fetcher(url: str, _max_bytes: int, _path: str) -> FetchedResource:
+        final_url, body = table[url]
+        return FetchedResource(url, final_url, 200, {"Access-Control-Allow-Origin": "https://huggingface.co"}, body)
+
+    rep_closed = verify_remote_pack(manifest_url, fetcher=closed_origin_fetcher)
+    assert rep_closed.ok is False
+    assert rep_closed.issues[0].code == "CORS_MISSING"
+
     # Unsafe redirect target (to 127.0.0.1 or http:) must fail with UNSAFE_URL.
     def unsafe_redirect_fetcher(url: str, _max_bytes: int, _path: str) -> FetchedResource:
         _, body = table[url]
@@ -415,3 +441,73 @@ def test_cli_pack_build_and_verify_roundtrip_local_and_hosted(tmp_path: Path, ca
     assert any(i.code == "MIXED_URL_PATH" for i in rep_local_refuses.issues)
     rep_manifest_only = verify_local_pack(hosted_out, manifest_only=True)
     assert rep_manifest_only.ok is True
+
+
+def test_fetch_https_verified_sends_cors_probe_origin_and_checks_echo(monkeypatch, tmp_path: Path) -> None:
+    import urllib.request
+
+    seen_headers: list[dict[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, headers: dict[str, str], body: bytes) -> None:
+            self.status = 200
+            self.headers = headers
+            self._bio = io.BytesIO(body)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+    def _install_opener(response_headers: dict[str, str], body: bytes = b"{}") -> None:
+        class _FakeOpener:
+            def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+                seen_headers.append({k.lower(): v for k, v in req.header_items()})
+                return _FakeResp(response_headers, body)
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *_args, **_kw: _FakeOpener())
+
+    url = "https://huggingface.co/example/demo/resolve/main/catalog.json"
+
+    # 1. Server echoing our synthetic Origin passes.
+    _install_opener({"Access-Control-Allow-Origin": CORS_PROBE_ORIGIN}, b'{"ok":true}')
+    res = fetch_https_verified(url, max_bytes=1024, path="catalog")
+    assert res.body == b'{"ok":true}'
+    assert seen_headers[-1]["origin"] == CORS_PROBE_ORIGIN
+
+    # 2. Server returning wildcard * passes.
+    _install_opener({"Access-Control-Allow-Origin": "*"}, b"ok")
+    assert fetch_https_verified(url, max_bytes=1024, path="catalog").body == b"ok"
+
+    # 3. Server returning a closed origin (e.g. https://huggingface.co) fails with CORS_MISSING.
+    _install_opener({"Access-Control-Allow-Origin": "https://huggingface.co"}, b"nope")
+    with pytest.raises(_FetchFailure) as exc_closed:
+        fetch_https_verified(url, max_bytes=1024, path="catalog")
+    assert exc_closed.value.issue.code == "CORS_MISSING"
+
+    # 4. Missing ACAO fails with CORS_MISSING.
+    _install_opener({}, b"nope")
+    with pytest.raises(_FetchFailure) as exc_missing:
+        fetch_https_verified(url, max_bytes=1024, path="catalog")
+    assert exc_missing.value.issue.code == "CORS_MISSING"
+
+    # 5. Staged local remote manifest verifies against fetched remote assets.
+    remote_case = next(c for c in ALL_CASES if c["id"] == "valid-starforge-remote-japanese-pack")
+    staged_file = tmp_path / "tabletopcv-pack.json"
+    staged_file.write_text(json.dumps(remote_case["manifest"]), encoding="utf-8")
+    table = {
+        remote_case["manifest"]["catalog"]["url"]: remote_case["catalogBytes"],
+        remote_case["manifest"]["banks"][0]["url"]: remote_case["bankBytes"],
+        remote_case["manifest"]["banks"][0]["spatialUrl"]: remote_case["spatialBytes"],
+    }
+
+    def _fetcher(u: str, _max_bytes: int, _path: str) -> FetchedResource:
+        return FetchedResource(u, u, 200, {"Access-Control-Allow-Origin": CORS_PROBE_ORIGIN}, table[u])
+
+    rep = verify_staged_remote_pack(staged_file, model_profile="universal-v0.20", fetcher=_fetcher)
+    assert rep.ok is True, rep.issues
+    assert rep.pack_id == "starforge-jp-en"

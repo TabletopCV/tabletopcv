@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Load one or more local Game Pack v1 folders or release documents for ``tabletopcv serve``."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from cardvision import release_assets
+from cardvision.core.bank import load_bank
+from cardvision.core.catalog import Catalog, load_catalog
+from cardvision.core.onnx import DEFAULT_PROVIDERS, create_session, output_width
+from cardvision.core.preprocess import CONTRACTS, FULL128, preprocessor
+from cardvision.detect import Detector
+from cardvision.evaluate.config import open_configuration, spec_from_release
+from cardvision.infer.pipeline import Pipeline
+from cardvision.pack.build import PACK_MANIFEST_NAME, resolve_release_dir, slugify_pack_id
+from cardvision.pack.schema import UNIVERSAL_MODEL_PROFILE
+from cardvision.pack.verify import verify_local_pack
+from cardvision.recognize import AcceptRule, Recognizer
+from cardvision.recognize.recognizer import declared_contract
+from cardvision.spatial.stage import SpatialStage
+
+_GAME_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+DETECTOR_CANDIDATES: tuple[str, ...] = (
+    release_assets.UNIVERSAL_DETECTOR_NAME,
+    release_assets.UNIVERSAL_DETECTOR_NANO_NAME,
+    "detector.onnx",
+)
+RECOGNIZER_CANDIDATES: tuple[str, ...] = (
+    release_assets.UNIVERSAL_RECOGNIZER_NAME,
+    "recognizer.onnx",
+)
+
+
+class ServeLoadError(ValueError):
+    """Raised when ``--pack``, ``--release``, or ``--weights`` cannot be loaded cleanly."""
+
+
+def parse_game_target(spec: str) -> tuple[str | None, Path]:
+    """Parse ``PATH`` or ``GAME=PATH`` into ``(optional_game_slug, Path)``."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ServeLoadError("empty pack/release argument")
+    if "=" in spec and not Path(spec).exists():
+        game, _, raw_path = spec.partition("=")
+        game = game.strip()
+        raw_path = raw_path.strip()
+        if not game or not _GAME_SLUG_RE.fullmatch(game):
+            raise ServeLoadError(
+                f"invalid game slug {game!r} in {spec!r} (use ASCII letters, digits, '.', '_' or '-')"
+            )
+        if not raw_path:
+            raise ServeLoadError(f"missing path after '=' in {spec!r}")
+        return game, Path(raw_path)
+    return None, Path(spec.strip())
+
+
+def resolve_weights_dir(weights_dir: str | Path) -> tuple[Path, Path]:
+    """Find ``(detector_onnx, recognizer_onnx)`` inside a shared weights folder."""
+    folder = Path(weights_dir).resolve()
+    if not folder.is_dir():
+        raise ServeLoadError(
+            f"--weights {weights_dir}: folder does not exist (run `tabletopcv fetch-weights --out {weights_dir}`)"
+        )
+    detector = next((folder / name for name in DETECTOR_CANDIDATES if (folder / name).is_file()), None)
+    recognizer = next((folder / name for name in RECOGNIZER_CANDIDATES if (folder / name).is_file()), None)
+    missing: list[str] = []
+    if detector is None:
+        missing.append(f"detector ({' or '.join(DETECTOR_CANDIDATES)})")
+    if recognizer is None:
+        missing.append(f"recognizer ({' or '.join(RECOGNIZER_CANDIDATES)})")
+    if missing:
+        raise ServeLoadError(
+            f"--weights {folder} is missing {', '.join(missing)}; run `tabletopcv fetch-weights --out {folder}`"
+        )
+    return detector, recognizer  # type: ignore[return-value]
+
+
+@dataclass
+class GameSlot:
+    """One loaded game ready to serve recognition and video timeline requests."""
+
+    game: str
+    display_name: str
+    source_kind: Literal["pack", "release"]
+    catalog: Catalog
+    pipeline: Pipeline
+    lock: threading.Lock = field(repr=False)
+    detector_name: str
+    recognizer_name: str
+    has_spatial: bool = False
+    has_geometric: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def has_external_ids(self) -> bool:
+        return any(bool(card.external_ids) for card in self.catalog)
+
+    def info(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "game": self.game,
+            "displayName": self.display_name,
+            "source": self.source_kind,
+            "cardCount": len(self.catalog),
+            "hasSpatial": self.has_spatial,
+            "hasGeometric": self.has_geometric,
+            "hasExternalIds": self.has_external_ids,
+            "accept": self.pipeline.recognizer.rule.to_json(),
+            "models": {
+                "detector": self.detector_name,
+                "recognizer": self.recognizer_name,
+            },
+        }
+        out.update(self.metadata)
+        return out
+
+
+class ServeRegistry:
+    """Registry of loaded games and shared model metadata."""
+
+    def __init__(self, slots: Sequence[GameSlot]) -> None:
+        if not slots:
+            raise ServeLoadError("at least one --pack or --release must be loaded")
+        self._slots: dict[str, GameSlot] = {}
+        for slot in slots:
+            if slot.game in self._slots:
+                raise ServeLoadError(f"duplicate game name {slot.game!r}; disambiguate with GAME=PATH")
+            self._slots[slot.game] = slot
+
+    @property
+    def game_names(self) -> tuple[str, ...]:
+        return tuple(self._slots)
+
+    def games_info(self) -> list[dict[str, Any]]:
+        return [slot.info() for slot in self._slots.values()]
+
+    def models_summary(self) -> dict[str, Any]:
+        detectors = list(dict.fromkeys(slot.detector_name for slot in self._slots.values()))
+        recognizers = list(dict.fromkeys(slot.recognizer_name for slot in self._slots.values()))
+        return {
+            "detector": detectors[0] if len(detectors) == 1 else detectors,
+            "recognizer": recognizers[0] if len(recognizers) == 1 else recognizers,
+        }
+
+    def resolve_game(self, game: str | None) -> GameSlot:
+        if game is not None and game != "":
+            slot = self._slots.get(game)
+            if slot is None:
+                avail = ", ".join(self._slots)
+                raise KeyError(f"unknown game {game!r} (loaded: {avail})")
+            return slot
+        if len(self._slots) == 1:
+            return next(iter(self._slots.values()))
+        avail = ", ".join(self._slots)
+        raise ValueError(f"game is required when multiple games are loaded (available: {avail})")
+
+
+def _select_bank_for_session(manifest: dict[str, Any], rec_dim: int) -> dict[str, Any]:
+    banks = manifest["banks"]
+    for entry in banks:
+        if entry.get("modelProfile") == UNIVERSAL_MODEL_PROFILE and int(entry["dim"]) == rec_dim:
+            return entry
+    matching = [entry for entry in banks if int(entry["dim"]) == rec_dim]
+    if len(matching) == 1:
+        return matching[0]
+    if matching:
+        return matching[0]
+    avail = ", ".join(f"{b['modelProfile']}(dim={b['dim']})" for b in banks)
+    raise ServeLoadError(
+        f"pack {manifest['packId']!r} has no bank matching recognizer dim {rec_dim} (available: {avail})"
+    )
+
+
+def load_registry(
+    *,
+    packs: Sequence[str] = (),
+    releases: Sequence[str] = (),
+    weights_dir: str | Path | None = None,
+    providers: Sequence[str] = DEFAULT_PROVIDERS,
+) -> ServeRegistry:
+    """Load all requested ``--pack`` and ``--release`` targets into a ``ServeRegistry``."""
+    if not packs and not releases:
+        raise ServeLoadError("pass at least one --pack PATH or --release PATH")
+
+    slots: list[GameSlot] = []
+
+    shared_detector: Detector | None = None
+    shared_rec_session: Any = None
+    shared_lock: threading.Lock | None = None
+    shared_det_name = ""
+    shared_rec_name = ""
+    shared_rec_dim = 0
+
+    if packs:
+        if weights_dir is None:
+            raise ServeLoadError("--weights DIR is required when loading a --pack (packs never bundle .onnx models)")
+        det_path, rec_path = resolve_weights_dir(weights_dir)
+        shared_detector = Detector.open(det_path, providers=providers)
+        shared_rec_session = create_session(rec_path, providers=providers)
+        shared_rec_dim = output_width(shared_rec_session)
+        shared_lock = threading.Lock()
+        shared_det_name = det_path.name
+        shared_rec_name = rec_path.name
+
+    for spec_str in packs:
+        explicit_game, target_path = parse_game_target(spec_str)
+        report = verify_local_pack(target_path)
+        if not report.ok:
+            reasons = "; ".join(f"[{i.code}] {i.path}: {i.message}" for i in report.issues)
+            raise ServeLoadError(f"--pack {target_path}: failed Pack v1 verification: {reasons}")
+        resolved = target_path.resolve()
+        manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
+        folder = manifest_path.parent
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        bank_ref = _select_bank_for_session(manifest, shared_rec_dim)
+
+        cat_path = folder / manifest["catalog"]["path"]
+        bank_path = folder / bank_ref["path"]
+        catalog = load_catalog(cat_path)
+        ids, rows, doc = load_bank(bank_path)
+        contract = declared_contract(doc) or FULL128
+        if contract not in CONTRACTS:
+            raise ServeLoadError(f"--pack {target_path}: unsupported bank preprocessing contract {contract!r}")
+
+        spatial_stage: SpatialStage | None = None
+        if "spatialPath" in bank_ref:
+            spatial_stage = SpatialStage.open(folder / bank_ref["spatialPath"], bank=bank_path)
+
+        rule = AcceptRule(
+            tau=float(bank_ref["acceptTau"]),
+            delta=float(bank_ref["acceptDelta"]),
+            rotation_retry=bool(bank_ref.get("rotationRetry", True)),
+        )
+        recognizer = Recognizer(
+            shared_rec_session,
+            ids,
+            rows,
+            catalog.names(),
+            rule,
+            preprocessor(contract),
+            catalog.identities(),
+            spatial=spatial_stage,
+        )
+        pipeline = Pipeline(shared_detector, recognizer)  # type: ignore[arg-type]
+        game_slug = explicit_game or manifest["packId"]
+        slots.append(
+            GameSlot(
+                game=game_slug,
+                display_name=manifest["displayName"],
+                source_kind="pack",
+                catalog=catalog,
+                pipeline=pipeline,
+                lock=shared_lock,  # type: ignore[arg-type]
+                detector_name=shared_det_name,
+                recognizer_name=shared_rec_name,
+                has_spatial=spatial_stage is not None,
+                metadata={
+                    "packId": manifest["packId"],
+                    "shortName": manifest["shortName"],
+                    "version": manifest["version"],
+                    "cardFormat": manifest["cardFormat"],
+                    "languages": list(manifest["languages"]),
+                    "modelProfile": bank_ref["modelProfile"],
+                },
+            )
+        )
+
+    for spec_str in releases:
+        explicit_game, target_path = parse_game_target(spec_str)
+        try:
+            release_dir = resolve_release_dir(target_path)
+        except Exception as exc:
+            raise ServeLoadError(f"--release {target_path}: {exc}") from None
+        release_json = release_dir / "release.json"
+        try:
+            spec = spec_from_release(release_json)
+            if (release_dir / "spatial.json").is_file():
+                spec = spec.replacing(spatial=release_dir / "spatial.json")
+            elif (release_dir / "spatial.bin").is_file():
+                spec = spec.replacing(spatial=release_dir / "spatial.bin")
+            config = open_configuration(spec)
+        except Exception as exc:
+            raise ServeLoadError(f"--release {target_path}: {exc}") from None
+
+        game_slug = explicit_game or slugify_pack_id(config.catalog.game)
+        slots.append(
+            GameSlot(
+                game=game_slug,
+                display_name=config.catalog.game,
+                source_kind="release",
+                catalog=config.catalog,
+                pipeline=config.pipeline,
+                lock=threading.Lock(),
+                detector_name=spec.detector.name,
+                recognizer_name=spec.recognizer.name,
+                has_spatial=config.pipeline.recognizer.spatial is not None,
+                has_geometric=config.pipeline.recognizer.geometric is not None,
+                metadata={
+                    "releaseId": spec.release_id,
+                    "locale": config.catalog.locale,
+                },
+            )
+        )
+
+    return ServeRegistry(slots)

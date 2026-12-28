@@ -41,6 +41,10 @@ Shape of the file (JSON)::
 
 * ``facets`` (optional) gives the card's value for some of the facets the catalog declares
   (below): ``{"color": ["Red", "Blue"], "cost": 3, "set": "OGN"}``.
+* ``externalIds`` (optional) is a flat JSON object mapping external database keys to string IDs
+  (for example ``{"scryfallId": "...", "tcgplayerId": "12345", "ygoprodeckId": "89631139"}``).
+  Up to 16 keys (ASCII identifier, max 32 chars), non-empty string values (max 128 chars, no
+  control or bidi characters). Omitting it is identical to an empty object.
 * ``extra`` (optional) is a JSON object of anything else a game wants to keep with the card:
   its rules text, its rarity, an upstream id. Its keys and values are free. Nothing in this
   package reads it: not detection, recognition, bank building, identity groups nor the hover
@@ -157,7 +161,14 @@ from urllib.parse import quote
 
 _TOP_KEYS = {"game", "locale", "identity", "cards", "kinds", "facets"}
 _CARD_REQUIRED = ("id", "name", "art")
-_CARD_KEYS = {"id", "name", "kind", "printingOf", "art", "token", "facets", "extra"}
+_CARD_KEYS = {"id", "name", "kind", "printingOf", "art", "token", "facets", "externalIds", "extra"}
+
+# Optional external database identifiers per card (e.g. scryfallId, tcgplayerId, ygoprodeckId).
+EXTERNAL_ID_KEY_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$"
+EXTERNAL_ID_MAX_KEYS = 16
+EXTERNAL_ID_MAX_VALUE_LENGTH = 128
+_EXTERNAL_ID_KEY = re.compile(EXTERNAL_ID_KEY_PATTERN)
+_EXTERNAL_ID_BAD_VALUE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 # Facets (see "Facets" in the module docstring): a facet's key, the keys of a declaration and
 # the two value types. ``kind`` is not a facet key: the card's kind is always the first filter.
@@ -214,6 +225,7 @@ class Card:
     token: bool = False
     facets: Mapping[str, tuple[str | float, ...]] = field(default_factory=dict, hash=False)
     extra: Mapping[str, Any] = field(default_factory=dict, hash=False)
+    external_ids: Mapping[str, str] = field(default_factory=dict, hash=False)
 
     @property
     def has_art(self) -> bool:
@@ -399,6 +411,33 @@ def _card_facets(raw: Any, decls: list[dict], where: str) -> dict[str, tuple]:
                 if item not in decl["values"]:
                     raise CatalogError(f"{where}: facets.{key}: {item!r} is not one of the declared values")
         out[key] = tuple(values)
+    return out
+
+
+def _card_external_ids(raw: Any, where: str) -> dict[str, str]:
+    """Validate a card's optional ``externalIds`` flat string-to-string mapping."""
+    if not isinstance(raw, dict):
+        raise CatalogError(f'{where}: "externalIds" must be a JSON object mapping external ID keys to strings')
+    if len(raw) > EXTERNAL_ID_MAX_KEYS:
+        raise CatalogError(f'{where}: "externalIds" has {len(raw)} keys (at most {EXTERNAL_ID_MAX_KEYS} allowed)')
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not _EXTERNAL_ID_KEY.fullmatch(key):
+            raise CatalogError(
+                f'{where}: externalIds key {key!r} must start with an ASCII letter and use at most 32 '
+                "ASCII letters, digits, '.', '_' or '-'"
+            )
+        if not isinstance(value, str) or not value.strip():
+            raise CatalogError(f'{where}: externalIds.{key} must be a non-empty string')
+        if value != value.strip():
+            raise CatalogError(f'{where}: externalIds.{key} {value!r} has leading or trailing whitespace')
+        if len(value) > EXTERNAL_ID_MAX_VALUE_LENGTH:
+            raise CatalogError(
+                f'{where}: externalIds.{key} exceeds maximum length {EXTERNAL_ID_MAX_VALUE_LENGTH}'
+            )
+        if _EXTERNAL_ID_BAD_VALUE.search(value):
+            raise CatalogError(f'{where}: externalIds.{key} contains forbidden control or bidi characters')
+        out[key] = value
     return out
 
 
@@ -628,13 +667,16 @@ def parse_catalog(doc: Any, source: str = "catalog") -> Catalog:
         if not isinstance(token, bool):
             raise CatalogError(f'{source}: {where}: "token" must be true or false')
         facets = _card_facets(entry["facets"], decls, f"{source}: {where}") if "facets" in entry else {}
+        external_ids = (
+            _card_external_ids(entry["externalIds"], f"{source}: {where}") if "externalIds" in entry else {}
+        )
         extra = entry.get("extra", {})
         if not isinstance(extra, dict):
             raise CatalogError(f'{source}: {where}: "extra" must be an object (any keys and values), not '
                                f"{json.dumps(extra, default=repr)}")
         position_of[card_id] = position
         cards.append(Card(id=card_id, name=name, kind=kind, printing_of=printing_of, art=entry["art"], token=token,
-                          facets=facets, extra=copy.deepcopy(extra)))
+                          facets=facets, extra=copy.deepcopy(extra), external_ids=external_ids))
 
     for position, card in enumerate(cards):
         if card.printing_of is None:

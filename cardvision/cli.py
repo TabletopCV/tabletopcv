@@ -29,6 +29,7 @@ from cardvision.infer import cli as infer_cli
 from cardvision import next_step as next_cli
 from cardvision.pack.commands import COMMANDS as PACK_COMMANDS
 from cardvision.refresh import commands as refresh_cli
+from cardvision.serve import cli as serve_cli
 from cardvision.train_detector import cli as train_detector_cli
 from cardvision.train_recognizer import cli as train_recognizer_cli
 from cardvision.try_game import cli as try_cli
@@ -53,6 +54,7 @@ SUBCOMMANDS: dict[str, Subcommand] = {
     "infer": (infer_cli.SUMMARY, infer_cli.add_arguments, infer_cli.run),
     "next": (next_cli.SUMMARY, next_cli.add_arguments, next_cli.run),
     "refresh": (refresh_cli.SUMMARY, refresh_cli.add_arguments, refresh_cli.run),
+    "serve": (serve_cli.SUMMARY, serve_cli.add_arguments, serve_cli.run),
     "train-detector": (train_detector_cli.SUMMARY, train_detector_cli.add_arguments, train_detector_cli.run),
     "train-recognizer": (train_recognizer_cli.SUMMARY, train_recognizer_cli.add_arguments, train_recognizer_cli.run),
     "try": (try_cli.SUMMARY, try_cli.add_arguments, try_cli.run),
@@ -62,8 +64,8 @@ SUBCOMMANDS: dict[str, Subcommand] = {
 # The order a newcomer meets the commands in. Every registered command is in exactly one group
 # (tests/test_cli.py pins it); a command registered but not listed here is shown under "Other".
 GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Start here", ("next", "try", "import-catalog", "check-catalog", "check-bank-art", "build-bank", "infer", "build-release",
-                    "verify-release", "convert-release", "pack", "fetch-weights")),
+    ("Start here", ("next", "try", "import-catalog", "check-catalog", "check-bank-art", "build-bank", "infer", "serve",
+                    "build-release", "verify-release", "convert-release", "pack", "fetch-weights")),
     ("Train", ("make-composites", "fetch-textures", "train-recognizer", "train-detector", "export")),
     ("Measure", ("evaluate", "calibrate", "check-refresh", "build-features", "pack-features", "build-spatial")),
     ("Data", ("validate-manifest", "fetch", "record-reachable", "assign-roles")),

@@ -26,7 +26,7 @@ LICENSE_LINE = {
     ".html": f"<!-- {IDENTIFIER} -->",
 }
 # The README banner is TabletopCV's open-source vector banner (Apache-2.0).
-LICENSE_LINE_BY_NAME = {".gitignore": HEADER, "banner.svg": f"<!-- {IDENTIFIER} -->"}
+LICENSE_LINE_BY_NAME = {".gitignore": HEADER, "Dockerfile": HEADER, "banner.svg": f"<!-- {IDENTIFIER} -->"}
 WITHOUT_COMMENTS = {".json", ".jsonl", ".csv"}
 # Never scanned: caches, the packages npm installs under browser/, the build it writes there, and
 # the OpenCV.js that browser/scripts/build-opencv.mjs writes to browser/vendor/.

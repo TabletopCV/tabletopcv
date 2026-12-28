@@ -127,9 +127,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="local targets only: validate tabletopcv-pack.json schema/URLs without reading local asset files",
     )
     verify_p.add_argument(
+        "--fetch-remote",
+        action="store_true",
+        help="local staged remote manifest only: live-fetch and verify every remote HTTPS asset URL",
+    )
+    verify_p.add_argument(
         "--no-cors-check",
         action="store_true",
-        help="remote targets only: skip requiring Access-Control-Allow-Origin: * on responses",
+        help="remote targets only: skip requiring open Access-Control-Allow-Origin headers on responses",
     )
     verify_p.add_argument("--json", action="store_true", help="print machine-readable JSON output")
 
@@ -192,13 +197,21 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     if action == "verify":
-        from cardvision.pack.verify import verify_local_pack, verify_remote_pack
+        from cardvision.pack.verify import verify_local_pack, verify_remote_pack, verify_staged_remote_pack
 
         target_str: str = args.target
         is_remote = target_str.startswith(("https://", "http://"))
         if is_remote:
             report = verify_remote_pack(
                 target_str,
+                expected_pack_id=args.expected_pack_id,
+                model_profile=args.model_profile,
+                allow_opt_in_art=args.allow_opt_in_art,
+                require_cors=not args.no_cors_check,
+            )
+        elif args.fetch_remote:
+            report = verify_staged_remote_pack(
+                Path(target_str),
                 expected_pack_id=args.expected_pack_id,
                 model_profile=args.model_profile,
                 allow_opt_in_art=args.allow_opt_in_art,
