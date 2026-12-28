@@ -547,11 +547,11 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const docsNav = docsOverviewHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
     expect(Array.from(docsNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Docs", "GitHub"]);
 
-    // Verify native /docs/ compilation: 30 curated sidebar pages, valid search index, internal link
+    // Verify native /docs/ compilation: 31 curated sidebar pages, valid search index, internal link
     // verification, zero internal cws-reviewer-notes exposure, and all 17 Mermaid diagrams rendered
     // to CSP-pure inline SVG with zero <style> tags, zero inline style= attrs, and zero duplicate IDs.
-    expect(built.docs.sidebarCount).toBe(30);
-    expect(built.docs.searchIndexCount).toBe(30);
+    expect(built.docs.sidebarCount).toBe(31);
+    expect(built.docs.searchIndexCount).toBe(31);
     expect(built.docs.mermaidCount).toBe(17);
     expect(built.docs.internalLinksChecked).toBeGreaterThan(100);
     expect(existsSync(join(out, "docs", "cws-reviewer-notes", "index.html"))).toBe(false);
