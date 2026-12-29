@@ -244,7 +244,7 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(studioCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(studioCsp).toContain("worker-src 'self' blob:");
     expect(studioCsp).toContain("https://huggingface.co/");
-    expect(studioCsp).toContain("https://api.scryfall.com");
+    expect(studioCsp).not.toContain("https://api.scryfall.com");
     expect(studioCsp).not.toContain("https://api.tcgdex.net");
     expect(studioCsp).not.toContain("https://api.lorcast.com");
     expect(studioCsp).toContain("img-src 'self' blob: data: https://assets.riftsight.gg https://cards.scryfall.io https://assets.tcgdex.net https://cards.lorcast.io");
@@ -307,6 +307,82 @@ describe("tabletop.cv Cloudflare Worker", () => {
 
     const mediaVideoRes = await handleRequest(new Request("https://tabletop.cv/media/reel-web.mp4"), { ASSETS: assets }, ctx);
     expect(mediaVideoRes.headers.get("Cache-Control")).toBe("public, max-age=86400");
+    expect(mediaVideoRes.headers.get("Accept-Ranges")).toBe("bytes");
+  });
+
+  it("serves RFC 9110 byte ranges (206/416) and Accept-Ranges for seekable video assets", async () => {
+    const payload = "0123456789abcdef";
+    const assets = makeMemoryAssets({
+      "/media/games/riftbound/sample-clip.mp4": { body: payload, contentType: "video/mp4" },
+    });
+    const { ctx } = makeCtx();
+
+    const fullRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4"),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(await fullRes.text()).toBe(payload);
+
+    const partRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=4-9" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(partRes.status).toBe(206);
+    expect(partRes.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(partRes.headers.get("Content-Range")).toBe("bytes 4-9/16");
+    expect(partRes.headers.get("Content-Length")).toBe("6");
+    expect(await partRes.text()).toBe("456789");
+
+    const openRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=12-" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(openRes.status).toBe(206);
+    expect(openRes.headers.get("Content-Range")).toBe("bytes 12-15/16");
+    expect(await openRes.text()).toBe("cdef");
+
+    const suffixRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=-4" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(suffixRes.status).toBe(206);
+    expect(suffixRes.headers.get("Content-Range")).toBe("bytes 12-15/16");
+    expect(await suffixRes.text()).toBe("cdef");
+
+    const headRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        method: "HEAD",
+        headers: { Range: "bytes=0-3" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(headRes.status).toBe(206);
+    expect(headRes.headers.get("Content-Range")).toBe("bytes 0-3/16");
+    expect(headRes.headers.get("Content-Length")).toBe("4");
+    expect(await headRes.text()).toBe("");
+
+    const oobRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=999-1024" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(oobRes.status).toBe(416);
+    expect(oobRes.headers.get("Content-Range")).toBe("bytes */16");
   });
 });
 
@@ -641,7 +717,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioHtml).toContain("Copy YouTube timestamps");
     expect(studioHtml).toContain("Download decklist CSV");
     expect(studioHtml).toContain("Download replay JSON");
-    expect(studioHtml).toContain("Import card list");
+    expect(studioHtml).toContain("Import CSV card list");
+    expect(studioHtml).toContain("Import JSON catalog");
+    expect(studioHtml).not.toContain("Scryfall");
     expect(studioHtml).toContain("Pack size");
     expect(studioHtml).toContain("<details");
     expect(studioHtml).not.toContain("$0 server cost");

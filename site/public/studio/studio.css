@@ -317,6 +317,16 @@
   color: var(--stage-ink);
 }
 
+/* Let portrait, square, and vertical uploads display in full without 16:9 cropping */
+.studio-stage[data-media="image"],
+.studio-stage[data-media="sample-photo"],
+.studio-stage[data-media="video"],
+.studio-stage[data-media="recorded-clip"],
+.studio-stage[data-media="webcam"] {
+  aspect-ratio: auto;
+  min-height: 360px;
+}
+
 .studio-stage[data-drag="true"] {
   border-color: var(--lock);
   box-shadow: 0 0 0 3px var(--lock);
@@ -487,10 +497,16 @@
 .studio-media-wrap video {
   display: block;
   max-width: 100%;
-  max-height: 100%;
+  max-height: min(74vh, 660px);
   width: auto;
   height: auto;
   object-fit: contain;
+}
+
+.studio-stage[data-media="video"] .studio-media-wrap video,
+.studio-stage[data-media="recorded-clip"] .studio-media-wrap video,
+.studio-stage[data-media="webcam"] .studio-media-wrap video {
+  max-height: min(64vh, 540px);
 }
 
 .studio-media-wrap video[data-mirror="true"] {
@@ -1434,16 +1450,6 @@
   justify-content: flex-start;
 }
 
-.studio-scryfall-row {
-  display: flex;
-  gap: 8px;
-}
-
-.studio-scryfall-row .studio-input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
 .studio-hint {
   margin: 0;
   font-size: 0.8125rem;
@@ -1750,10 +1756,6 @@
   .studio-field-row,
   .studio-receipt-facts {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .studio-scryfall-row {
-    flex-direction: column;
   }
 }
 

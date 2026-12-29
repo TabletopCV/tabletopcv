@@ -27,7 +27,6 @@ import {
   groupTimelineEntries,
   hitTestStageBoxes,
   LIVE_ANALYSIS_WIDTH,
-  LOW_CONFIDENCE_THRESHOLD,
   parseDecklistBoostLines,
   parseSampleReplay,
   reconcileSelectedBoxIndex,
@@ -274,9 +273,7 @@ const buildDrop = byId<HTMLDivElement>("build-drop");
 const cardFolderInput = byId<HTMLInputElement>("card-folder-input");
 const cardFilesInput = byId<HTMLInputElement>("card-files-input");
 const csvMapInput = byId<HTMLInputElement>("csv-map-input");
-const scryfallFileInput = byId<HTMLInputElement>("scryfall-file-input");
-const scryfallSetInput = byId<HTMLInputElement>("scryfall-set-input");
-const btnFetchScryfall = byId<HTMLButtonElement>("btn-fetch-scryfall");
+const jsonMapInput = byId<HTMLInputElement>("json-map-input");
 const mappingStatus = byId<HTMLParagraphElement>("mapping-status");
 const queuedCount = byId<HTMLSpanElement>("queued-count");
 const queuedEmpty = byId<HTMLParagraphElement>("queued-empty");
@@ -434,14 +431,21 @@ function showStageLoading(title: string, sub: string, detail: string, pct: numbe
 
 function updateStageLoadingProgress(message: string, loadedBytes?: number, totalBytes?: number): void {
   if (stageLoading.hidden) return;
-  if (typeof loadedBytes === "number" && typeof totalBytes === "number" && totalBytes > 0) {
+  if (
+    typeof loadedBytes === "number" &&
+    typeof totalBytes === "number" &&
+    totalBytes > 0 &&
+    loadedBytes < totalBytes
+  ) {
     const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
     const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
-    const pct = Math.max(4, Math.min(99, Math.round((loadedBytes / totalBytes) * 100)));
+    const pct = Math.max(4, Math.min(95, Math.round((loadedBytes / totalBytes) * 100)));
     loadingProgress.setAttribute("aria-valuenow", String(pct));
     loadingProgressFill.style.width = `${pct}%`;
     loadingDetail.textContent = `${loadedMb} of ${totalMb} MB · one time, then kept on this device`;
   } else {
+    loadingProgress.setAttribute("aria-valuenow", "98");
+    loadingProgressFill.style.width = "98%";
     loadingDetail.textContent = message;
   }
 }
@@ -719,6 +723,7 @@ function syncSourceControls(): void {
 function syncEmptyOverlays(): void {
   const hasMedia = mediaMode !== "none";
   analyzeStage.dataset.empty = String(!hasMedia);
+  analyzeStage.dataset.media = mediaMode;
   analyzeMediaWrap.hidden = !hasMedia;
   resultPanel.hidden = !hasMedia;
   whatYouGetPanel.hidden = hasMedia;
@@ -1436,7 +1441,7 @@ function materializeStageBoxes(rawBoxes: readonly WorkerStageBox[], frameW: numb
 
 function canonicalStateLabel(state: "lock" | "rot" | "hold" | "hand"): string {
   if (state === "rot") return "Rotated";
-  if (state === "hold") return "Held";
+  if (state === "hold") return "Covered";
   if (state === "hand") return "Hand";
   return "Locked";
 }
@@ -1500,7 +1505,7 @@ function stageBoxesFromRecordedFrame(
       name: b.name,
       confidenceLabel: canonicalStateLabel(b.state),
       confidencePct: b.confidencePct > 0 ? b.confidencePct : null,
-      metaLine: b.confidencePct > 0 ? `${b.cardId} · Match ${b.confidencePct}%` : b.cardId,
+      metaLine: b.cardId,
       tiltDeg: b.tiltDeg,
       sampleThumb: null,
       landscape: false,
@@ -1831,17 +1836,8 @@ function renderDetectedStageList(boxes: readonly StageBox[]): void {
 
     const tag = document.createElement("span");
     tag.className = "studio-state-tag";
-    const isLowConf =
-      typeof item.confidencePct === "number" &&
-      item.confidencePct > 0 &&
-      item.confidencePct < Math.round(LOW_CONFIDENCE_THRESHOLD * 100);
-    if (isLowConf && item.state === "lock") {
-      tag.dataset.state = "check";
-      tag.textContent = `Check ${item.confidencePct}%`;
-    } else {
-      tag.dataset.state = item.state;
-      tag.textContent = canonicalStateLabel(item.state);
-    }
+    tag.dataset.state = item.state;
+    tag.textContent = canonicalStateLabel(item.state);
 
     btn.append(lead, main, tag);
     li.append(btn);
@@ -1868,11 +1864,10 @@ function renderScrubberTicks(appearances: readonly CardAppearance[]): void {
 function seekToAppearance(app: CardAppearance): void {
   const recorded = lastStateByCardId.get(app.cardId);
   const state = recorded?.state ?? "lock";
-  const pct = app.bestScore > 0 ? Math.round(app.bestScore * 100) : null;
   showSelectedCardInfo({
     name: app.name ?? app.cardId,
     cardId: app.cardId,
-    metaLine: pct ? `${app.cardId} · Match ${pct}% · ${formatShortTime(app.tFirstSec)}` : app.cardId,
+    metaLine: `${app.cardId} · ${formatShortTime(app.tFirstSec)}`,
     state,
   });
 
@@ -1979,15 +1974,7 @@ function renderTimeline(appearances: readonly CardAppearance[]): void {
       subEl.textContent = row.appearance.cardId;
       btn.addEventListener("click", () => seekToAppearance(row.appearance));
       main.append(nameEl, subEl);
-      if (row.lowConfidence) {
-        const tag = document.createElement("span");
-        tag.className = "studio-state-tag";
-        tag.dataset.state = "check";
-        tag.textContent = `Check ${Math.round(row.appearance.bestScore * 100)}%`;
-        btn.append(lead, main, tag);
-      } else {
-        btn.append(lead, main);
-      }
+      btn.append(lead, main);
     }
 
     li.append(btn);
@@ -2014,16 +2001,7 @@ function renderTimeline(appearances: readonly CardAppearance[]): void {
     subEl.className = "studio-row-sub";
     subEl.textContent = `${entry.cardId} · ${entry.sightings} ${entry.sightings === 1 ? "frame" : "frames"}`;
     main.append(nameEl, subEl);
-
-    if (entry.lowConfidence) {
-      const tag = document.createElement("span");
-      tag.className = "studio-state-tag";
-      tag.dataset.state = "check";
-      tag.textContent = `Check ${Math.round(entry.bestScore * 100)}%`;
-      btn.append(lead, main, tag);
-    } else {
-      btn.append(lead, main);
-    }
+    btn.append(lead, main);
 
     li.append(btn);
     decklistList.append(li);
@@ -2486,6 +2464,7 @@ function stopMedia(): void {
     mediaObjectUrl = null;
   }
   mediaMode = "none";
+  analyzeStage.dataset.media = "none";
   activeSampleKey = null;
   activeRecordedReplay = null;
   lastRecordedFrameIdx = -1;
@@ -3629,43 +3608,66 @@ csvMapInput.addEventListener("change", async () => {
   }
 });
 
-interface ScryfallCard {
+interface GenericCatalogCard {
   id?: string;
-  oracle_id?: string;
   name?: string;
+  filename?: string;
+  image?: string;
+  file?: string;
   set?: string;
+  number?: string;
   collector_number?: string;
+  externalIds?: Record<string, unknown>;
 }
 
-function applyScryfallCards(cards: readonly ScryfallCard[]): number {
-  const byCollector = new Map<string, ScryfallCard>();
-  const byName = new Map<string, ScryfallCard>();
+function applyJsonCatalogCards(cards: readonly GenericCatalogCard[]): number {
+  const byExact = new Map<string, GenericCatalogCard>();
+  const byName = new Map<string, GenericCatalogCard>();
   for (const c of cards) {
-    if (!c || typeof c.name !== "string") continue;
-    if (c.set && c.collector_number) {
-      byCollector.set(`${c.set.toUpperCase()}-${c.collector_number.toUpperCase()}`, c);
-      byCollector.set(c.collector_number.toLowerCase(), c);
+    if (!c || typeof c.name !== "string" || !c.name.trim()) continue;
+    if (typeof c.id === "string" && c.id.trim()) {
+      byExact.set(c.id.trim().toLowerCase(), c);
+    }
+    const fileRef = c.filename ?? c.image ?? c.file;
+    if (typeof fileRef === "string" && fileRef.trim()) {
+      const base = (fileRef.split(/[\\/]/).pop() ?? fileRef).trim().toLowerCase();
+      byExact.set(base, c);
+      byExact.set(base.replace(/\.[^.]+$/, ""), c);
+    }
+    const cardNum = c.number ?? c.collector_number;
+    if (typeof c.set === "string" && c.set.trim() && typeof cardNum === "string" && cardNum.trim()) {
+      byExact.set(`${c.set.trim().toLowerCase()}-${cardNum.trim().toLowerCase()}`, c);
+      byExact.set(cardNum.trim().toLowerCase(), c);
     }
     byName.set(c.name.toLowerCase().replace(/[^a-z0-9]+/g, ""), c);
   }
   let matched = 0;
   for (const q of queuedCards) {
-    const stemNorm = q.filename.replace(/\.[^.]+$/, "").toLowerCase().replace(/[^a-z0-9]+/g, "");
-    const numMatch = /(\d+[a-z]?)$/.exec(q.filename.replace(/\.[^.]+$/, ""));
+    const stem = q.filename.replace(/\.[^.]+$/, "");
+    const stemNorm = stem.toLowerCase().replace(/[^a-z0-9]+/g, "");
+    const numMatch = /(\d+[a-z]?)$/.exec(stem);
     const hit =
-      byCollector.get(q.id.toUpperCase()) ??
-      (numMatch ? byCollector.get(numMatch[1]!.toLowerCase()) : undefined) ??
+      byExact.get(q.filename.toLowerCase()) ??
+      byExact.get(q.id.toLowerCase()) ??
+      byExact.get(stem.toLowerCase()) ??
+      (numMatch ? byExact.get(numMatch[1]!.toLowerCase()) : undefined) ??
       byName.get(stemNorm);
-    if (hit && typeof hit.name === "string") {
-      q.name = hit.name;
-      if (hit.set && hit.collector_number) {
-        q.id = `${hit.set.toUpperCase()}-${hit.collector_number.toUpperCase()}`;
+    if (hit && typeof hit.name === "string" && hit.name.trim()) {
+      q.name = hit.name.trim();
+      const cardNum = hit.number ?? hit.collector_number;
+      if (typeof hit.set === "string" && hit.set.trim() && typeof cardNum === "string" && cardNum.trim()) {
+        q.id = `${hit.set.trim().toUpperCase()}-${cardNum.trim().toUpperCase()}`;
+      } else if (typeof hit.id === "string" && hit.id.trim()) {
+        q.id = hit.id.trim();
       }
-      const ext: Record<string, string> = { ...(q.externalIds ?? {}) };
-      if (hit.id) ext.scryfallId = hit.id;
-      if (hit.oracle_id) ext.oracleId = hit.oracle_id;
-      if (Object.keys(ext).length > 0 && externalIdsError(ext, `card ${q.id}`) === null) {
-        q.externalIds = ext;
+      if (hit.externalIds && typeof hit.externalIds === "object" && !Array.isArray(hit.externalIds)) {
+        const ext: Record<string, string> = { ...(q.externalIds ?? {}) };
+        for (const [k, v] of Object.entries(hit.externalIds)) {
+          if (typeof v === "string" && v.trim()) ext[k] = v.trim();
+        }
+        if (Object.keys(ext).length > 0 && externalIdsError(ext, `card ${q.id}`) === null) {
+          q.externalIds = ext;
+        }
       }
       matched += 1;
     }
@@ -3674,47 +3676,27 @@ function applyScryfallCards(cards: readonly ScryfallCard[]): number {
   return matched;
 }
 
-scryfallFileInput.addEventListener("change", async () => {
-  const file = scryfallFileInput.files?.[0];
-  scryfallFileInput.value = "";
+jsonMapInput.addEventListener("change", async () => {
+  const file = jsonMapInput.files?.[0];
+  jsonMapInput.value = "";
   if (!file) return;
   try {
-    const raw = JSON.parse(await file.text()) as { data?: ScryfallCard[] } | ScryfallCard[];
-    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : null;
-    if (!list) throw new Error("Expected a Scryfall card list or { data: [...] } export.");
-    const matched = applyScryfallCards(list);
-    mappingStatus.textContent = `Scryfall export loaded: matched ${matched} of ${queuedCards.length} card${queuedCards.length === 1 ? "" : "s"}.`;
+    const raw = JSON.parse(await file.text()) as
+      | GenericCatalogCard[]
+      | { cards?: GenericCatalogCard[]; data?: GenericCatalogCard[] };
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw?.cards)
+        ? raw.cards
+        : Array.isArray(raw?.data)
+          ? raw.data
+          : null;
+    if (!list) throw new Error("Expected a JSON array [{ id, name }], { cards: [...] }, or { data: [...] }.");
+    const matched = applyJsonCatalogCards(list);
+    mappingStatus.textContent = `JSON catalog loaded: matched ${matched} of ${queuedCards.length} queued image${queuedCards.length === 1 ? "" : "s"}.`;
     mappingStatus.hidden = false;
   } catch (err) {
     showError(buildError, err instanceof Error ? err.message : String(err));
-  }
-});
-
-btnFetchScryfall.addEventListener("click", async () => {
-  const setCode = scryfallSetInput.value.trim().toLowerCase();
-  if (!/^[a-z0-9]{2,10}$/.test(setCode)) {
-    showError(buildError, "Enter a valid Scryfall set code (for example: fdn, lea, mh3).");
-    return;
-  }
-  showError(buildError, null);
-  mappingStatus.textContent = `Fetching card names for set ${setCode.toUpperCase()}...`;
-  mappingStatus.hidden = false;
-  try {
-    let nextUrl: string | null = `https://api.scryfall.com/cards/search?q=set%3A${encodeURIComponent(setCode)}`;
-    const collected: ScryfallCard[] = [];
-    for (let page = 0; page < 5 && nextUrl; page += 1) {
-      if (!nextUrl.startsWith("https://api.scryfall.com/")) break;
-      const resp = await fetch(nextUrl, { credentials: "omit", referrerPolicy: "no-referrer" });
-      if (!resp.ok) throw new Error(`Scryfall returned HTTP ${resp.status}.`);
-      const json = (await resp.json()) as { data?: ScryfallCard[]; has_more?: boolean; next_page?: string };
-      if (Array.isArray(json.data)) collected.push(...json.data);
-      nextUrl = json.has_more && typeof json.next_page === "string" ? json.next_page : null;
-    }
-    const matched = applyScryfallCards(collected);
-    mappingStatus.textContent = `Fetched ${collected.length} Scryfall records: matched ${matched} of ${queuedCards.length} queued image${queuedCards.length === 1 ? "" : "s"}.`;
-  } catch (err) {
-    showError(buildError, err instanceof Error ? err.message : String(err));
-    mappingStatus.hidden = true;
   }
 });
 

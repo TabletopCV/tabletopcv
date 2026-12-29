@@ -645,6 +645,35 @@ async function run() {
         assert(arrivalState.copyDisabled === false, "Primary copy button should be live on recorded sample arrival");
         assert(arrivalState.transportHidden === false, "Custom transport bar should be visible for recorded sample clip");
         assert(attachedWorkers.length === 0, "Recorded sample arrival must not eagerly spawn a worker or download models");
+
+        // Verify mid-clip scrubber seeking actually moves <video>.currentTime (requires HTTP 206 Range support).
+        await waitFor(
+          () => evalJs(`document.getElementById("analyze-video").readyState >= 1 && document.getElementById("analyze-video").duration > 5`),
+          "recorded sample clip duration ready for seek check",
+          10_000,
+        );
+        await evalJs(`(() => {
+          const v = document.getElementById("analyze-video");
+          v.pause();
+          const s = document.getElementById("stage-scrubber");
+          s.value = "500";
+          s.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+        await waitFor(
+          () => evalJs(`document.getElementById("analyze-video").currentTime >= 4.0`),
+          "scrubber seek moved video currentTime to mid-clip instead of snapping back to 0:00",
+          5_000,
+        );
+        await evalJs(`(() => {
+          const s = document.getElementById("stage-scrubber");
+          s.value = "0";
+          s.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+        await waitFor(
+          () => evalJs(`document.getElementById("analyze-video").currentTime < 1.0`),
+          "scrubber seek returned to start",
+          5_000,
+        );
       }
 
       await moveMouse(hoverTarget.x, hoverTarget.y);

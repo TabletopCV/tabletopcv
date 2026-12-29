@@ -200,6 +200,52 @@ let activeBuildToken = 0;
 let activeBuildAbort: AbortController | null = null;
 const pendingPixels = new Map<string, PendingPixels>();
 let workQueue: Promise<void> = Promise.resolve();
+// ONNX Runtime Web JSEP cannot initialize two WebGPU sessions concurrently (throws "Session
+// mismatch" / "Session already started" and falls back to single-threaded CPU WASM). Serialize
+// session creation while keeping network downloads parallel.
+let sessionInitQueue: Promise<void> = Promise.resolve();
+const STUDIO_CACHE_NAME = "tabletopcv-studio-v1";
+
+function withSerializedSessionInit<T>(fn: () => Promise<T>): Promise<T> {
+  const run = sessionInitQueue.then(fn, fn);
+  sessionInitQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function readCachedBytes(url: string, expectedBytes?: number): Promise<Uint8Array | null> {
+  if (typeof caches === "undefined") return null;
+  try {
+    const cache = await caches.open(STUDIO_CACHE_NAME);
+    const hit = await cache.match(url);
+    if (!hit || !hit.ok) return null;
+    const bytes = new Uint8Array(await hit.arrayBuffer());
+    if (expectedBytes !== undefined && bytes.byteLength !== expectedBytes) {
+      await cache.delete(url).catch(() => undefined);
+      return null;
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedBytes(url: string, bytes: Uint8Array): Promise<void> {
+  if (typeof caches === "undefined") return;
+  try {
+    const cache = await caches.open(STUDIO_CACHE_NAME);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    await cache.put(
+      url,
+      new Response(copy.buffer, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream", "Content-Length": String(copy.byteLength) },
+      }),
+    );
+  } catch {
+    // Ignore cache storage quota or private-browsing errors.
+  }
+}
 
 function isAbortError(err: unknown): boolean {
   return (
@@ -395,6 +441,17 @@ async function fetchPinnedBytes(
     onBytes?.(expectedBytes, expectedBytes);
     return cached;
   }
+  const diskCached = await readCachedBytes(url, expectedBytes);
+  if (diskCached) {
+    const copy = new Uint8Array(diskCached.byteLength);
+    copy.set(diskCached);
+    const actualSha = await sha256HexWebCrypto(copy.buffer);
+    if (actualSha === expectedSha256) {
+      modelBytesCache.set(expectedSha256, diskCached);
+      onBytes?.(expectedBytes, expectedBytes);
+      return diskCached;
+    }
+  }
   const bytes = await fetchCappedBytes(url, expectedBytes, expectedBytes, label, onBytes, signal);
   if (signal?.aborted) {
     throw new DOMException(`${label}: aborted`, "AbortError");
@@ -409,6 +466,7 @@ async function fetchPinnedBytes(
     throw new Error(`${label}: SHA-256 verification failed`);
   }
   modelBytesCache.set(expectedSha256, bytes);
+  void writeCachedBytes(url, bytes);
   return bytes;
 }
 
@@ -449,14 +507,18 @@ async function ensureEmbedder(
       signal,
     );
     if (signal?.aborted) throw new DOMException("Recognizer load aborted", "AbortError");
-    const providers = await probeExecutionProviders();
-    onProgress?.(
-      providers[0] === "webgpu"
-        ? "Starting local recognizer (WebGPU)..."
-        : "Starting local recognizer (CPU)...",
-    );
-    const emb = await Embedder.create(bytes, spec.settings, providers);
-    if (!emb) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
+    const emb = await withSerializedSessionInit(async () => {
+      if (signal?.aborted) throw new DOMException("Recognizer load aborted", "AbortError");
+      const providers = await probeExecutionProviders();
+      onProgress?.(
+        providers[0] === "webgpu"
+          ? "Starting local recognizer (WebGPU)..."
+          : "Starting local recognizer (CPU)...",
+      );
+      const created = await Embedder.create(bytes, spec.settings, providers);
+      if (!created) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
+      return created;
+    });
     cachedEmbedders.set(spec.profile, emb);
     modelCache.embedders.set(spec.sha256, emb);
     return emb;
@@ -497,9 +559,13 @@ async function ensureDetector(
       signal,
     );
     if (signal?.aborted) throw new DOMException("Detector load aborted", "AbortError");
-    const providers = await probeExecutionProviders();
-    const det = await Detector.create(bytes, PINNED_DETECTOR.settings, providers);
-    if (!det) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
+    const det = await withSerializedSessionInit(async () => {
+      if (signal?.aborted) throw new DOMException("Detector load aborted", "AbortError");
+      const providers = await probeExecutionProviders();
+      const created = await Detector.create(bytes, PINNED_DETECTOR.settings, providers);
+      if (!created) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
+      return created;
+    });
     cachedDetector = det;
     modelCache.detectors.set(PINNED_DETECTOR.sha256, det);
     return det;
@@ -931,8 +997,10 @@ function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepRe
     const snap: TrackSnapshot | undefined =
       box.cls !== HAND_CLASS ? boardStep?.byDetIndex.get(detIndex) : undefined;
     if (snap && snap.confirmed && snap.lockedCardId) {
+      const isHandCovered =
+        snap.state === "OCCLUDED_BY" && snap.occlusionReasons.includes("HAND");
       const state: "lock" | "rot" | "hold" =
-        snap.state === "OCCLUDED_BY" ? "hold" : tiltDeg >= 12 ? "rot" : "lock";
+        isHandCovered ? "hold" : tiltDeg >= 12 ? "rot" : "lock";
       const useRawSim = rawAccepted && box.face?.cardId === snap.lockedCardId;
       const pct = Math.round((useRawSim ? box.face!.similarity : snap.lockConfidence) * 100);
       return {
@@ -940,9 +1008,9 @@ function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepRe
         state,
         cardId: snap.lockedCardId,
         name: snap.lockedName ?? snap.lockedCardId,
-        confidenceLabel: `${pct}%`,
+        confidenceLabel: state === "hold" ? "Covered" : state === "rot" ? "Rotated" : "Locked",
         confidencePct: pct,
-        metaLine: `${snap.lockedCardId} · Match ${pct}%`,
+        metaLine: snap.lockedCardId,
         tiltDeg,
       };
     }
@@ -954,9 +1022,9 @@ function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepRe
         state,
         cardId: box.face.cardId,
         name: box.face.name ?? box.face.cardId,
-        confidenceLabel: `${pct}%`,
+        confidenceLabel: state === "rot" ? "Rotated" : "Locked",
         confidencePct: pct,
-        metaLine: `${box.face.cardId} · Match ${pct}%`,
+        metaLine: box.face.cardId,
         tiltDeg,
       };
     }
@@ -1112,6 +1180,15 @@ async function handleAnalyzeImage(
   const runOnce = async () => {
     const engine = await ensureEngine(target, requestId, sessionToken);
     if (!engine || isStale(sessionToken)) return null;
+    post({
+      type: "progress",
+      requestId,
+      sessionToken,
+      message:
+        engine.ep === "webgpu"
+          ? "Recognizing cards (WebGPU)..."
+          : "Recognizing cards on your device...",
+    });
     const boost = applyBoostLines(engine, boostLines);
     const result = await engine.pipeline.analyze(
       { data: frameData, width, height },

@@ -307,7 +307,7 @@
 
               <!-- Tab Panel 3: On screen -->
               <div class="studio-rpanel" id="panel-onscreen" role="tabpanel" aria-labelledby="tab-onscreen" hidden>
-                <p class="studio-state-legend" id="onscreen-legend">Locked is flat on the table. Rotated is turned sideways. Held is covered by a hand.</p>
+                <p class="studio-state-legend" id="onscreen-legend">Locked is flat on the table. Rotated is turned sideways. Covered is under a hand.</p>
                 <p class="studio-list-empty" id="detected-empty">No recognized cards on this frame yet.</p>
                 <ol class="studio-row-list" id="detected-list" role="list" hidden></ol>
               </div>
@@ -365,7 +365,7 @@
           <div class="studio-build-left">
             <div id="build-drop" class="studio-build-drop">
               <p class="studio-drop-title">Drop a folder of card images</p>
-              <p class="studio-drop-sub">Filenames become card IDs and names automatically (for example, pikachu_001.png becomes Pikachu). Nothing leaves your device.</p>
+              <p class="studio-drop-sub">Filenames become card IDs and names automatically (for example, fire_dragon_001.png becomes Fire Dragon). Nothing leaves your device.</p>
               <div class="studio-drop-actions">
                 <input id="card-folder-input" class="visually-hidden" type="file" webkitdirectory multiple accept="image/*">
                 <label class="btn primary" for="card-folder-input">Choose image folder</label>
@@ -375,20 +375,17 @@
             </div>
 
             <details class="studio-mapping-disclosure">
-              <summary class="studio-mapping-summary">Optional: match card names from a list or Scryfall</summary>
+              <summary class="studio-mapping-summary">Optional: match card names from a CSV or JSON file</summary>
               <div class="studio-mapping-bar">
                 <div class="studio-mapping-group">
                   <div class="studio-drop-actions">
                     <input id="csv-map-input" class="visually-hidden" type="file" accept=".csv,text/csv">
-                    <label class="btn studio-btn-sm" for="csv-map-input">Import card list</label>
-                    <input id="scryfall-file-input" class="visually-hidden" type="file" accept=".json,application/json">
-                    <label class="btn studio-btn-sm" for="scryfall-file-input">Import Scryfall set file</label>
+                    <label class="btn studio-btn-sm" for="csv-map-input">Import CSV card list</label>
+                    <input id="json-map-input" class="visually-hidden" type="file" accept=".json,application/json">
+                    <label class="btn studio-btn-sm" for="json-map-input">Import JSON catalog</label>
                   </div>
                 </div>
-                <div class="studio-scryfall-row">
-                  <input id="scryfall-set-input" class="studio-input" type="text" placeholder="Scryfall set code (e.g. fdn)" maxlength="12" aria-label="Scryfall set code">
-                  <button type="button" class="btn studio-btn-sm" id="btn-fetch-scryfall">Fetch set names</button>
-                </div>
+                <p class="studio-hint">Matches queued images by filename, ID, or name. Accepts CSV (<code>id, name, filename</code>) or JSON (<code>{ cards: [...] }</code> or <code>[{ id, name }]</code>).</p>
                 <p class="studio-hint" id="mapping-status" role="status" aria-live="polite" hidden></p>
               </div>
             </details>
