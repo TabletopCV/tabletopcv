@@ -454,11 +454,35 @@ def test_load_registry_with_pack_and_release_end_to_end(tmp_path: Path, capsys) 
 def test_angle_and_chapter_formatting_helpers() -> None:
     from cardvision.infer.scanner import CardAppearance
 
+    # quad=None keeps AABB quarter-turn fallback.
     card = DetectedCard(index=0, box=(0.0, 0.0, 100.0, 140.0), score=0.9, cls=0)
     assert _card_angle_deg(card, 0) == 0.0
     assert _card_angle_deg(card, 1) == 90.0
     assert _card_angle_deg(card, 2) == 180.0
     assert _card_angle_deg(card, 3) == -90.0
+
+    # Quad-bearing portrait and landscape cards resolve printed top-edge angle via card_up_angle_deg.
+    portrait = DetectedCard(
+        index=0,
+        box=(10.0, 10.0, 63.0, 88.0),
+        score=0.9,
+        cls=0,
+        quad=((10.0, 10.0), (73.0, 10.0), (73.0, 98.0), (10.0, 98.0)),
+    )
+    assert [_card_angle_deg(portrait, k) for k in range(4)] == [0.0, 90.0, 180.0, -90.0]
+
+    landscape = DetectedCard(
+        index=1,
+        box=(100.0, 10.0, 88.0, 63.0),
+        score=0.9,
+        cls=0,
+        quad=((100.0, 10.0), (188.0, 10.0), (188.0, 73.0), (100.0, 73.0)),
+    )
+    # canonicalize_quad starts on the east short edge, so look=3 places printed top north (0 deg).
+    assert _card_angle_deg(landscape, 3) == 0.0
+    assert _card_angle_deg(landscape, 0) == 90.0
+    assert _card_angle_deg(landscape, 1) == 180.0
+    assert _card_angle_deg(landscape, 2) == -90.0
 
     apps = [
         CardAppearance("A", "First Card", 5.2, 10.0, 3, 0.9, (0, 0, 0.2, 0.3)),

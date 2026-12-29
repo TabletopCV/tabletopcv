@@ -565,7 +565,10 @@ def observations_from_frame_result(
             margin = float(rec.margin)
             raw_acc = bool(rec.accepted)
             used_spatial = rec.geometric is not None
-            orientation = int(rec.orientation) if getattr(rec, "orientation", None) is not None else None
+            raw_look = getattr(rec, "look", None)
+            if raw_look is None:
+                raw_look = getattr(rec, "orientation", None)
+            orientation = int(raw_look) if raw_look is not None else None
             if rec.top_k:
                 for cand in rec.top_k:
                     ident = identities.get(cand.card_id, cand.card_id) if identities else cand.card_id

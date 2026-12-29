@@ -23,7 +23,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 import cardvision
 from cardvision.core.constants import DETECTOR_HAND_CLASS
-from cardvision.detect.quad import quad_tilt_deg
+from cardvision.detect.quad import card_up_angle_deg
 from cardvision.infer.frames import VIDEO_SUFFIXES, VideoSupportMissing, _import_cv2, read_video
 from cardvision.infer.pipeline import Card, reported_box
 from cardvision.infer.scanner import CardAppearance, CardAppearanceScanner, ScannerOptions
@@ -169,11 +169,16 @@ def _card_quad(card: Card) -> list[list[float]]:
 
 
 def _card_angle_deg(card: Card, look: int) -> float:
-    tilt = quad_tilt_deg(card.quad) if card.quad is not None else 0.0
-    total = (look * 90.0 + tilt) % 360.0
-    if total > 180.0:
-        total -= 360.0
-    return round(total, 2)
+    if card.quad is not None:
+        total = round(card_up_angle_deg(card.quad, look), 2)
+    else:
+        total = (int(look) * 90.0) % 360.0
+        if total > 180.0:
+            total -= 360.0
+        total = round(total, 2)
+    if total <= -180.0:
+        return 180.0
+    return 0.0 if total == 0.0 else total
 
 
 def _format_timestamp(seconds: float) -> str:

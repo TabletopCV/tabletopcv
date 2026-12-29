@@ -18,7 +18,7 @@ import numpy as np
 from cardvision.bridge.art import art_origin, resolve_card_art, validate_art_url
 from cardvision.core.catalog import Catalog
 from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS
-from cardvision.detect.quad import quad_tilt_deg
+from cardvision.detect.quad import card_up_angle_deg, quad_tilt_deg
 from cardvision.infer.board_graph import BoardCandidate, BoardGraph, BoardGraphConfig, BoardObservation
 from cardvision.infer.pipeline import Card
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
@@ -94,11 +94,16 @@ def _clean_label(value: Any, *, field_name: str, max_len: int) -> str:
 
 
 def _fold_angle_deg(quad: Any, look: int) -> float:
-    tilt = quad_tilt_deg(quad) if quad is not None else 0.0
-    total = (look * 90.0 + tilt) % 360.0
-    if total > 180.0:
-        total -= 360.0
-    return round(total, 2)
+    if quad is not None:
+        total = round(card_up_angle_deg(quad, look), 2)
+    else:
+        total = (int(look) * 90.0) % 360.0
+        if total > 180.0:
+            total -= 360.0
+        total = round(total, 2)
+    if total <= -180.0:
+        return 180.0
+    return 0.0 if total == 0.0 else total
 
 
 def _normalize_quad(

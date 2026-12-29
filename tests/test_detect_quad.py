@@ -14,6 +14,7 @@ from cardvision.detect import (
     Detection,
     best_quad_score,
     canonicalize_quad,
+    card_up_angle_deg,
     decode_quad,
     quad_aabb,
     quad_iou,
@@ -53,6 +54,104 @@ def test_quad_tilt_deg_tracks_continuous_angles() -> None:
     for deg in (-32.0, -14.5, 0.0, 12.0, 27.5, 42.0):
         q = _rotated_card_quad(200.0, 200.0, 63.0, 88.0, deg)
         assert abs(quad_tilt_deg(q) - deg) < 1e-4
+
+
+def _norm_deg_180(deg: float) -> float:
+    val = ((deg + 180.0) % 360.0) - 180.0
+    if val <= -180.0:
+        return 180.0
+    return 0.0 if val == 0.0 else val
+
+
+def _find_matching_look(canon: tuple[tuple[float, float], ...], phys: tuple[tuple[float, float], ...]) -> int:
+    for k in range(4):
+        if all(
+            math.hypot(canon[(k + j) % 4][0] - phys[j][0], canon[(k + j) % 4][1] - phys[j][1]) < 1e-5
+            for j in range(4)
+        ):
+            return k
+    raise AssertionError(f"no look matched physical corners {phys} against {canon}")
+
+
+def test_card_up_angle_deg_permutations_windings_tilts_and_aspect() -> None:
+    angles = (0.0, 90.0, 180.0, -90.0, -137.5, -32.0, 17.3, 105.0, -180.0)
+    for w, h in ((63.0, 88.0), (88.0, 63.0)):
+        for deg in angles:
+            want = _norm_deg_180(deg)
+            phys = _rotated_card_quad(200.0, 200.0, w, h, deg)
+            for reverse in (False, True):
+                ordered = list(reversed(phys)) if reverse else list(phys)
+                for shift in range(4):
+                    permuted = tuple(ordered[shift:] + ordered[:shift])
+                    canon = canonicalize_quad(permuted, is_card=True)
+                    look = _find_matching_look(canon, phys)
+                    got = card_up_angle_deg(permuted, look)
+                    assert -180.0 < got <= 180.0
+                    assert abs(got - want) < 1e-4, (w, h, deg, reverse, shift, look, got, want)
+                    if got == 0.0:
+                        assert not math.copysign(1.0, got) < 0.0
+
+
+def test_card_up_angle_deg_end_to_end_warp_and_rot4_pixels() -> None:
+    from cardvision.core.preprocess import rot4
+
+    # Asymmetric RGB quadrant colors so every 90-degree orientation is uniquely distinguishable
+    ref_colors = (
+        np.array([240, 25, 25], dtype=np.float32),   # top-left: red
+        np.array([25, 240, 25], dtype=np.float32),   # top-right: green
+        np.array([25, 25, 240], dtype=np.float32),   # bottom-right: blue
+        np.array([240, 240, 25], dtype=np.float32),  # bottom-left: yellow
+    )
+    out_size = 64
+    ref_chw = np.zeros((3, out_size, out_size), dtype=np.float32)
+    half = out_size // 2
+    ref_chw[:, :half, :half] = ref_colors[0][:, None, None]
+    ref_chw[:, :half, half:] = ref_colors[1][:, None, None]
+    ref_chw[:, half:, half:] = ref_colors[2][:, None, None]
+    ref_chw[:, half:, :half] = ref_colors[3][:, None, None]
+
+    for w, h in ((63.0, 88.0), (88.0, 63.0)):
+        for deg in (0.0, 90.0, 180.0, -90.0):
+            frame = np.zeros((300, 300, 3), dtype=np.uint8)
+            phys = _rotated_card_quad(150.0, 150.0, w, h, deg)
+            dst_sq = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+            hom = solve_homography(phys, dst_sq)
+            ys, xs = np.mgrid[0:300, 0:300]
+            denom = hom[6] * xs + hom[7] * ys + hom[8]
+            u = (hom[0] * xs + hom[1] * ys + hom[2]) / denom
+            v = (hom[3] * xs + hom[4] * ys + hom[5]) / denom
+            inside = (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
+            frame[inside & (u < 0.5) & (v < 0.5)] = ref_colors[0].astype(np.uint8)
+            frame[inside & (u >= 0.5) & (v < 0.5)] = ref_colors[1].astype(np.uint8)
+            frame[inside & (u >= 0.5) & (v >= 0.5)] = ref_colors[2].astype(np.uint8)
+            frame[inside & (u < 0.5) & (v >= 0.5)] = ref_colors[3].astype(np.uint8)
+
+            # Exercise CCW winding and shifted corner order as detector outputs can vary
+            permuted = (phys[3], phys[2], phys[1], phys[0])
+            warped = warp_quad_rgb(frame, permuted, out_size=out_size, is_card=True)
+            looks = rot4(np.transpose(warped.astype(np.float32), (2, 0, 1)))
+            errs = [float(np.mean(np.abs(looks[k] - ref_chw))) for k in range(4)]
+            best_look = int(np.argmin(errs))
+            assert errs[best_look] < 10.0, (w, h, deg, errs)
+            got = card_up_angle_deg(permuted, best_look)
+            assert abs(got - deg) < 0.1, (w, h, deg, best_look, got)
+
+
+def test_card_up_angle_deg_degenerate_fallbacks() -> None:
+    collapsed = ((50.0, 50.0), (50.0, 50.0), (50.0, 50.0), (50.0, 50.0))
+    assert [card_up_angle_deg(collapsed, k) for k in range(4)] == [0.0, 90.0, 180.0, -90.0]
+
+    # Zero-height line quad: top and bottom midpoints coincide, so fall back to top edge direction.
+    # For a flat horizontal segment of length 40, canonicalize_quad picks a zero-length short edge
+    # as canon[0] -> canon[1], so canon[1] -> canon[2] (look=1) carries the 40 px horizontal edge.
+    line_h = ((10.0, 50.0), (50.0, 50.0), (50.0, 50.0), (10.0, 50.0))
+    assert card_up_angle_deg(line_h, 1) == pytest.approx(180.0, abs=1e-6)
+    assert card_up_angle_deg(line_h, 3) == pytest.approx(0.0, abs=1e-6)
+    # Negative zero is normalized to positive zero.
+    got_zero = card_up_angle_deg(line_h, 3)
+    assert math.copysign(1.0, got_zero) > 0.0
+    # Negative look wraps modulo 4 cleanly.
+    assert card_up_angle_deg(collapsed, -1) == -90.0
 
 
 def test_quad_iou_exact_and_nms_keeps_hand_separate_from_cards() -> None:

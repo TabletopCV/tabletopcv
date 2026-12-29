@@ -31,6 +31,7 @@ export {
 } from "./board-graph.js";
 export {
   canonicalizeQuad,
+  cardUpAngleDeg,
   isConvexQuad,
   pointInQuad,
   polygonArea,
