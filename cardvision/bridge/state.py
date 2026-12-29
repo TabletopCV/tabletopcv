@@ -1,0 +1,943 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Thread-safe tabletop broadcast state machine and bounded SSE event hub (``BridgeEventV1``)."""
+
+from __future__ import annotations
+
+import math
+import queue
+import re
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from cardvision.bridge.art import art_origin, resolve_card_art, validate_art_url
+from cardvision.core.catalog import Catalog
+from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS
+from cardvision.detect.quad import quad_tilt_deg
+from cardvision.infer.board_graph import BoardCandidate, BoardGraph, BoardGraphConfig, BoardObservation
+from cardvision.infer.pipeline import Card
+from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
+from cardvision.serve.loader import GameSlot
+
+EVENT_SCHEMA_VERSION = 1
+DEFAULT_FPS = 2.0
+MIN_FPS = 0.25
+MAX_FPS = 10.0
+MAX_ALLOWLIST_BOOST = 0.5
+MAX_DECK_PRIOR_ITEMS = 512
+MAX_DECK_PRIOR_ITEM_LENGTH = 128
+MAX_EXCLUDE_RECTS = 16
+MAX_SSE_SUBSCRIBERS = 64
+DEFAULT_SUBSCRIBER_QUEUE_SIZE = 64
+DEFAULT_SPOTLIGHT_TTL_SEC = 8.0
+DEFAULT_SPOTLIGHT_COOLDOWN_SEC = 4.0
+_MAX_CARD_ID_LEN = 128
+_MAX_NAME_LEN = 160
+_QTY_PREFIX_RE = re.compile(r"^\s*\d{1,3}\s*[xX]?\s+(.+?)\s*$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
+
+NormalizedRect = tuple[float, float, float, float]
+
+
+def clamp_fps(value: float) -> float:
+    """Clamp live analysis cadence to ``[0.25, 10.0]`` frames per second."""
+    if not math.isfinite(value):
+        raise ValueError("fps must be finite")
+    return max(MIN_FPS, min(MAX_FPS, float(value)))
+
+
+def _clamp01(value: float) -> float:
+    if value < 0.0:
+        return 0.0
+    if value > 1.0:
+        return 1.0
+    return float(value)
+
+
+def _clean_label(value: Any, *, field_name: str, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{field_name} must be non-empty")
+    if len(text) > max_len:
+        raise ValueError(f"{field_name} exceeds maximum length {max_len}")
+    if _CONTROL_RE.search(text):
+        raise ValueError(f"{field_name} contains forbidden control characters")
+    return text
+
+
+def _fold_angle_deg(quad: Any, look: int) -> float:
+    tilt = quad_tilt_deg(quad) if quad is not None else 0.0
+    total = (look * 90.0 + tilt) % 360.0
+    if total > 180.0:
+        total -= 360.0
+    return round(total, 2)
+
+
+def _normalize_quad(
+    quad: Any,
+    box: tuple[float, float, float, float],
+    fw: float,
+    fh: float,
+) -> list[list[float]]:
+    if quad is not None:
+        return [[round(_clamp01(float(x) / fw), 4), round(_clamp01(float(y) / fh), 4)] for x, y in quad]
+    bx, by, bw, bh = box
+    x0 = _clamp01(bx / fw)
+    y0 = _clamp01(by / fh)
+    x1 = _clamp01((bx + bw) / fw)
+    y1 = _clamp01((by + bh) / fh)
+    return [
+        [round(x0, 4), round(y0, 4)],
+        [round(x1, 4), round(y0, 4)],
+        [round(x1, 4), round(y1, 4)],
+        [round(x0, 4), round(y1, 4)],
+    ]
+
+
+def validate_exclude_rects(raw: Any) -> tuple[NormalizedRect, ...]:
+    """Validate a sequence of normalized ``[x, y, w, h]`` exclusion regions."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("excludeRects must be a list of [x, y, w, h] rectangles")
+    if len(raw) > MAX_EXCLUDE_RECTS:
+        raise ValueError(f"excludeRects supports at most {MAX_EXCLUDE_RECTS} rectangles")
+    rects: list[NormalizedRect] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            raise ValueError(f"excludeRects[{idx}] must be [x, y, w, h]")
+        vals: list[float] = []
+        for coord in item:
+            if isinstance(coord, bool) or not isinstance(coord, (int, float)) or not math.isfinite(float(coord)):
+                raise ValueError(f"excludeRects[{idx}] coordinates must be finite numbers")
+            vals.append(float(coord))
+        x, y, w, h = vals
+        if not (0.0 <= x < 1.0 and 0.0 <= y < 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+            raise ValueError(f"excludeRects[{idx}] must satisfy 0 <= x,y < 1 and 0 < w,h <= 1")
+        rects.append((x, y, w if (x + w) <= 1.0 else (1.0 - x), h if (y + h) <= 1.0 else (1.0 - y)))
+    return tuple(rects)
+
+
+def parse_decklist_lines(lines: Sequence[str], catalog: Catalog | None = None) -> list[str]:
+    """Parse decklist lines (card IDs or names, optional ``#`` comments and ``3x `` counts)."""
+    name_to_ids: dict[str, list[str]] = {}
+    if catalog is not None:
+        for card in catalog:
+            name_to_ids.setdefault(card.name.strip().lower(), []).append(card.id)
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw_line in lines:
+        if not isinstance(raw_line, str):
+            raise ValueError("deckPrior entries must be strings")
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if len(line) > MAX_DECK_PRIOR_ITEM_LENGTH:
+            raise ValueError(f"deckPrior entry exceeds maximum length {MAX_DECK_PRIOR_ITEM_LENGTH}")
+        if _CONTROL_RE.search(line):
+            raise ValueError("deckPrior entry contains forbidden control characters")
+
+        token = line
+        if catalog is not None and token not in catalog and token.lower() not in name_to_ids:
+            qty_match = _QTY_PREFIX_RE.match(token)
+            if qty_match is not None:
+                token = qty_match.group(1).strip()
+
+        matched_ids: list[str]
+        if catalog is not None and token in catalog:
+            matched_ids = [token]
+        elif catalog is not None and token.lower() in name_to_ids:
+            matched_ids = [name_to_ids[token.lower()][0]]
+        else:
+            matched_ids = [token]
+
+        for cid in matched_ids:
+            if cid not in seen:
+                seen.add(cid)
+                resolved.append(cid)
+        if len(resolved) > MAX_DECK_PRIOR_ITEMS:
+            raise ValueError(f"deckPrior exceeds maximum of {MAX_DECK_PRIOR_ITEMS} unique cards")
+    return resolved
+
+
+def parse_decklist_file(path: str | Path, catalog: Catalog | None = None) -> list[str]:
+    """Load and parse a UTF-8 decklist file (one cardId or card name per line)."""
+    deck_path = Path(path)
+    text = deck_path.read_text(encoding="utf-8")
+    return parse_decklist_lines(text.splitlines(), catalog)
+
+
+@dataclass(frozen=True)
+class BridgeConfig:
+    """Configuration knobs for ``BridgeState``."""
+
+    fps: float = DEFAULT_FPS
+    allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST
+    auto_spotlight: bool = False
+    auto_spotlight_ttl_sec: float = DEFAULT_SPOTLIGHT_TTL_SEC
+    auto_spotlight_cooldown_sec: float = DEFAULT_SPOTLIGHT_COOLDOWN_SEC
+    empty_remove_sec: float = 2.0
+    max_card_occluded_sec: float = 25.0
+    max_hand_occluded_sec: float = 5.0
+    discontinuity_forward_sec: float = 3600.0
+    min_consensus_obs: int = 3
+    max_subscribers: int = MAX_SSE_SUBSCRIBERS
+    subscriber_queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE
+
+
+@dataclass(frozen=True)
+class BridgeEventV1:
+    """Canonical ``BridgeEventV1`` envelope emitted over SSE and returned by state endpoints."""
+
+    seq: int
+    ts: float
+    kind: str
+    payload: dict[str, Any]
+    schema_version: int = EVENT_SCHEMA_VERSION
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schemaVersion": self.schema_version,
+            "seq": self.seq,
+            "ts": round(self.ts, 3),
+            "kind": self.kind,
+            "payload": self.payload,
+        }
+
+
+@dataclass
+class _TrackMeta:
+    card_id: str | None = None
+    angle_deg: float = 0.0
+    tapped: bool = False
+    first_seen_sec: float = 0.0
+    last_seen_sec: float = 0.0
+    score: float = 0.0
+    entered_emitted: bool = False
+
+
+@dataclass
+class _ActiveSpotlight:
+    card_id: str
+    name: str
+    external_ids: dict[str, str] | None
+    art_url: str | None
+    art_attribution: str | None
+    art_attribution_url: str | None
+    source: str
+    set_at: float
+    expires_at: float | None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "cardId": self.card_id,
+            "name": self.name,
+            "externalIds": dict(self.external_ids) if self.external_ids else None,
+            "artUrl": self.art_url,
+            "artAttribution": self.art_attribution,
+            "artAttributionUrl": self.art_attribution_url,
+            "source": self.source,
+            "setAt": round(self.set_at, 3),
+            "expiresAt": round(self.expires_at, 3) if self.expires_at is not None else None,
+        }
+
+
+@dataclass
+class _BridgeSubscriber:
+    queue: queue.Queue[BridgeEventV1 | None] = field(default_factory=queue.Queue)
+
+
+class BridgeState:
+    """Thread-safe tabletop tracking, operator control, and SSE pub/sub engine."""
+
+    def __init__(
+        self,
+        slot: GameSlot,
+        *,
+        art_cfg: Mapping[str, Any] | None = None,
+        config: BridgeConfig | None = None,
+        deck_prior: Sequence[str] = (),
+        exclude_rects: Sequence[NormalizedRect] = (),
+        capture_source: str = "http",
+    ) -> None:
+        self.slot = slot
+        self.config = config or BridgeConfig()
+        self.art_cfg: Mapping[str, Any] | None = dict(art_cfg) if art_cfg is not None else None
+        self.allowed_art_origin: str | None = art_origin(self.art_cfg)
+        self._fps = clamp_fps(self.config.fps)
+        self._rule = slot.pipeline.recognizer.rule
+        self._landscape_kinds = frozenset(slot.catalog.kinds.get("landscape", ()))
+        self._capture_source = capture_source
+        self._capture_running = False
+
+        self._frame_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._started_mono = time.monotonic()
+        self._last_t_sec: float | None = None
+        self._frame_count = 0
+        self._frame_width = 0
+        self._frame_height = 0
+        self._recent_frame_ts: list[float] = []
+
+        self._deck_prior: list[str] = parse_decklist_lines(deck_prior, slot.catalog) if deck_prior else []
+        self._allowlist_boost = max(0.0, min(MAX_ALLOWLIST_BOOST, float(self.config.allowlist_boost)))
+        self._exclude_rects: tuple[NormalizedRect, ...] = validate_exclude_rects(list(exclude_rects))
+        self._suppressed: set[str] = set()
+        self._auto_spotlight = bool(self.config.auto_spotlight)
+        self._auto_spotlight_ttl_sec = max(1.0, float(self.config.auto_spotlight_ttl_sec))
+        self._auto_spotlight_cooldown_sec = max(0.0, float(self.config.auto_spotlight_cooldown_sec))
+        self._last_auto_spotlight_wall = -1e9
+        self._spotlight: _ActiveSpotlight | None = None
+
+        self._board = BoardGraph(
+            BoardGraphConfig(
+                tau_single=float(self._rule.tau),
+                delta_single=float(self._rule.delta),
+                tau_consensus=max(0.0, float(self._rule.tau) - 0.06),
+                delta_consensus=float(self._rule.delta),
+                min_consensus_obs=max(1, int(self.config.min_consensus_obs)),
+                min_raw_sim_for_lock=max(0.0, min(float(self._rule.tau) - 0.08, 0.54)),
+                empty_remove_sec=float(self.config.empty_remove_sec),
+                max_card_occluded_sec=float(self.config.max_card_occluded_sec),
+                max_hand_occluded_sec=float(self.config.max_hand_occluded_sec),
+                discontinuity_forward_sec=float(self.config.discontinuity_forward_sec),
+                record_history=False,
+            )
+        )
+        self._track_meta: dict[str, _TrackMeta] = {}
+        self._cards: list[dict[str, Any]] = []
+        self._hands: list[dict[str, Any]] = []
+        self._subscribers: list[_BridgeSubscriber] = []
+
+    @property
+    def fps(self) -> float:
+        with self._lock:
+            return self._fps
+
+    @property
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+    def set_capture_status(self, *, source: str | None = None, running: bool | None = None) -> None:
+        with self._lock:
+            if source is not None:
+                self._capture_source = source
+            if running is not None:
+                self._capture_running = bool(running)
+
+    def subscribe(self) -> queue.Queue[BridgeEventV1 | None]:
+        """Register a bounded SSE subscriber queue; raises ``RuntimeError`` when at cap."""
+        with self._lock:
+            if len(self._subscribers) >= self.config.max_subscribers:
+                raise RuntimeError("maximum SSE subscriber count reached")
+            sub = _BridgeSubscriber(queue=queue.Queue(maxsize=max(4, self.config.subscriber_queue_size)))
+            self._subscribers.append(sub)
+            return sub.queue
+
+    def unsubscribe(self, sub_queue: queue.Queue[BridgeEventV1 | None]) -> None:
+        with self._lock:
+            self._subscribers = [s for s in self._subscribers if s.queue is not sub_queue]
+
+    def shutdown_subscribers(self) -> None:
+        """Unblock all waiting SSE subscriber loops during server shutdown."""
+        with self._lock:
+            subs = list(self._subscribers)
+            self._subscribers.clear()
+        for sub in subs:
+            while True:
+                try:
+                    sub.queue.put_nowait(None)
+                    break
+                except queue.Full:
+                    try:
+                        sub.queue.get_nowait()
+                    except queue.Empty:
+                        break
+
+    def _next_event_locked(self, kind: str, payload: dict[str, Any], now_wall: float | None = None) -> BridgeEventV1:
+        self._seq += 1
+        return BridgeEventV1(
+            seq=self._seq,
+            ts=time.time() if now_wall is None else now_wall,
+            kind=kind,
+            payload=payload,
+        )
+
+    def _publish_events(self, events: Sequence[BridgeEventV1]) -> None:
+        if not events:
+            return
+        with self._lock:
+            subs = list(self._subscribers)
+        for ev in events:
+            for sub in subs:
+                try:
+                    sub.queue.put_nowait(ev)
+                except queue.Full:
+                    try:
+                        sub.queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        sub.queue.put_nowait(ev)
+                    except queue.Full:
+                        pass
+
+    def _external_ids_of(self, card_id: str) -> dict[str, str] | None:
+        if card_id not in self.slot.catalog:
+            return None
+        ext = self.slot.catalog.card(card_id).external_ids
+        return dict(ext) if ext else None
+
+    def _is_landscape_card(self, card_id: str | None) -> bool:
+        if not card_id or not self._landscape_kinds or card_id not in self.slot.catalog:
+            return False
+        kind = self.slot.catalog.card(card_id).kind
+        return kind is not None and kind in self._landscape_kinds
+
+    def _art_fields(
+        self,
+        card_id: str,
+        external_ids: Mapping[str, str] | None,
+    ) -> tuple[str | None, str | None, str | None]:
+        return resolve_card_art(self.art_cfg, card_id, external_ids)
+
+    def _expire_spotlight_locked(self, now_wall: float) -> BridgeEventV1 | None:
+        if self._spotlight is None or self._spotlight.expires_at is None:
+            return None
+        if now_wall < self._spotlight.expires_at:
+            return None
+        self._spotlight = None
+        return self._next_event_locked("card.spotlight", {"spotlight": None}, now_wall)
+
+    def _snapshot_payload_locked(self) -> dict[str, Any]:
+        measured_fps = self._fps
+        if len(self._recent_frame_ts) >= 2:
+            span = self._recent_frame_ts[-1] - self._recent_frame_ts[0]
+            if span > 0.05:
+                measured_fps = round((len(self._recent_frame_ts) - 1) / span, 2)
+        return {
+            "game": self.slot.game,
+            "displayName": self.slot.display_name,
+            "captureSource": self._capture_source,
+            "frameCount": self._frame_count,
+            "frameWidth": self._frame_width,
+            "frameHeight": self._frame_height,
+            "fps": measured_fps,
+            "targetFps": self._fps,
+            "tSec": round(self._last_t_sec or 0.0, 3),
+            "cards": [dict(c) for c in self._cards],
+            "hands": [dict(h) for h in self._hands],
+            "spotlight": self._spotlight.to_json() if self._spotlight is not None else None,
+            "autoSpotlight": self._auto_spotlight,
+            "autoSpotlightTtlSec": self._auto_spotlight_ttl_sec,
+            "autoSpotlightCooldownSec": self._auto_spotlight_cooldown_sec,
+            "deckPrior": list(self._deck_prior),
+            "allowlistBoost": self._allowlist_boost,
+            "suppressed": sorted(self._suppressed),
+            "excludeRects": [[round(v, 4) for v in r] for r in self._exclude_rects],
+        }
+
+    def check_expirations(self) -> list[BridgeEventV1]:
+        """Expire a timed spotlight if its TTL has elapsed and broadcast the clear event."""
+        now_wall = time.time()
+        with self._lock:
+            ev = self._expire_spotlight_locked(now_wall)
+            if ev is None:
+                return []
+            snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
+        events = [ev, snap_ev]
+        self._publish_events(events)
+        return events
+
+    def snapshot_event(self) -> BridgeEventV1:
+        """Return the current ``table.snapshot`` ``BridgeEventV1`` (expiring stale spotlight first)."""
+        now_wall = time.time()
+        expired: list[BridgeEventV1] = []
+        with self._lock:
+            exp_ev = self._expire_spotlight_locked(now_wall)
+            if exp_ev is not None:
+                expired.append(exp_ev)
+            snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
+        if expired:
+            self._publish_events([*expired, snap_ev])
+        return snap_ev
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "status": "ok",
+                "game": self.slot.game,
+                "displayName": self.slot.display_name,
+                "captureSource": self._capture_source,
+                "captureRunning": self._capture_running,
+                "subscribers": len(self._subscribers),
+                "frameCount": self._frame_count,
+                "fps": self._fps,
+                "artOrigin": self.allowed_art_origin,
+            }
+
+    def _build_observation(self, card: Card) -> BoardObservation:
+        if card.cls == DETECTOR_HAND_CLASS:
+            return BoardObservation(
+                det_index=card.index,
+                box=card.box,
+                det_score=float(card.score),
+                cls=DETECTOR_HAND_CLASS,
+                quad=card.quad,
+            )
+        rec = card.recognition
+        candidates: list[BoardCandidate] = []
+        top1_sim = 0.0
+        margin = 0.0
+        raw_accepted = False
+        look = 0
+        if rec is not None:
+            look = int(rec.look)
+            top1_sim = float(rec.similarity)
+            margin = float(rec.margin)
+            raw_accepted = bool(rec.accepted)
+            source_cands = rec.top_k if rec.top_k else (rec.names or rec.rows)
+            for cand in source_cands:
+                ident = (
+                    self.slot.catalog.identity_of(cand.card_id)
+                    if cand.card_id in self.slot.catalog
+                    else cand.card_id
+                )
+                candidates.append(
+                    BoardCandidate(
+                        identity=ident,
+                        card_id=cand.card_id,
+                        name=cand.name,
+                        similarity=float(cand.similarity),
+                        prior_boost=float(cand.boost_delta or 0.0),
+                    )
+                )
+        tilt = quad_tilt_deg(card.quad) if card.quad is not None else 0.0
+        return BoardObservation(
+            det_index=card.index,
+            box=card.box,
+            det_score=float(card.score),
+            cls=card.cls,
+            quad=card.quad,
+            tilt_deg=tilt,
+            orientation=look,
+            top_candidates=tuple(candidates),
+            top1_sim=top1_sim,
+            margin=margin,
+            raw_accepted=raw_accepted,
+        )
+
+    def _is_tapped(self, card_id: str | None, angle_deg: float, box: tuple[float, float, float, float]) -> bool:
+        bx_w = max(1e-6, float(box[2]))
+        bx_h = max(1e-6, float(box[3]))
+        rotated_angle = 45.0 <= abs(angle_deg) <= 135.0
+        if self._is_landscape_card(card_id):
+            return rotated_angle or (bx_h > bx_w * 1.15)
+        return rotated_angle or (bx_w > bx_h * 1.15)
+
+    def process_frame(
+        self,
+        rgb: np.ndarray,
+        *,
+        t_sec: float | None = None,
+        source: str | None = None,
+    ) -> BridgeEventV1:
+        """Analyze one RGB frame, update tabletop tracks, broadcast SSE events, and return snapshot."""
+        with self._frame_lock:
+            with self._lock:
+                deck_prior = tuple(self._deck_prior) if self._deck_prior else None
+                allowlist_boost = self._allowlist_boost
+                exclude_rects = self._exclude_rects or None
+
+            with self.slot.lock:
+                result = self.slot.pipeline.analyze(
+                    rgb,
+                    name="bridge-frame",
+                    source=source or self._capture_source,
+                    allowlist=deck_prior,
+                    allowlist_mode="boost",
+                    allowlist_boost=allowlist_boost,
+                    top_k=10,
+                    exclude_rects=exclude_rects,
+                )
+
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            observations = [
+                self._build_observation(c)
+                for c in result.cards
+                if c.cls in (DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS)
+            ]
+            card_by_idx = {c.index: c for c in result.cards}
+            fw = float(max(1, result.frame_width))
+            fh = float(max(1, result.frame_height))
+
+            hands_out: list[dict[str, Any]] = []
+            for c in result.cards:
+                if c.cls == DETECTOR_HAND_CLASS:
+                    bx, by, bw, bh = c.box
+                    hands_out.append(
+                        {
+                            "box": [
+                                round(_clamp01(bx / fw), 4),
+                                round(_clamp01(by / fh), 4),
+                                round(_clamp01(bw / fw), 4),
+                                round(_clamp01(bh / fh), 4),
+                            ],
+                            "quad": _normalize_quad(c.quad, c.box, fw, fh),
+                            "score": round(float(c.score), 4),
+                        }
+                    )
+
+            events: list[BridgeEventV1] = []
+            with self._lock:
+                if t_sec is not None:
+                    resolved_t = float(t_sec)
+                else:
+                    elapsed = max(0.0, now_mono - self._started_mono)
+                    resolved_t = elapsed if self._last_t_sec is None else max(elapsed, self._last_t_sec + 0.05)
+
+                exp_ev = self._expire_spotlight_locked(now_wall)
+                if exp_ev is not None:
+                    events.append(exp_ev)
+
+                step = self._board.step(
+                    resolved_t,
+                    observations,
+                    frame_rgb=rgb,
+                    frame_size=(result.frame_width, result.frame_height),
+                )
+                self._last_t_sec = resolved_t
+                self._frame_count += 1
+                self._frame_width = int(result.frame_width)
+                self._frame_height = int(result.frame_height)
+                if source is not None:
+                    self._capture_source = source
+                self._recent_frame_ts.append(now_mono)
+                if len(self._recent_frame_ts) > 20:
+                    self._recent_frame_ts = self._recent_frame_ts[-20:]
+
+                active_track_ids = {s.track_id for s in step.tracks}
+                # Emit card.left for previously entered tracks that were removed.
+                for tid in list(self._track_meta):
+                    if tid in active_track_ids:
+                        continue
+                    meta = self._track_meta.pop(tid)
+                    if meta.entered_emitted and meta.card_id is not None:
+                        events.append(
+                            self._next_event_locked(
+                                "card.left",
+                                {"trackId": tid, "cardId": meta.card_id, "tSec": round(resolved_t, 3)},
+                                now_wall,
+                            )
+                        )
+
+                cards_out: list[dict[str, Any]] = []
+                newly_entered_for_spotlight: list[dict[str, Any]] = []
+
+                for snap in step.tracks:
+                    meta = self._track_meta.get(snap.track_id)
+                    if meta is None:
+                        meta = _TrackMeta(first_seen_sec=resolved_t, last_seen_sec=resolved_t)
+                        self._track_meta[snap.track_id] = meta
+
+                    obs_card = card_by_idx.get(snap.det_index) if snap.det_index is not None else None
+                    if obs_card is not None:
+                        look = int(obs_card.recognition.look) if obs_card.recognition is not None else 0
+                        meta.angle_deg = _fold_angle_deg(snap.quad, look)
+                        meta.last_seen_sec = resolved_t
+                        if obs_card.recognition is not None:
+                            meta.score = float(obs_card.recognition.similarity)
+                    if snap.locked_card_id is not None:
+                        if meta.entered_emitted and meta.card_id is not None and meta.card_id != snap.locked_card_id:
+                            events.append(
+                                self._next_event_locked(
+                                    "card.left",
+                                    {"trackId": snap.track_id, "cardId": meta.card_id, "tSec": round(resolved_t, 3)},
+                                    now_wall,
+                                )
+                            )
+                            meta.entered_emitted = False
+                        meta.card_id = snap.locked_card_id
+                        meta.tapped = self._is_tapped(snap.locked_card_id, meta.angle_deg, snap.box)
+                    else:
+                        meta.tapped = self._is_tapped(None, meta.angle_deg, snap.box)
+
+                    if snap.locked_card_id is None:
+                        continue
+
+                    ext_ids = self._external_ids_of(snap.locked_card_id)
+                    art_url, art_attr, art_attr_url = self._art_fields(snap.locked_card_id, ext_ids)
+                    bx, by, bw, bh = snap.box
+                    nbox = [
+                        round(_clamp01(bx / fw), 4),
+                        round(_clamp01(by / fh), 4),
+                        round(_clamp01(bw / fw), 4),
+                        round(_clamp01(bh / fh), 4),
+                    ]
+                    nquad = _normalize_quad(snap.quad, snap.box, fw, fh)
+                    ncenter = [
+                        round(_clamp01((bx + 0.5 * bw) / fw), 4),
+                        round(_clamp01((by + 0.5 * bh) / fh), 4),
+                    ]
+                    score = round(float(max(snap.lock_confidence, meta.score)), 4)
+                    card_entry: dict[str, Any] = {
+                        "trackId": snap.track_id,
+                        "cardId": snap.locked_card_id,
+                        "name": snap.locked_name or snap.locked_card_id,
+                        "state": snap.state,
+                        "box": nbox,
+                        "quad": nquad,
+                        "center": ncenter,
+                        "pixelBox": [round(float(bx), 2), round(float(by), 2), round(float(bw), 2), round(float(bh), 2)],
+                        "angleDeg": meta.angle_deg,
+                        "tapped": meta.tapped,
+                        "held": snap.state in ("OCCLUDED_BY", "MISSING", "MOVING"),
+                        "score": score,
+                        "suppressed": snap.locked_card_id in self._suppressed,
+                        "firstSeenSec": round(meta.first_seen_sec, 3),
+                        "lastSeenSec": round(meta.last_seen_sec, 3),
+                        "externalIds": ext_ids,
+                        "artUrl": art_url,
+                        "artAttribution": art_attr,
+                        "artAttributionUrl": art_attr_url,
+                    }
+                    cards_out.append(card_entry)
+
+                    if not meta.entered_emitted:
+                        meta.entered_emitted = True
+                        events.append(self._next_event_locked("card.entered", dict(card_entry), now_wall))
+                        newly_entered_for_spotlight.append(card_entry)
+
+                cards_out.sort(key=lambda c: (-c["firstSeenSec"], -c["score"], c["cardId"]))
+                self._cards = cards_out
+                self._hands = hands_out
+
+                if self._auto_spotlight and newly_entered_for_spotlight:
+                    eligible = [
+                        c
+                        for c in newly_entered_for_spotlight
+                        if not c["suppressed"] and c["score"] >= float(self._rule.tau)
+                    ]
+                    if eligible and (now_wall - self._last_auto_spotlight_wall) >= self._auto_spotlight_cooldown_sec:
+                        pick = max(eligible, key=lambda c: c["score"])
+                        self._spotlight = _ActiveSpotlight(
+                            card_id=pick["cardId"],
+                            name=pick["name"],
+                            external_ids=pick["externalIds"],
+                            art_url=pick["artUrl"],
+                            art_attribution=pick["artAttribution"],
+                            art_attribution_url=pick["artAttributionUrl"],
+                            source="auto",
+                            set_at=now_wall,
+                            expires_at=now_wall + self._auto_spotlight_ttl_sec,
+                        )
+                        self._last_auto_spotlight_wall = now_wall
+                        events.append(
+                            self._next_event_locked("card.spotlight", {"spotlight": self._spotlight.to_json()}, now_wall)
+                        )
+
+                snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
+                events.append(snap_ev)
+
+            self._publish_events(events)
+            return snap_ev
+
+    def spotlight(
+        self,
+        card_id: str,
+        *,
+        name: str | None = None,
+        art_url: str | None = None,
+        ttl_sec: float | None = None,
+    ) -> BridgeEventV1:
+        """Pin a card on air in ``/overlay`` with optional ``ttl_sec``."""
+        clean_id = _clean_label(card_id, field_name="cardId", max_len=_MAX_CARD_ID_LEN)
+        clean_name = _clean_label(name, field_name="name", max_len=_MAX_NAME_LEN) if name is not None else None
+        if ttl_sec is not None:
+            if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, (int, float)) or not math.isfinite(float(ttl_sec)):
+                raise ValueError("ttlSec must be a finite number or null")
+            if float(ttl_sec) <= 0.0 or float(ttl_sec) > 3600.0:
+                raise ValueError("ttlSec must be between 0 (exclusive) and 3600 seconds")
+
+        ext_ids = self._external_ids_of(clean_id)
+        resolved_art_url, art_attr, art_attr_url = self._art_fields(clean_id, ext_ids)
+        if art_url is not None:
+            resolved_art_url = validate_art_url(art_url, self.allowed_art_origin)
+            art_attr = None
+            art_attr_url = None
+
+        now_wall = time.time()
+        with self._lock:
+            tracked_match = next((c for c in self._cards if c["cardId"] == clean_id), None)
+            if clean_name is None:
+                if clean_id in self.slot.catalog:
+                    clean_name = self.slot.catalog.card(clean_id).name
+                elif tracked_match is not None:
+                    clean_name = str(tracked_match["name"])
+                else:
+                    clean_name = clean_id
+            if ext_ids is None and tracked_match is not None and tracked_match.get("externalIds"):
+                ext_ids = dict(tracked_match["externalIds"])
+            if resolved_art_url is None and tracked_match is not None and art_url is None:
+                resolved_art_url = tracked_match.get("artUrl")
+                art_attr = tracked_match.get("artAttribution")
+                art_attr_url = tracked_match.get("artAttributionUrl")
+
+            self._spotlight = _ActiveSpotlight(
+                card_id=clean_id,
+                name=clean_name,
+                external_ids=ext_ids,
+                art_url=resolved_art_url,
+                art_attribution=art_attr,
+                art_attribution_url=art_attr_url,
+                source="operator",
+                set_at=now_wall,
+                expires_at=(now_wall + float(ttl_sec)) if ttl_sec is not None else None,
+            )
+            spot_ev = self._next_event_locked("card.spotlight", {"spotlight": self._spotlight.to_json()}, now_wall)
+            snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
+        self._publish_events([spot_ev, snap_ev])
+        return snap_ev
+
+    def clear_spotlight(self) -> BridgeEventV1:
+        """Clear the active spotlight on ``/overlay``."""
+        now_wall = time.time()
+        with self._lock:
+            self._spotlight = None
+            spot_ev = self._next_event_locked("card.spotlight", {"spotlight": None}, now_wall)
+            snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
+        self._publish_events([spot_ev, snap_ev])
+        return snap_ev
+
+    def set_suppressed(self, card_id: str, suppressed: bool) -> BridgeEventV1:
+        """Suppress or unsuppress a card from auto-spotlight."""
+        clean_id = _clean_label(card_id, field_name="cardId", max_len=_MAX_CARD_ID_LEN)
+        if not isinstance(suppressed, bool):
+            raise ValueError("suppressed must be a boolean")
+        now_wall = time.time()
+        with self._lock:
+            if suppressed:
+                self._suppressed.add(clean_id)
+            else:
+                self._suppressed.discard(clean_id)
+            for card in self._cards:
+                if card["cardId"] == clean_id:
+                    card["suppressed"] = suppressed
+            op_ev = self._next_event_locked(
+                "operator.updated",
+                {"cardId": clean_id, "suppressed": suppressed, "suppressedList": sorted(self._suppressed)},
+                now_wall,
+            )
+            snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
+        self._publish_events([op_ev, snap_ev])
+        return snap_ev
+
+    def suppress(self, card_id: str) -> BridgeEventV1:
+        return self.set_suppressed(card_id, True)
+
+    def unsuppress(self, card_id: str) -> BridgeEventV1:
+        return self.set_suppressed(card_id, False)
+
+    def set_auto_spotlight(
+        self,
+        enabled: bool,
+        *,
+        ttl_sec: float | None = None,
+        cooldown_sec: float | None = None,
+    ) -> BridgeEventV1:
+        return self.update_config(
+            auto_spotlight=enabled,
+            auto_spotlight_ttl_sec=ttl_sec,
+            auto_spotlight_cooldown_sec=cooldown_sec,
+        )
+
+    def set_decklist(self, card_ids: Sequence[str], boost: float | None = None) -> BridgeEventV1:
+        return self.update_config(deck_prior=card_ids, allowlist_boost=boost)
+
+    def set_exclude_rects(self, rects: Sequence[NormalizedRect]) -> BridgeEventV1:
+        return self.update_config(exclude_rects=rects)
+
+    def update_config(
+        self,
+        *,
+        auto_spotlight: bool | None = None,
+        auto_spotlight_ttl_sec: float | None = None,
+        auto_spotlight_cooldown_sec: float | None = None,
+        deck_prior: Sequence[str] | None = None,
+        allowlist_boost: float | None = None,
+        exclude_rects: Sequence[NormalizedRect] | None = None,
+    ) -> BridgeEventV1:
+        """Atomically validate and apply operator configuration updates."""
+        parsed_deck: list[str] | None = None
+        if deck_prior is not None:
+            parsed_deck = parse_decklist_lines(list(deck_prior), self.slot.catalog)
+        parsed_rects: tuple[NormalizedRect, ...] | None = None
+        if exclude_rects is not None:
+            parsed_rects = validate_exclude_rects(list(exclude_rects))
+        if auto_spotlight is not None and not isinstance(auto_spotlight, bool):
+            raise ValueError("autoSpotlight must be a boolean")
+        if allowlist_boost is not None:
+            if (
+                isinstance(allowlist_boost, bool)
+                or not isinstance(allowlist_boost, (int, float))
+                or not math.isfinite(float(allowlist_boost))
+            ):
+                raise ValueError("allowlistBoost must be a finite number")
+            if float(allowlist_boost) < 0.0 or float(allowlist_boost) > MAX_ALLOWLIST_BOOST:
+                raise ValueError(f"allowlistBoost must be between 0.0 and {MAX_ALLOWLIST_BOOST}")
+        if auto_spotlight_ttl_sec is not None:
+            if (
+                isinstance(auto_spotlight_ttl_sec, bool)
+                or not isinstance(auto_spotlight_ttl_sec, (int, float))
+                or not math.isfinite(float(auto_spotlight_ttl_sec))
+            ):
+                raise ValueError("autoSpotlightTtlSec must be a finite number")
+            if float(auto_spotlight_ttl_sec) < 1.0 or float(auto_spotlight_ttl_sec) > 3600.0:
+                raise ValueError("autoSpotlightTtlSec must be between 1.0 and 3600.0")
+        if auto_spotlight_cooldown_sec is not None:
+            if (
+                isinstance(auto_spotlight_cooldown_sec, bool)
+                or not isinstance(auto_spotlight_cooldown_sec, (int, float))
+                or not math.isfinite(float(auto_spotlight_cooldown_sec))
+            ):
+                raise ValueError("autoSpotlightCooldownSec must be a finite number")
+            if float(auto_spotlight_cooldown_sec) < 0.0 or float(auto_spotlight_cooldown_sec) > 600.0:
+                raise ValueError("autoSpotlightCooldownSec must be between 0.0 and 600.0")
+
+        now_wall = time.time()
+        with self._lock:
+            changed: dict[str, Any] = {}
+            if auto_spotlight is not None:
+                self._auto_spotlight = auto_spotlight
+                changed["autoSpotlight"] = self._auto_spotlight
+            if auto_spotlight_ttl_sec is not None:
+                self._auto_spotlight_ttl_sec = float(auto_spotlight_ttl_sec)
+                changed["autoSpotlightTtlSec"] = self._auto_spotlight_ttl_sec
+            if auto_spotlight_cooldown_sec is not None:
+                self._auto_spotlight_cooldown_sec = float(auto_spotlight_cooldown_sec)
+                changed["autoSpotlightCooldownSec"] = self._auto_spotlight_cooldown_sec
+            if parsed_deck is not None:
+                self._deck_prior = parsed_deck
+                changed["deckPrior"] = list(self._deck_prior)
+            if allowlist_boost is not None:
+                self._allowlist_boost = float(allowlist_boost)
+                changed["allowlistBoost"] = self._allowlist_boost
+            if parsed_rects is not None:
+                self._exclude_rects = parsed_rects
+                changed["excludeRects"] = [[round(v, 4) for v in r] for r in self._exclude_rects]
+
+            op_ev = self._next_event_locked("operator.updated", changed, now_wall)
+            snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
+        self._publish_events([op_ev, snap_ev])
+        return snap_ev

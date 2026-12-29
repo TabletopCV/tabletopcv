@@ -28,6 +28,7 @@ from cardvision.import_catalog import cli as import_catalog_cli
 from cardvision.infer import cli as infer_cli
 from cardvision import next_step as next_cli
 from cardvision.pack.commands import COMMANDS as PACK_COMMANDS
+from cardvision.bridge import cli as bridge_cli
 from cardvision.refresh import commands as refresh_cli
 from cardvision.serve import cli as serve_cli
 from cardvision.train_detector import cli as train_detector_cli
@@ -53,6 +54,7 @@ SUBCOMMANDS: dict[str, Subcommand] = {
     "fetch-weights": (fetch_weights_cli.SUMMARY, fetch_weights_cli.add_arguments, fetch_weights_cli.run),
     "infer": (infer_cli.SUMMARY, infer_cli.add_arguments, infer_cli.run),
     "next": (next_cli.SUMMARY, next_cli.add_arguments, next_cli.run),
+    "bridge": (bridge_cli.SUMMARY, bridge_cli.add_arguments, bridge_cli.run),
     "refresh": (refresh_cli.SUMMARY, refresh_cli.add_arguments, refresh_cli.run),
     "serve": (serve_cli.SUMMARY, serve_cli.add_arguments, serve_cli.run),
     "train-detector": (train_detector_cli.SUMMARY, train_detector_cli.add_arguments, train_detector_cli.run),
@@ -65,7 +67,7 @@ SUBCOMMANDS: dict[str, Subcommand] = {
 # (tests/test_cli.py pins it); a command registered but not listed here is shown under "Other".
 GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Start here", ("next", "try", "import-catalog", "check-catalog", "check-bank-art", "build-bank", "infer", "serve",
-                    "build-release", "verify-release", "convert-release", "pack", "fetch-weights")),
+                    "bridge", "build-release", "verify-release", "convert-release", "pack", "fetch-weights")),
     ("Train", ("make-composites", "fetch-textures", "train-recognizer", "train-detector", "export")),
     ("Measure", ("evaluate", "calibrate", "check-refresh", "build-features", "pack-features", "build-spatial")),
     ("Data", ("validate-manifest", "fetch", "record-reachable", "assign-roles")),
