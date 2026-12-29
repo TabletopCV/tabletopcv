@@ -113,7 +113,7 @@ function createMemoryIdbFactory(): IDBFactory {
 }
 
 const dummyBank: PackBankEntry = {
-  modelProfile: "universal-v0.20",
+  modelProfile: "universal-v0.24",
   recognizerId: "universal-dinov2-s-spatial",
   dim: 4,
   url: "https://cdn.example.com/bank.bin",

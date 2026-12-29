@@ -45,6 +45,7 @@ export {
   PACK_LIMITS,
   PACK_SCHEMA_VERSION,
   UNIVERSAL_MODEL_PROFILE,
+  UNIVERSAL_MODEL_PROFILE_V020,
   validatePackHttpsUrl,
   validatePackLocalPath,
 } from "./pack.js";

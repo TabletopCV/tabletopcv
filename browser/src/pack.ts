@@ -18,7 +18,8 @@ import { parseCatalog, sha256HexWebCrypto } from "./release.js";
 import { parseSpatialIndex } from "./spatial/index.js";
 
 export const PACK_SCHEMA_VERSION = 1 as const;
-export const UNIVERSAL_MODEL_PROFILE = "universal-v0.20" as const;
+export const UNIVERSAL_MODEL_PROFILE = "universal-v0.24" as const;
+export const UNIVERSAL_MODEL_PROFILE_V020 = "universal-v0.20" as const;
 
 export const PACK_LIMITS = Object.freeze({
   manifestBytes: 256 * 1024,

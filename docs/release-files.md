@@ -3,16 +3,25 @@
 # Getting the released weights
 
 The default released weights are the universal zero-shot models of
-[v0.20.0](https://github.com/ryangswe/tabletopcv/releases/tag/v0.20.0), release
-`universal-v0.20.0` (game-agnostic: no game catalog or bank). Each file's address is
-`https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/` followed by its name:
+[v0.24.0](https://github.com/ryangswe/tabletopcv/releases/tag/v0.24.0), release
+`universal-v0.24.0` (game-agnostic: no game catalog or bank). Each file's address is
+`https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/` followed by its name:
 
 | File | What it is | SHA-256 |
 | --- | --- | --- |
-| `universal_dinov2_s_spatial.onnx` | Universal DINOv2-Small dual-output recognizer (`int8w`, 22.3 MB) | `bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06` |
-| `yolox_s_quad_v3_960x544-int8w.onnx` | 4-corner quad YOLOX-S detector (`int8w`, 960×544, 9.1 MB) | `ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03` |
-| `yolox_nano_quad_v3_640x384-fp16w.onnx` | 4-corner quad YOLOX-Nano detector (`fp16w`, 640×384, 1.9 MB) | `6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae` |
-| `SHA256SUMS` | The three model files' SHA-256, in the form `shasum -c` reads | `f0f937afb7d295690b57ae21661a232715373b8a2e11c46fd956e90cbefc461f` |
+| `universal_dinov2_s_spatial.onnx` | Universal DINOv2-Small dual-output recognizer (`v4b_soup50`, `int8w`, 22.3 MB) | `705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8` |
+| `yolox_s_quad_v3_960x544-int8w.onnx` | 4-corner quad YOLOX-S detector (`int8w`, 960x544, 9.1 MB) | `ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03` |
+| `yolox_nano_quad_v3_640x384-fp16w.onnx` | 4-corner quad YOLOX-Nano detector (`fp16w`, 640x384, 1.9 MB) | `6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae` |
+| `SHA256SUMS` | The three model files' SHA-256, in the form `shasum -c` reads | `00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1` |
+
+**Measured comparison (`v0.24.0` vs `v0.20.0`, spatial mode):**
+
+| Game / check | `v0.24.0` (`int8w`) | `v0.20.0` |
+| --- | --- | --- |
+| Riftbound (`n=307` crops) | 84.7% recall, 0.0% wrong (0/307), 21/120 back FP | 86.0% recall, 0.33% wrong (1/307), 41/120 back FP |
+| One Piece (`n=179` crops) | 85.5% recall, 0.0% wrong (0/179), 0/120 back FP | 86.0% recall, 0.0% wrong (0/179), 2/120 back FP |
+| Yu-Gi-Oh! (`n=222` crops, 14,639-card bank) | 79.3% recall, 0.90% wrong (2/222), 84.7% top-1 | 78.8% recall, 2.25% wrong (5/222), 82.0% top-1 |
+| `int8w` quantization fidelity (`n=102` real crops vs fp32) | 0.9998 mean embedding cosine (min 0.9995), 0.9997 patch cosine (22.3 MB vs 87.4 MB) | (prior baseline) |
 
 **One command.** `cardvision fetch-weights "$HOME/Downloads/cardvision-weights"` (or `tabletopcv fetch-weights ...`) does what the
 block below does. It prints what it fetches and from where before the first request, downloads
@@ -20,8 +29,8 @@ one file at a time, refuses to keep a file whose size or SHA-256 differs from th
 `cardvision/release_assets.py` (the table above) or from `SHA256SUMS`, skips a file that is
 already there with the right hash, and confirms all three ONNX files against `SHA256SUMS`. It
 leaves a file that differs alone unless you add `--overwrite`. `--list` prints the files, sizes
-and addresses without making a request; `--release v0.1.0` fetches the legacy Riftbound bundle
-below.
+and addresses without making a request; `--release v0.20.0` fetches the prior universal bundle
+below, and `--release v0.1.0` fetches the legacy Riftbound bundle.
 
 **Download and check them by hand.** This block does the same without `fetch-weights`. It puts
 the four files (~33.4 MB) in one folder outside the repository, `cardvision-weights` in your
@@ -34,9 +43,9 @@ this into the terminal, from the repository's root:
 export WEIGHTS="$HOME/Downloads/cardvision-weights"
 mkdir -p "$WEIGHTS"
 for name in universal_dinov2_s_spatial.onnx yolox_s_quad_v3_960x544-int8w.onnx yolox_nano_quad_v3_640x384-fp16w.onnx SHA256SUMS; do
-    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/$name"
+    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/$name"
 done
-(cd "$WEIGHTS" && echo "f0f937afb7d295690b57ae21661a232715373b8a2e11c46fd956e90cbefc461f  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
+(cd "$WEIGHTS" && echo "00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
 ```
 
 Every file should be reported `OK`. Anything else: delete the folder and download again.
@@ -48,6 +57,24 @@ to use the 1.9 MB `yolox_nano_quad_v3_640x384-fp16w.onnx` detector instead of `y
 
 Reading video needs OpenCV, which `requirements-lock.txt` installs. All released weights are
 published as ONNX only: no PyTorch checkpoint and no pickle.
+
+## Previous universal v0.20.0
+
+The prior universal zero-shot recognizer and quad detectors remain pinned as release assets of
+[v0.20.0](https://github.com/ryangswe/tabletopcv/releases/tag/v0.20.0), release
+`universal-v0.20.0`. Fetch them with `cardvision fetch-weights --release v0.20.0 "$WEIGHTS"`. Each
+file's address is `https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/` followed by
+its name:
+
+| File | What it is | SHA-256 |
+| --- | --- | --- |
+| `universal_dinov2_s_spatial.onnx` | Universal DINOv2-Small dual-output recognizer (`int8w`, 22.3 MB) | `bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06` |
+| `yolox_s_quad_v3_960x544-int8w.onnx` | 4-corner quad YOLOX-S detector (`int8w`, 960x544, 9.1 MB) | `ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03` |
+| `yolox_nano_quad_v3_640x384-fp16w.onnx` | 4-corner quad YOLOX-Nano detector (`fp16w`, 640x384, 1.9 MB) | `6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae` |
+| `SHA256SUMS` | The three model files' SHA-256, in the form `shasum -c` reads | `f0f937afb7d295690b57ae21661a232715373b8a2e11c46fd956e90cbefc461f` |
+
+Both detector files are identical between `v0.20.0` and `v0.24.0`; only
+`universal_dinov2_s_spatial.onnx` and `SHA256SUMS` changed.
 
 ## Legacy v0.1.0 (Riftbound-specific bundle)
 

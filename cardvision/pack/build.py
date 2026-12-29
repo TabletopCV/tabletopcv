@@ -18,6 +18,7 @@ from cardvision.pack.schema import (
     PACK_SCHEMA_VERSION,
     RESERVED_PACK_IDS,
     UNIVERSAL_MODEL_PROFILE,
+    UNIVERSAL_MODEL_PROFILE_V020,
     PackError,
     PackIssue,
     clamp_pack_accept,
@@ -127,8 +128,13 @@ def infer_model_profile(release_doc: Mapping[str, Any]) -> str:
     prep_id = prep.get("id") if isinstance(prep, Mapping) else prep
     dim = rec.get("dim")
     rec_sha = rec.get("sha256")
-    uni_rec_sha = next((a.sha256 for a in release_assets.ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME), None)
-    if rec_sha == uni_rec_sha or (prep_id == "dinov2_224" and dim in (256, 384)):
+    v024_rec_sha = next((a.sha256 for a in release_assets.ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME), None)
+    v020_rec_sha = next((a.sha256 for a in release_assets.V020_ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME), None)
+    if rec_sha and rec_sha == v024_rec_sha:
+        return UNIVERSAL_MODEL_PROFILE
+    if rec_sha and rec_sha == v020_rec_sha:
+        return UNIVERSAL_MODEL_PROFILE_V020
+    if prep_id == "dinov2_224" and dim in (256, 384):
         return UNIVERSAL_MODEL_PROFILE
     version = str(rec.get("version") or "custom").strip().lower()
     slug = re.sub(r"[^a-z0-9._-]+", "-", version).strip("._-")

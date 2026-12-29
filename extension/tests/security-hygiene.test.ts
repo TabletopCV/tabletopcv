@@ -4,7 +4,7 @@
 //   - H9: zero <img> in view.html (namesOnly, Twitch img-src CSP safe)
 //   - Zero <input type="file"> in popup.html (folder picker strictly in manager.html)
 //   - Manifest invariants (permissions: ["storage"] only, no unlimitedStorage/offscreen/127.0.0.1)
-//   - Pinned v0.20.0 weight hashes match cardvision/release_assets.py verbatim
+//   - Pinned v0.24.0 weight hashes match cardvision/release_assets.py verbatim
 //   - Built dist/ bundles keep onnxruntime-web strictly confined to worker.js
 
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -17,7 +17,7 @@ import { describe, expect, it } from "vitest";
 
 import { verifyModeAManifest } from "../scripts/build.mjs";
 import { buildStandinAssets } from "../scripts/build-toy-pack.mjs";
-import { WEIGHT_PINS } from "../scripts/fetch-weights.mjs";
+import { RELEASE_TAG, WEIGHT_PINS } from "../scripts/fetch-weights.mjs";
 import { PINNED_WEIGHTS, SUPPORTED_MODEL_PROFILE } from "../src/constants.js";
 
 const extRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -113,8 +113,11 @@ describe("manifest & weight pin invariants", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("v0.20.0 weight pins in constants.ts and fetch-weights.mjs match cardvision/release_assets.py verbatim", () => {
+  it("v0.24.0 weight pins in constants.ts and fetch-weights.mjs match cardvision/release_assets.py verbatim", () => {
     const py = readFileSync(join(repoRoot, "cardvision", "release_assets.py"), "utf-8");
+    const defaultAssets = py.split("V020_RELEASE_TAG", 1)[0]!;
+    expect(RELEASE_TAG).toBe("v0.24.0");
+    expect(defaultAssets).toContain('RELEASE_TAG = "v0.24.0"');
     const tsPins = [PINNED_WEIGHTS.recognizer, PINNED_WEIGHTS.detectorS, PINNED_WEIGHTS.detectorNano];
     expect(WEIGHT_PINS).toHaveLength(3);
     for (let i = 0; i < 3; i += 1) {
@@ -123,9 +126,9 @@ describe("manifest & weight pin invariants", () => {
       expect(b.name).toBe(a.name);
       expect(b.bytes).toBe(a.bytes);
       expect(b.sha256).toBe(a.sha256);
-      expect(py).toContain(a.name);
-      expect(py).toContain(String(a.bytes));
-      expect(py).toContain(a.sha256);
+      expect(defaultAssets).toContain(a.name);
+      expect(defaultAssets).toContain(String(a.bytes));
+      expect(defaultAssets).toContain(a.sha256);
     }
   });
 

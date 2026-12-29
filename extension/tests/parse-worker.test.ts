@@ -169,9 +169,9 @@ describe("parse-worker-core: shared Pack v1 parity fixtures (all valid + hostile
   const enc = new TextEncoder();
 
   for (const rawCase of doc.cases) {
-    // Skip cases that specifically require caller-supplied expectedPackId / reservedPackIds / non-v0.20 profile.
+    // Skip cases that specifically require caller-supplied expectedPackId / reservedPackIds / non-universal profile.
     if (rawCase.options?.expectedPackId || rawCase.options?.reservedPackIds) continue;
-    if (rawCase.expect === "valid" && rawCase.options?.modelProfile && rawCase.options.modelProfile !== "universal-v0.20") continue;
+    if (rawCase.expect === "valid" && rawCase.options?.modelProfile && rawCase.options.modelProfile !== "universal-v0.20" && rawCase.options.modelProfile !== "universal-v0.24") continue;
 
     it(`case: ${rawCase.id} (${rawCase.expect})`, async () => {
       const merged: RawCase = rawCase.base
@@ -223,12 +223,15 @@ describe("parse-worker-core: shared Pack v1 parity fixtures (all valid + hostile
         if (bankRef.spatialSha256 === "<AUTO_SPATIAL_SHA256>") bankRef.spatialSha256 = spatialSha;
         if (bankRef.spatialBytes === -1) bankRef.spatialBytes = spatialBytes.byteLength;
       }
-      if (rawCase.duplicateBank) banks.push(structuredClone(bankRef));
-
       // Mirror `hostile-wrong-model-profile` by replacing bank modelProfile when case asks for another profile.
+      // For fixture cases carrying the legacy universal-v0.20 profile, remap to universal-v0.24 BEFORE
+      // duplicating banks so hostile-duplicate-model-profile stays an exact duplicate and all parity cases run.
       if (rawCase.expect === "invalid" && rawCase.options?.modelProfile && rawCase.options.modelProfile !== "universal-v0.20") {
         bankRef.modelProfile = "other-profile-v99";
+      } else if (bankRef.modelProfile === "universal-v0.20") {
+        bankRef.modelProfile = "universal-v0.24";
       }
+      if (rawCase.duplicateBank) banks.push(structuredClone(bankRef));
 
       const expectedMode: "local" | "remote" =
         merged.expectedMode ?? (typeof catRef.url === "string" ? "remote" : "local");

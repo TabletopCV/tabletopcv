@@ -47,7 +47,7 @@ echo "$WORK"
 
 ## S3. The released weights, or the toy stand-ins
 
-**The released weights** are the universal zero-shot release assets of v0.20.0 (~33.4 MB, 4 files): [`docs/release-files.md`](../docs/release-files.md), "Getting the
+**The released weights** are the universal zero-shot release assets of v0.24.0 (~33.4 MB, 4 files): [`docs/release-files.md`](../docs/release-files.md), "Getting the
 released weights", lists each file with its address and SHA-256. For the person's game you need
 them. If the person has given you the files, put them in `$WEIGHTS`; otherwise tell the person
 what you are about to fetch (see "Stop and ask the person" in [AGENTS.md](../AGENTS.md#stop-and-ask-the-person)) and run:
@@ -65,12 +65,12 @@ Riftbound bundle). By hand, the block of
 
 ```
 for name in universal_dinov2_s_spatial.onnx yolox_s_quad_v3_960x544-int8w.onnx yolox_nano_quad_v3_640x384-fp16w.onnx SHA256SUMS; do
-    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/$name"
+    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/$name"
 done
-(cd "$WEIGHTS" && echo "f0f937afb7d295690b57ae21661a232715373b8a2e11c46fd956e90cbefc461f  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
+(cd "$WEIGHTS" && echo "00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
 ```
 
-- **Expect:** every file reported `OK`, and from `fetch-weights`, `weights v0.20.0: ok (3 model
+- **Expect:** every file reported `OK`, and from `fetch-weights`, `weights v0.24.0: ok (3 model
   file(s) verified against SHA256SUMS)`. (Not run when this file was checked: it needs the network.)
 - **If it fails:** a checksum that is not `OK`: delete `$WEIGHTS` and
   run the block once more. If it fails again, stop and show the person the output. Never skip

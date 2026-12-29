@@ -102,7 +102,7 @@ describe("encodeBankBinary", () => {
       ids,
       vectors: rawVecs,
       dim,
-      model: "univ-occ-v2-dinov2-s",
+      model: "univ-occ-v4b-soup50-dinov2-s",
       preprocessing: "dinov2_224",
       version: 3,
       game: "custom-tcg",
@@ -131,7 +131,7 @@ describe("encodeBankBinary", () => {
     expect(parsed!.ids).toEqual(ids);
     expect(parsed!.dim).toBe(dim);
     expect(parsed!.version).toBe(3);
-    expect(parsed!.model).toBe("univ-occ-v2-dinov2-s");
+    expect(parsed!.model).toBe("univ-occ-v4b-soup50-dinov2-s");
     expect(parsed!.preprocessing).toBe("dinov2_224");
     expect(parsed!.tau).toBe(0.58);
 
@@ -280,7 +280,7 @@ describe("buildBrowserPack", () => {
     expect(built.issues).toEqual([]);
 
     // Re-validate emitted bytes independently via Pack v1 validators.
-    const val = validatePackManifest(built.manifest, { expectedMode: "local", modelProfile: "universal-v0.20" });
+    const val = validatePackManifest(built.manifest, { expectedMode: "local", modelProfile: "universal-v0.24" });
     expect(val.ok).toBe(true);
     const catRes = await validatePackCatalog(built.catalogBytes, built.manifest.catalog);
     expect(catRes.issues).toEqual([]);

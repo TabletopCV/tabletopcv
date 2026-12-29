@@ -3,18 +3,20 @@
 its SHA-256. ``cardvision fetch-weights`` checks every download against this table, and a test
 holds it equal to the table in ``docs/release-files.md``.
 
-Default assets are the universal zero-shot v0.20.0 weights (``universal_dinov2_s_spatial.onnx``,
-4-corner quad YOLOX-S int8w, and 4-corner quad YOLOX-Nano fp16w). The legacy v0.1.0 Riftbound
-bundle (``201478a00d6ef6ba``) stays pinned under ``LEGACY_*`` for ``fetch-weights --release v0.1.0``.
+Default assets are the universal zero-shot v0.24.0 weights (``universal_dinov2_s_spatial.onnx``
+v4b_soup50, 4-corner quad YOLOX-S int8w, and 4-corner quad YOLOX-Nano fp16w). The prior
+universal v0.20.0 bundle stays pinned under ``V020_*`` for ``fetch-weights --release v0.20.0``,
+and the legacy v0.1.0 Riftbound bundle (``201478a00d6ef6ba``) stays pinned under ``LEGACY_*``
+for ``fetch-weights --release v0.1.0``.
 """
 
 from __future__ import annotations
 
 from typing import NamedTuple
 
-RELEASE_TAG = "v0.20.0"
-MODEL_RELEASE_ID = "universal-v0.20.0"
-BASE_URL = "https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/"
+RELEASE_TAG = "v0.24.0"
+MODEL_RELEASE_ID = "universal-v0.24.0"
+BASE_URL = "https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/"
 
 UNIVERSAL_RECOGNIZER_NAME = "universal_dinov2_s_spatial.onnx"
 UNIVERSAL_DETECTOR_NAME = "yolox_s_quad_v3_960x544-int8w.onnx"
@@ -31,6 +33,17 @@ class Asset(NamedTuple):
 # SHA256SUMS lists the ONNX weight files in the form ``shasum -c`` reads.
 SUMS_NAME = "SHA256SUMS"
 ASSETS: tuple[Asset, ...] = (
+    Asset(UNIVERSAL_RECOGNIZER_NAME, 22331558, "705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8"),
+    Asset(UNIVERSAL_DETECTOR_NAME, 9117668, "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03"),
+    Asset(UNIVERSAL_DETECTOR_NANO_NAME, 1927509, "6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae"),
+    Asset(SUMS_NAME, 303, "00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1"),
+)
+
+# Previous universal zero-shot v0.20.0 bundle (kept pinned for ``--release v0.20.0``).
+V020_RELEASE_TAG = "v0.20.0"
+V020_MODEL_RELEASE_ID = "universal-v0.20.0"
+V020_BASE_URL = "https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/"
+V020_ASSETS: tuple[Asset, ...] = (
     Asset(UNIVERSAL_RECOGNIZER_NAME, 22331558, "bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06"),
     Asset(UNIVERSAL_DETECTOR_NAME, 9117668, "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03"),
     Asset(UNIVERSAL_DETECTOR_NANO_NAME, 1927509, "6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae"),

@@ -3,7 +3,7 @@
 //
 // Usage:
 //   node scripts/build.mjs --standin                     # offline dev/CI build (no 33 MB weight download)
-//   node scripts/build.mjs --weights-dir DIR             # full build with real pinned v0.20.0 weights
+//   node scripts/build.mjs --weights-dir DIR             # full build with real pinned v0.24.0 weights
 //   node scripts/build.mjs --store [--weights-dir DIR]   # strict store build (refuses --standin)
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -64,7 +64,7 @@ export async function runBuild(opts = {}) {
   const store = opts.store === true;
   const standin = opts.standin === true;
   if (store && standin) {
-    throw new Error("--store refuses --standin: store builds must bundle verified pinned v0.20.0 ONNX weights");
+    throw new Error("--store refuses --standin: store builds must bundle verified pinned v0.24.0 ONNX weights");
   }
   const outDir = resolve(opts.out ?? join(extRoot, "dist"));
   const weightsDir = resolve(opts.weightsDir ?? join(extRoot, "dist-cache", "weights"));

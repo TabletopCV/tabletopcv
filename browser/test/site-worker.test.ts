@@ -802,7 +802,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     const studioWorkerTs = readFileSync(join(siteRoot, "studio", "studio-worker.ts"), "utf-8");
     expect(studioWorkerTs).toContain("configureOrt");
-    expect(studioWorkerTs).toContain("universal-v0.24");
+    expect(studioWorkerTs).toContain("UNIVERSAL_MODEL_PROFILE");
     expect(studioWorkerTs).toContain("LazyRangeSpatialIndex");
     expect(studioWorkerTs).toContain("allowlistMode: \"boost\"");
     expect(studioWorkerTs).toContain("board-graph.js");

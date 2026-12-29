@@ -18,6 +18,7 @@
 
 export {
   analyzeFrame,
+  createModelSessionCache,
   type LoadedRelease,
   type LoadOptions,
   type LoadProgress,
@@ -25,13 +26,14 @@ export {
   loadRelease,
   loadSpatial,
   type ModelLoadTimings,
+  type ModelSessionCache,
   recognizeImage,
   type RecognizeImageOptions,
   type RecognizeImageSource,
   ReleaseError,
   type SpatialLoadOptions,
 } from "./load.js";
-export type { SessionSetup } from "./ort.js";
+export { configureOrt, type SessionSetup } from "./ort.js";
 export { type ClientBox, createSession, type Session, type SessionOptions, type SessionStatus, type Shown } from "./session.js";
 export {
   type AmbientMode,
@@ -83,6 +85,7 @@ export {
   resolvePackCardArtUrl,
   selectPackBank,
   UNIVERSAL_MODEL_PROFILE,
+  UNIVERSAL_MODEL_PROFILE_V020,
   validatePackArtTemplate,
   validatePackBankBytes,
   validatePackCatalog,
@@ -165,7 +168,7 @@ export {
   type ZonePrior,
 } from "./board-graph.js";
 export { type AABB, type Candidate, iou, nonMaxSuppression, type Point, type Quad, type Rect } from "./boxes.js";
-export { type EmbeddingBank, parseBank } from "./bank.js";
+export { type EmbeddingBank, parseBank, parseBankBinary } from "./bank.js";
 export {
   buildBrowserPack,
   type BrowserPackItem,
@@ -298,7 +301,7 @@ export {
   type Verdict,
 } from "./layout-state.js";
 export { MismatchMonitor, MONITOR_DEFAULTS } from "./mismatch-monitor.js";
-export { type IdentityDisplay, type IdentityGroups, IdentityMap, type IdentityRule, parseIdentityGroups } from "./identity.js";
+export { groupsByKey, type IdentityDisplay, type IdentityGroups, IdentityMap, type IdentityRule, parseIdentityGroups } from "./identity.js";
 export type { FrameEnvelope, FrameResult, ReleaseProgress, ReleaseStatus, TiltedStatus, WorkerReply, WorkerRequest } from "./messages.js";
 export { boxAverageRgb, PREPROCESSING, type PreprocessingContract, rotateTensor90, toContractTensor } from "./preprocess.js";
 export { EXECUTION_PROVIDERS, type ExecutionProvider } from "./providers.js";
@@ -338,7 +341,16 @@ export {
   type ScoredMatch,
   type TopKCandidate,
 } from "./recognizer.js";
-export { type CatalogCard, loadReleaseData, parseRelease, type ReleaseData, type VisionRelease } from "./release.js";
+export {
+  type CatalogCard,
+  externalIdsError,
+  loadReleaseData,
+  parseCatalog,
+  parseRelease,
+  type ReleaseData,
+  sha256HexWebCrypto,
+  type VisionRelease,
+} from "./release.js";
 export { resizeBilinearRgb } from "./resize.js";
 export { TemporalGate } from "./temporal-gate.js";
 export { poolEmbeddings, Tracker } from "./tracker.js";

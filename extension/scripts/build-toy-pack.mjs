@@ -4,8 +4,8 @@
 //
 // Two modes:
 //   - real weights (`--weights-dir DIR`, default in `--store` builds): copies and verifies the
-//     three pinned v0.20.0 universal ONNX models, inspects their exact tensor names & shapes,
-//     and runs Python `tests/toy_game.py` + `cardvision` to produce a genuine v0.20.0 Toy Game
+//     three pinned v0.24.0 universal ONNX models, inspects their exact tensor names & shapes,
+//     and runs Python `tests/toy_game.py` + `cardvision` to produce a genuine v0.24.0 Toy Game
 //     pack (`tabletopcv-pack.json`, `catalog.json`, `bank.bin`, optional `spatial.bin`).
 //   - stand-in mode (`--standin`, offline CI/dev): generates tiny deterministic valid synthetic
 //     Toy Game Pack v1 (`catalog.json`, `bank.bin`, `tabletopcv-pack.json`) plus placeholder
@@ -157,7 +157,7 @@ export function buildStandinAssets(distDir) {
     },
     banks: [
       {
-        modelProfile: "universal-v0.20",
+        modelProfile: "universal-v0.24",
         recognizerId,
         dim,
         path: "bank.bin",
@@ -181,7 +181,7 @@ export function buildStandinAssets(distDir) {
   const modelsMeta = {
     schemaVersion: 1,
     standin: true,
-    modelProfile: "universal-v0.20",
+    modelProfile: "universal-v0.24",
     ortWeb: "1.29.0",
     recognizer: {
       path: "weights/universal_dinov2_s_spatial.onnx",
@@ -229,11 +229,11 @@ export function buildStandinAssets(distDir) {
   return { standin: true, toyCards: TOY_CARDS.length };
 }
 
-/** Copy verified pinned v0.20.0 weights, inspect ONNX metadata, and build a genuine Toy Game pack. */
+/** Copy verified pinned v0.24.0 weights, inspect ONNX metadata, and build a genuine Toy Game pack. */
 export function buildRealWeightsAndToyPack(distDir, weightsDir) {
   const errors = verifyPinnedWeightsDir(weightsDir);
   if (errors.length > 0) {
-    throw new Error(`Pinned v0.20.0 weights check failed:\n  - ${errors.join("\n  - ")}\nRun 'npm run fetch-weights' first.`);
+    throw new Error(`Pinned v0.24.0 weights check failed:\n  - ${errors.join("\n  - ")}\nRun 'npm run fetch-weights' first.`);
   }
   const python = findPython();
   if (!python) {
@@ -249,7 +249,7 @@ export function buildRealWeightsAndToyPack(distDir, weightsDir) {
     copyFileSync(join(weightsDir, pin.name), join(weightsOut, pin.name));
   }
 
-  // Inspect exact tensor contracts & build the genuine v0.20.0 Toy Game pack in a temp dir outside git.
+  // Inspect exact tensor contracts & build the genuine v0.24.0 Toy Game pack in a temp dir outside git.
   const work = mkdtempSync(join(tmpdir(), "tabletopcv-ext-toy-"));
   try {
     const pyScript = `
@@ -345,7 +345,7 @@ rel_doc = json.loads((conv_rel / "release.json").read_text(encoding="utf-8"))
 meta = {
     "schemaVersion": 1,
     "standin": False,
-    "modelProfile": "universal-v0.20",
+    "modelProfile": "universal-v0.24",
     "ortWeb": rel_doc["runtime"]["ortWeb"],
     "recognizer": {
         "path": f"weights/{rec_path.name}",

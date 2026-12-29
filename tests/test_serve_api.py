@@ -669,4 +669,38 @@ def test_serve_minor_hardenings_cors_image_format_bounds_and_ambiguous_bank(caps
             256,
         )
 
+    # 5. Multi-bank packs select the exact universal profile matching the loaded recognizer hash;
+    #    cross-profile pinned universal mismatches fail loudly instead of silently mixing spaces.
+    from cardvision import release_assets
+    from cardvision.serve.loader import _preferred_profile_for_recognizer
+
+    v024_sha = next(a.sha256 for a in release_assets.ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME)
+    v020_sha = next(a.sha256 for a in release_assets.V020_ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME)
+    dual_manifest = {
+        "packId": "dual",
+        "banks": [
+            {"modelProfile": "universal-v0.20", "dim": 256},
+            {"modelProfile": "universal-v0.24", "dim": 256},
+        ],
+    }
+    assert _preferred_profile_for_recognizer(v024_sha) == "universal-v0.24"
+    assert _preferred_profile_for_recognizer(v020_sha) == "universal-v0.20"
+    assert _preferred_profile_for_recognizer("0" * 64) is None
+    assert _select_bank_for_session(dual_manifest, 256, preferred_profile=_preferred_profile_for_recognizer(v024_sha))["modelProfile"] == "universal-v0.24"
+    assert _select_bank_for_session(dual_manifest, 256, preferred_profile=_preferred_profile_for_recognizer(v020_sha))["modelProfile"] == "universal-v0.20"
+
+    single_v020 = {"packId": "single-v020", "banks": [{"modelProfile": "universal-v0.20", "dim": 256}]}
+    single_v024 = {"packId": "single-v024", "banks": [{"modelProfile": "universal-v0.24", "dim": 256}]}
+    single_custom = {"packId": "single-custom", "banks": [{"modelProfile": "custom-rec-v1", "dim": 256}]}
+
+    with pytest.raises(ServeLoadError, match=r"fetch-weights --release v0\.20\.0"):
+        _select_bank_for_session(single_v020, 256, preferred_profile=_preferred_profile_for_recognizer(v024_sha))
+    with pytest.raises(ServeLoadError, match=r"fetch-weights --release v0\.24\.0"):
+        _select_bank_for_session(single_v024, 256, preferred_profile=_preferred_profile_for_recognizer(v020_sha))
+
+    # Unknown/custom recognizer falls back to a single matching-dim bank; pinned recognizer also accepts a custom bank.
+    assert _select_bank_for_session(single_v020, 256, preferred_profile=_preferred_profile_for_recognizer("0" * 64))["modelProfile"] == "universal-v0.20"
+    assert _select_bank_for_session(single_custom, 256, preferred_profile=_preferred_profile_for_recognizer("0" * 64))["modelProfile"] == "custom-rec-v1"
+    assert _select_bank_for_session(single_custom, 256, preferred_profile=_preferred_profile_for_recognizer(v024_sha))["modelProfile"] == "custom-rec-v1"
+
 

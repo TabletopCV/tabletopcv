@@ -200,9 +200,9 @@ def _write(final: Path, data: bytes) -> None:
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("dir", metavar="DIR",
                         help="the folder to put the released weights in (created if missing); not inside the repository")
-    parser.add_argument("--release", choices=("universal", "v0.1.0"), default="universal",
-                        help="which release bundle to fetch: universal (default, v0.20.0 universal DINOv2-S + quad YOLOX) "
-                             "or v0.1.0 (legacy Riftbound-specific bundle)")
+    parser.add_argument("--release", choices=("universal", "v0.24.0", "v0.20.0", "v0.1.0"), default="universal",
+                        help="which release bundle to fetch: universal (default, v0.24.0 universal DINOv2-S + quad YOLOX), "
+                             "v0.24.0, v0.20.0 (previous universal bundle), or v0.1.0 (legacy Riftbound-specific bundle)")
     parser.add_argument("--list", action="store_true",
                         help="print the files, their sizes and addresses, and stop: no request is made")
     parser.add_argument("--overwrite", action="store_true",
@@ -233,6 +233,8 @@ def dir_problem(raw: str | Path) -> list[str] | None:
 def _bundle_for(release: str) -> tuple[tuple[release_assets.Asset, ...], str, str]:
     if release == "v0.1.0":
         return release_assets.LEGACY_ASSETS, release_assets.LEGACY_BASE_URL, release_assets.LEGACY_RELEASE_TAG
+    if release == "v0.20.0":
+        return release_assets.V020_ASSETS, release_assets.V020_BASE_URL, release_assets.V020_RELEASE_TAG
     return release_assets.ASSETS, release_assets.BASE_URL, release_assets.RELEASE_TAG
 
 
