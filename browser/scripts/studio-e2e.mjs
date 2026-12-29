@@ -605,27 +605,47 @@ async function run() {
     };
 
     if (hasMediaManifest) {
-      // Wait for automatic sample still load & detected list.
+      // Wait for automatic sample load (recorded clip replay or sample photo) & detected cards.
       await waitFor(
         () => evalJs(`!document.getElementById("analyze-media-wrap").hidden && Number(document.getElementById("detected-count").textContent) > 0`),
-        "sample still and detected cards",
+        "sample media and detected cards",
         15_000,
       );
 
-      // Probe first card center from manifest and hover over it via real mouse events.
+      // Probe first card center (from recorded replay frame or sample still manifest) and hover it.
       const hoverTarget = await evalJs(`(async () => {
         const manifest = await (await fetch("/media/manifest.json")).json();
         const game = manifest.games.find((g) => g.id === "riftbound") || manifest.games[0];
-        const card = game.cards[0];
         const rect = document.getElementById("analyze-canvas").getBoundingClientRect();
-        const cx = card.quad.reduce((s, p) => s + p[0], 0) / 4;
-        const cy = card.quad.reduce((s, p) => s + p[1], 0) / 4;
+        let quad = game.cards[0].quad;
+        if (game.sampleReplay) {
+          const replay = await (await fetch(game.sampleReplay)).json();
+          if (replay?.frames?.[0]?.boxes?.[0]?.q) quad = replay.frames[0].boxes[0].q;
+        }
+        const cx = quad.reduce((s, p) => s + p[0], 0) / 4;
+        const cy = quad.reduce((s, p) => s + p[1], 0) / 4;
         return {
           x: rect.left + cx * rect.width,
           y: rect.top + cy * rect.height,
           hasSampleClip: Boolean(game.sampleClip),
+          hasSampleReplay: Boolean(game.sampleReplay),
         };
       })()`);
+
+      // For recorded replay, verify 0-MB Timeline & exports are already live on arrival without spawning a worker.
+      if (hoverTarget.hasSampleReplay) {
+        const arrivalState = await evalJs(`({
+          chip: document.getElementById("stage-chip-text").textContent || "",
+          timelineRows: document.querySelectorAll("#timeline-list > li").length,
+          copyDisabled: document.getElementById("btn-copy-primary").disabled,
+          transportHidden: document.getElementById("stage-transport").hidden,
+        })`);
+        assert(arrivalState.chip.includes("Recorded sample"), `Expected recorded sample chip, got: ${arrivalState.chip}`);
+        assert(arrivalState.timelineRows > 0, "Recorded sample should populate timeline on arrival");
+        assert(arrivalState.copyDisabled === false, "Primary copy button should be live on recorded sample arrival");
+        assert(arrivalState.transportHidden === false, "Custom transport bar should be visible for recorded sample clip");
+        assert(attachedWorkers.length === 0, "Recorded sample arrival must not eagerly spawn a worker or download models");
+      }
 
       await moveMouse(hoverTarget.x, hoverTarget.y);
       await waitFor(
@@ -653,8 +673,11 @@ async function run() {
       sampleVerified = true;
 
       if (hoverTarget.hasSampleClip) {
-        // Click Play sample clip and test worker inference + native video controls + responsiveness.
-        await evalJs(`document.getElementById("btn-play-sample-clip").click()`);
+        // Trigger live browser inference via the Run live link (or already live if no recorded replay).
+        const runLiveVisible = await evalJs(`!document.getElementById("btn-run-live").hidden`);
+        if (runLiveVisible) {
+          await evalJs(`document.getElementById("btn-run-live").click()`);
+        }
         await waitFor(
           () => evalJs(`!document.getElementById("analyze-video").hidden && document.getElementById("analyze-video").readyState >= 1`),
           "sample clip video metadata loaded",
@@ -662,20 +685,22 @@ async function run() {
         );
 
         if (weights && mockPack) {
-          // Wait for worker to spawn and start/finish engine initialization.
           await waitFor(() => attachedWorkers.length > 0, "studio-worker spawned", 15_000);
           await waitFor(
             async () => {
-              const t = await evalJs(`document.getElementById("analyze-status-text").textContent || ""`);
-              workerStatus = t;
-              return t.includes("ready (") || t.includes("Could not load") || t.includes("failed") || t.includes("error");
+              const info = await evalJs(`({
+                chip: document.getElementById("stage-chip-text").textContent || "",
+                loadingHidden: document.getElementById("stage-loading").hidden,
+                err: document.getElementById("analyze-error").textContent || "",
+              })`);
+              workerStatus = info.chip;
+              return (info.loadingHidden && info.chip.startsWith("Live")) || info.err.length > 0;
             },
             "worker engine ready",
             60_000,
             200,
           );
-          workerStatus = await evalJs(`document.getElementById("analyze-status-text").textContent`);
-          assert(workerStatus.includes("ready ("), `Expected worker ready status, got: ${workerStatus}`);
+          assert(workerStatus.startsWith("Live"), `Expected Live stage chip, got: ${workerStatus}`);
         } else {
           await evalJs(`document.getElementById("analyze-video").play().catch(() => {})`);
         }
@@ -690,6 +715,48 @@ async function run() {
           15_000,
           100,
         );
+
+        // Under real weights, wait for live inference to complete at least one frame with real
+        // detector boxes, and verify pointer exit from the live video stage resets cursor & pill.
+        if (weights && mockPack) {
+          await waitFor(
+            () => evalJs(`(() => {
+              const err = document.getElementById("analyze-error").textContent || "";
+              if (err.length > 0) return true;
+              const stage = document.getElementById("analyze-stage");
+              const frames = Number(stage.dataset.liveFrames || "0");
+              const boxes = Number(stage.dataset.liveBoxes || "0");
+              return frames >= 1 && boxes > 0;
+            })()`),
+            "real-weights live frame inference result",
+            30_000,
+            200,
+          );
+          const liveState = await evalJs(`({
+            err: document.getElementById("analyze-error").textContent || "",
+            frames: Number(document.getElementById("analyze-stage").dataset.liveFrames || "0"),
+            boxes: Number(document.getElementById("analyze-stage").dataset.liveBoxes || "0"),
+          })`);
+          assert(liveState.err === "", `Unexpected analyze error during live playback: ${liveState.err}`);
+          assert(liveState.frames >= 1 && liveState.boxes > 0, `Expected real live frame detections, got ${JSON.stringify(liveState)}`);
+
+          const liveStagePt = await evalJs(`(() => {
+            const r = document.getElementById("analyze-media-wrap").getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          })()`);
+          await moveMouse(liveStagePt.x, liveStagePt.y);
+          await new Promise((r) => setTimeout(r, 80));
+          await moveMouse(headerPoint.x, headerPoint.y);
+          await waitFor(
+            () => evalJs(`
+              document.getElementById("analyze-hover-pill").hidden &&
+              getComputedStyle(document.getElementById("analyze-media-wrap")).cursor === "auto" &&
+              getComputedStyle(document.body).cursor === "auto"
+            `),
+            "cursor reset after pointer leaves live video stage",
+            5_000,
+          );
+        }
 
         // Run a 3s main-thread event-loop lag probe while clip plays and worker runs inference.
         maxStallMs = await evalJs(`new Promise((resolve) => {
@@ -708,86 +775,67 @@ async function run() {
           setTimeout(step, intervalMs);
         })`);
         assert(maxStallMs < 250, `Main thread stalled ${maxStallMs}ms (>= 250ms limit) during video/worker playback`);
-        if (weights && mockPack) {
-          await waitFor(
-            async () => {
-              const info = await evalJs(`({
-                status: document.getElementById("analyze-status-text").textContent || "",
-                err: document.getElementById("analyze-error").textContent || "",
-              })`);
-              workerStatus = info.status;
-              return info.status.includes("ms/frame") || info.err.length > 0 || info.status.includes("interrupted");
-            },
-            "worker frame inference completion (ms/frame)",
-            30_000,
-            250,
-          );
-          assert(workerStatus.includes("ms/frame"), `Expected ms/frame worker status, got: ${workerStatus}`);
-        }
 
-        // Verify native video controls strip is 100% unobstructed.
+        // Verify custom transport controls sit cleanly below the video (unobstructed).
         const controlsProbe = await evalJs(`(() => {
+          const s = document.getElementById("stage-scrubber");
           const v = document.getElementById("analyze-video");
-          v.scrollIntoView({ block: "center" });
-          const rect = v.getBoundingClientRect();
-          const cx = rect.left + rect.width / 2;
-          const cy = rect.bottom - 20;
-          const hit = document.elementFromPoint(cx, cy);
+          const sr = s.getBoundingClientRect();
+          const vr = v.getBoundingClientRect();
+          const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
           return {
             hitId: hit ? hit.id : null,
-            cx,
-            cy,
-            bodyCursor: getComputedStyle(document.body).cursor,
-            wrapCursor: getComputedStyle(document.getElementById("analyze-media-wrap")).cursor,
+            belowVideo: sr.top >= vr.bottom - 2,
+            hasNativeControls: v.controls,
           };
         })()`);
         videoControlsElementId = controlsProbe.hitId;
-        assert(
-          controlsProbe.hitId === "analyze-video",
-          `Bottom native controls point must hit #analyze-video, got #${controlsProbe.hitId}`,
-        );
+        assert(controlsProbe.hitId === "stage-scrubber", `Scrubber hit must reach #stage-scrubber, got #${controlsProbe.hitId}`);
+        assert(controlsProbe.belowVideo === true, "Custom transport scrubber must sit below the video frame");
+        assert(controlsProbe.hasNativeControls === false, "Video should use Studio custom transport instead of overlapping native controls");
 
-        // Move mouse into video controls band, then off to header, asserting clean cursors.
-        await moveMouse(controlsProbe.cx, controlsProbe.cy);
-        const postMove = await evalJs(`(() => ({
-          bodyCursor: getComputedStyle(document.body).cursor,
-          wrapCursor: getComputedStyle(document.getElementById("analyze-media-wrap")).cursor,
-          pillHidden: document.getElementById("analyze-hover-pill").hidden,
-        }))()`);
-        assert(postMove.pillHidden === true, "Hover pill must stay hidden inside native video controls band");
-        assert(postMove.bodyCursor === "auto", `body cursor must be auto, got ${postMove.bodyCursor}`);
-        assert(postMove.wrapCursor === "auto", `media wrap cursor must be auto in controls band, got ${postMove.wrapCursor}`);
-
-        await moveMouse(headerPoint.x, headerPoint.y);
-        const headerCursors = await evalJs(`(() => ({
-          bodyCursor: getComputedStyle(document.body).cursor,
-          wrapCursor: getComputedStyle(document.getElementById("analyze-media-wrap")).cursor,
-          pillHidden: document.getElementById("analyze-hover-pill").hidden,
-        }))()`);
-        assert(headerCursors.bodyCursor === "auto", `body cursor must be auto on header, got ${headerCursors.bodyCursor}`);
-        assert(headerCursors.wrapCursor === "auto", `media wrap cursor must be auto on header, got ${headerCursors.wrapCursor}`);
-        assert(headerCursors.pillHidden === true, "Hover pill must be hidden on header");
-
-        // Click Clear and verify clean stop + cursor reset.
-        const clearBtnPos = await evalJs(`(() => {
-          const b = document.getElementById("btn-analyze-clear");
-          b.scrollIntoView({ block: "center" });
-          const r = b.getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        })()`);
-        await clickMouse(clearBtnPos.x, clearBtnPos.y);
+        // Switch source to Your clip or photo and verify clean stop + empty dropzone + "What you get" rail.
+        await evalJs(`document.getElementById("src-upload").click()`);
         await waitFor(
-          () => evalJs(`!document.getElementById("analyze-drop").hidden && document.getElementById("analyze-video").paused`),
-          "dropzone restored after Clear",
+          () => evalJs(`!document.getElementById("stage-empty-drop").hidden && !document.getElementById("what-you-get-panel").hidden && document.getElementById("analyze-video").paused`),
+          "empty dropzone and What you get restored",
           5_000,
         );
         const postClearCursor = await evalJs(`getComputedStyle(document.getElementById("analyze-media-wrap")).cursor`);
-        assert(postClearCursor === "auto", `media wrap cursor after Clear must be auto, got ${postClearCursor}`);
+        assert(postClearCursor === "auto", `media wrap cursor after switch must be auto, got ${postClearCursor}`);
         videoVerified = true;
       }
     }
 
-    // Smoke-test Decklist boost <details> and Build tab switch.
+    // Smoke-test MTG honest empty state (no sample button, fallback link visible, What you get shown).
+    const mtgCheck = await evalJs(`(() => {
+      const sel = document.getElementById("analyze-game");
+      sel.value = "mtg";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      return {
+        sampleHidden: document.getElementById("src-sample").hidden,
+        dropVisible: !document.getElementById("stage-empty-drop").hidden,
+        wygVisible: !document.getElementById("what-you-get-panel").hidden,
+        subText: document.getElementById("drop-sub").textContent || "",
+      };
+    })()`);
+    assert(mtgCheck.sampleHidden === true, "MTG must hide the Sample match segment");
+    assert(mtgCheck.dropVisible === true && mtgCheck.wygVisible === true, "MTG must show empty drop + What you get");
+    assert(mtgCheck.subText.includes("no sample match"), `MTG copy must honestly state no sample: ${mtgCheck.subText}`);
+
+    // Smoke-test Own game pack folder state.
+    const ownCheck = await evalJs(`(() => {
+      const sel = document.getElementById("analyze-game");
+      sel.value = "open-local-folder";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      return {
+        packVisible: !document.getElementById("stage-empty-pack").hidden,
+        segDisabled: document.getElementById("source-segment").dataset.disabled,
+      };
+    })()`);
+    assert(ownCheck.packVisible === true && ownCheck.segDisabled === "true", "Own pack folder state should show pack overlay and disable source segment");
+
+    // Smoke-test Decklist boost <details> inside Decklist tab and Build view switch.
     const boostResult = await evalJs(`(() => {
       const details = document.getElementById("decklist-boost-details");
       details.open = true;
@@ -802,18 +850,17 @@ async function run() {
     assert(boostResult.appliedText.length > 0, "Decklist boost apply should update status text");
     assert(boostResult.clearedHidden === true, "Decklist boost clear should hide status text");
 
-    await evalJs(`document.getElementById("studio-tab-build").click()`);
-    const onBuild = await evalJs(`!document.getElementById("panel-build").hidden && document.getElementById("panel-analyze").hidden`);
-    assert(onBuild === true, "Switching to Build tab should show #panel-build and hide #panel-analyze");
+    await evalJs(`document.getElementById("btn-open-build").click()`);
+    const onBuild = await evalJs(`!document.getElementById("panel-build").hidden && document.getElementById("panel-analyze").hidden && document.getElementById("studio-title").textContent.includes("Build a game pack")`);
+    assert(onBuild === true, "Opening Build view should show #panel-build and update heading");
 
-    await evalJs(`document.getElementById("studio-tab-analyze").click()`);
+    await evalJs(`document.getElementById("btn-back-analyze").click()`);
     const onAnalyze = await evalJs(`!document.getElementById("panel-analyze").hidden && document.getElementById("panel-build").hidden`);
-    assert(onAnalyze === true, "Switching back to Analyze tab should show #panel-analyze");
+    assert(onAnalyze === true, "Returning from Build view should show #panel-analyze");
 
     // Deterministic regression checks in a fresh tab with a controlled Worker stub:
     // 1) Stale hover pill & cursor reset when a live video frame removes the hovered card.
-    // 2) Clicking/double-clicking a recognized card quad on a playing video keeps playback running
-    //    and does not toggle fullscreen, while clicking empty video space still pauses natively.
+    // 2) Clicking a recognized card quad on a playing video keeps playback running.
     // 3) Worker error/messageerror terminates/nulls the worker, registers messageerror, stops the
     //    adaptive loop, and the next user action cleanly spawns a replacement worker.
     if (hasMediaManifest) {
@@ -862,7 +909,7 @@ async function run() {
                   } }), 10);
                 } else if (msg.type === "pushFrame") {
                   const boxes = window.__regCardVisible
-                    ? [{ quad: [[100, 100], [500, 100], [500, 500], [100, 500]], state: "lock", cardId: "CARD-1", name: "Card One", confidenceLabel: "99%", metaLine: "CARD-1 · 99%", tiltDeg: 0 }]
+                    ? [{ quad: [[100, 100], [500, 100], [500, 500], [100, 500]], state: "lock", cardId: "CARD-1", name: "Card One", confidenceLabel: "99%", confidencePct: 99, metaLine: "CARD-1 · Match 99%", tiltDeg: 0 }]
                     : [];
                   setTimeout(() => this.emit("message", { data: {
                     type: "frameResult",
@@ -889,11 +936,11 @@ async function run() {
 
       await cdp.send("Page.navigate", { url: `${origin}/studio/` }, regSid);
       await waitFor(
-        () => regEval(`!!document.getElementById("btn-play-sample-clip") && !document.getElementById("btn-play-sample-clip").hidden`),
-        "regression tab sample clip button",
+        () => regEval(`!!document.getElementById("btn-run-live") && !document.getElementById("btn-run-live").hidden`),
+        "regression tab Run live link",
         10_000,
       );
-      await regEval(`document.getElementById("btn-play-sample-clip").click()`);
+      await regEval(`document.getElementById("btn-run-live").click()`);
       await waitFor(
         () => regEval(`!document.getElementById("analyze-video").paused && Number(document.getElementById("detected-count").textContent) === 1`),
         "regression tab playing video with detected card",
@@ -905,8 +952,6 @@ async function run() {
         return {
           x: r.left + r.width * (300 / 1280),
           y: r.top + r.height * (300 / 720),
-          emptyX: r.left + r.width * (1000 / 1280),
-          emptyY: r.top + r.height * (200 / 720),
         };
       })()`);
 
@@ -924,27 +969,20 @@ async function run() {
         5_000,
       );
 
-      // Regression 2: Restore card quad, click + double-click card keeps video playing and not fullscreen; empty space pauses natively.
+      // Regression 2: Restore card quad, click selects card and keeps video playing.
       await regEval(`window.__regCardVisible = true`);
       await waitFor(() => regEval(`Number(document.getElementById("detected-count").textContent) === 1`), "card restored for click check", 5_000);
       await regClick(cardPt.x, cardPt.y, 1);
       await new Promise((r) => setTimeout(r, 150));
-      const afterCardClick = await regEval(`({ paused: document.getElementById("analyze-video").paused, fullscreen: !!document.fullscreenElement })`);
+      const afterCardClick = await regEval(`({ paused: document.getElementById("analyze-video").paused, selectedName: document.getElementById("selected-card-name").textContent })`);
       assert(afterCardClick.paused === false, "Clicking a recognized card quad must NOT pause a playing video");
-      assert(afterCardClick.fullscreen === false, "Clicking a card quad must not enter fullscreen");
+      assert(afterCardClick.selectedName === "Card One", `Expected Card One selected, got ${afterCardClick.selectedName}`);
 
-      await regClick(cardPt.x, cardPt.y, 2);
-      await new Promise((r) => setTimeout(r, 150));
-      const afterCardDblClick = await regEval(`({ paused: document.getElementById("analyze-video").paused, fullscreen: !!document.fullscreenElement })`);
-      assert(afterCardDblClick.paused === false, "Double-clicking a recognized card quad must NOT pause a playing video");
-      assert(afterCardDblClick.fullscreen === false, "Double-clicking a recognized card quad must NOT enter fullscreen");
-
-      await regClick(cardPt.emptyX, cardPt.emptyY, 1);
-      await waitFor(() => regEval(`document.getElementById("analyze-video").paused`), "empty video click pauses video natively", 5_000);
-
-      // Resume video so we also verify crash stops the active adaptive loop.
-      await regEval(`document.getElementById("analyze-video").play()`);
-      await waitFor(() => regEval(`!document.getElementById("analyze-video").paused`), "video resumed before crash test", 5_000);
+      // Pause/play via custom transport button works cleanly.
+      await regEval(`document.getElementById("btn-play-pause").click()`);
+      await waitFor(() => regEval(`document.getElementById("analyze-video").paused`), "custom play/pause button pauses video", 5_000);
+      await regEval(`document.getElementById("btn-play-pause").click()`);
+      await waitFor(() => regEval(`!document.getElementById("analyze-video").paused`), "custom play/pause button resumes video", 5_000);
 
       // Regression 1: Crash worker, verify terminate + messageerror listener + stopped loop + fresh worker on retry.
       const crashCheck = await regEval(`(() => {
@@ -955,7 +993,7 @@ async function run() {
           hasMessageError,
           terminated: w.terminated,
           postsAtCrash: w.posts.length,
-          status: document.getElementById("analyze-status-text").textContent,
+          chip: document.getElementById("stage-chip-text").textContent,
         };
       })()`);
       assert(crashCheck.hasMessageError === true, "Studio worker must register a messageerror listener");
@@ -964,12 +1002,154 @@ async function run() {
       const postsAfterCrash = await regEval(`window.__regWorkers[0].posts.length`);
       assert(postsAfterCrash === crashCheck.postsAtCrash, `Dead worker must stop receiving loop posts (${crashCheck.postsAtCrash} -> ${postsAfterCrash})`);
 
-      await regEval(`document.getElementById("btn-play-sample-clip").click()`);
+      await regEval(`document.getElementById("src-sample").click()`);
+      await waitFor(
+        () => regEval(`!document.getElementById("btn-run-live").hidden`),
+        "returned to recorded sample before retry",
+        5_000,
+      );
+      await regEval(`document.getElementById("btn-run-live").click()`);
       await waitFor(
         () => regEval(`window.__regWorkers.length === 2 && !document.getElementById("analyze-video").paused && Number(document.getElementById("detected-count").textContent) === 1`),
         "replacement worker spawned and recovered",
         10_000,
       );
+
+      // Regression 4: Delayed sample-replay.json fetch while switching source must NOT fall through
+      // into openLiveSampleClip or spawn a worker.
+      const { targetId: raceTargetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+      const { sessionId: raceSid } = await cdp.send("Target.attachToTarget", { targetId: raceTargetId, flatten: true });
+      const raceEval = async (expression, awaitPromise = true) => {
+        const res = await cdp.send("Runtime.evaluate", { expression, awaitPromise, returnByValue: true }, raceSid);
+        if (res.exceptionDetails) {
+          throw new Error(`Race eval error: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text}`);
+        }
+        return res.result?.value;
+      };
+      await cdp.send("Page.enable", {}, raceSid);
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `
+          (() => {
+            window.__raceWorkers = 0;
+            const OrigWorker = window.Worker;
+            window.Worker = function(...args) {
+              window.__raceWorkers += 1;
+              return new OrigWorker(...args);
+            };
+            const origFetch = window.fetch.bind(window);
+            window.fetch = function(input, init) {
+              const url = typeof input === "string" ? input : (input && input.url) || "";
+              if (url.includes("sample-replay.json")) {
+                return new Promise((resolve, reject) => {
+                  setTimeout(() => origFetch(input, init).then(resolve, reject), 350);
+                });
+              }
+              return origFetch(input, init);
+            };
+          })();
+        `,
+      }, raceSid);
+      await cdp.send("Page.navigate", { url: `${origin}/studio/` }, raceSid);
+      await waitFor(() => raceEval(`Boolean(document.getElementById("src-upload"))`), "race tab DOM ready", 5_000);
+      await new Promise((r) => setTimeout(r, 120));
+      await raceEval(`document.getElementById("src-upload").click()`);
+      await new Promise((r) => setTimeout(r, 600));
+      const raceState = await raceEval(`({
+        uploadVisible: !document.getElementById("stage-empty-drop").hidden,
+        videoHidden: document.getElementById("analyze-video").hidden,
+        loadingHidden: document.getElementById("stage-loading").hidden,
+        workers: window.__raceWorkers,
+      })`);
+      assert(raceState.uploadVisible === true, "Stale sample-replay resolve must keep Your clip or photo dropzone visible");
+      assert(raceState.videoHidden === true && raceState.loadingHidden === true, "Stale sample-replay resolve must not open live video or loading overlay");
+      assert(raceState.workers === 0, `Stale sample-replay resolve must spawn 0 workers, got ${raceState.workers}`);
+      await cdp.send("Target.closeTarget", { targetId: raceTargetId }).catch(() => undefined);
+
+      // Regression 5: Cancel mid-download sends resetScanner with newer sessionToken, aborts pending
+      // load cleanly, and restores the recorded sample without blocking a subsequent Run live click.
+      const { targetId: cancelTargetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+      const { sessionId: cancelSid } = await cdp.send("Target.attachToTarget", { targetId: cancelTargetId, flatten: true });
+      const cancelEval = async (expression, awaitPromise = true) => {
+        const res = await cdp.send("Runtime.evaluate", { expression, awaitPromise, returnByValue: true }, cancelSid);
+        if (res.exceptionDetails) {
+          throw new Error(`Cancel eval error: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text}`);
+        }
+        return res.result?.value;
+      };
+      await cdp.send("Page.enable", {}, cancelSid);
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `
+          (() => {
+            window.__cancelLog = [];
+            window.__cancelAttempt = 0;
+            class CancelStubWorker {
+              constructor() {
+                this.listeners = { message: [], error: [], messageerror: [] };
+              }
+              addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+              removeEventListener(type, fn) {
+                this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn);
+              }
+              emit(type, data) {
+                for (const fn of [...(this.listeners[type] || [])]) fn({ data });
+              }
+              postMessage(msg) {
+                window.__cancelLog.push({ type: msg.type, sessionToken: msg.sessionToken });
+                if (msg.type === "ensureEngine") {
+                  window.__cancelAttempt += 1;
+                  if (window.__cancelAttempt === 1) {
+                    setTimeout(() => this.emit("message", {
+                      type: "progress",
+                      requestId: msg.requestId,
+                      sessionToken: msg.sessionToken,
+                      message: "Downloading card recognizer...",
+                      loadedBytes: 4 * 1024 * 1024,
+                      totalBytes: 31 * 1024 * 1024,
+                    }), 20);
+                  } else {
+                    setTimeout(() => this.emit("message", {
+                      type: "engineReady",
+                      requestId: msg.requestId,
+                      sessionToken: msg.sessionToken,
+                      metadata: { key: "riftbound", label: "Riftbound", cardCount: 1534, ep: "wasm", artTemplate: null, namesEntries: [], externalIdsEntries: [] },
+                      boost: { totalLines: 0, matchedLines: 0, boostedCount: 0 },
+                    }), 20);
+                  }
+                } else if (msg.type === "pushFrame") {
+                  setTimeout(() => this.emit("message", {
+                    type: "frameResult",
+                    requestId: msg.requestId,
+                    sessionToken: msg.sessionToken,
+                    summary: { key: "riftbound", label: "Riftbound", cardCount: 1534, ep: "wasm" },
+                    analysisUpdated: true,
+                    stageBoxes: [],
+                    frameWidth: 1280,
+                    frameHeight: 720,
+                    appearances: [],
+                    analyzeMs: 8,
+                    boost: { totalLines: 0, matchedLines: 0, boostedCount: 0 },
+                  }), 15);
+                }
+              }
+              terminate() {}
+            }
+            window.Worker = CancelStubWorker;
+          })();
+        `,
+      }, cancelSid);
+      await cdp.send("Page.navigate", { url: `${origin}/studio/` }, cancelSid);
+      await waitFor(() => cancelEval(`!!document.getElementById("btn-run-live") && !document.getElementById("btn-run-live").hidden`), "cancel tab recorded sample ready", 8_000);
+      await cancelEval(`document.getElementById("btn-run-live").click()`);
+      await waitFor(() => cancelEval(`!document.getElementById("stage-loading").hidden && document.getElementById("loading-detail").textContent.includes("MB")`), "cancel tab streamed MB progress visible", 5_000);
+      await cancelEval(`document.getElementById("btn-loading-cancel").click()`);
+      await waitFor(() => cancelEval(`document.getElementById("stage-loading").hidden && !document.getElementById("btn-run-live").hidden`), "cancel restored recorded sample", 5_000);
+      const cancelLog = await cancelEval(`window.__cancelLog`);
+      const hadReset = cancelLog.some((e) => e.type === "resetScanner");
+      assert(hadReset === true, "Cancel must post resetScanner to abort worker fetches");
+      await cancelEval(`document.getElementById("btn-run-live").click()`);
+      await waitFor(() => cancelEval(`document.getElementById("stage-loading").hidden && (document.getElementById("stage-chip-text").textContent || "").startsWith("Live")`), "retry after cancel succeeds immediately", 5_000);
+      await cdp.send("Target.closeTarget", { targetId: cancelTargetId }).catch(() => undefined);
+
       await cdp.send("Target.closeTarget", { targetId: regTargetId }).catch(() => undefined);
       regressionVerified = true;
     }

@@ -278,6 +278,7 @@ export function bundleDeployMedia(mediaDir, out) {
     games: raw.games.map((game) => {
       const still = copySafeMediaFile(mediaDir, game.still, outMediaDir);
       const sampleClip = game.sampleClip ? copySafeMediaFile(mediaDir, game.sampleClip, outMediaDir) : null;
+      const sampleReplay = game.sampleReplay ? copySafeMediaFile(mediaDir, game.sampleReplay, outMediaDir) : null;
       const cards = (Array.isArray(game.cards) ? game.cards : []).map((card) => ({
         ...card,
         ...(card.thumb ? { thumb: copySafeMediaFile(mediaDir, card.thumb, outMediaDir) } : {}),
@@ -286,6 +287,7 @@ export function bundleDeployMedia(mediaDir, out) {
         ...game,
         still,
         ...(sampleClip ? { sampleClip } : {}),
+        ...(sampleReplay ? { sampleReplay } : {}),
         cards,
       };
     }),

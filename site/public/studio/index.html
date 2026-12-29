@@ -7,17 +7,17 @@
   <meta name="color-scheme" content="light dark">
   <script src="/theme-init.js"></script>
   <title>Studio | TabletopCV</title>
-  <meta name="description" content="Inspect sample matches, scrub replays, run a live webcam, and build TabletopCV game packs directly in your browser. Zero uploads, zero servers.">
+  <meta name="description" content="Every card in your match, named and timestamped. Clip, photo, or webcam in. Timeline, decklist, and YouTube timestamps out. Runs on your device.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://tabletop.cv/studio/">
   <meta property="og:title" content="Studio | TabletopCV">
-  <meta property="og:description" content="Inspect sample matches, scrub replays, run a live webcam, and build TabletopCV game packs directly in your browser. Zero uploads, zero servers.">
+  <meta property="og:description" content="Every card in your match, named and timestamped. Clip, photo, or webcam in. Timeline, decklist, and YouTube timestamps out. Runs on your device.">
   <meta property="og:image" content="https://tabletop.cv/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Studio | TabletopCV">
-  <meta name="twitter:description" content="Inspect sample matches, scrub replays, run a live webcam, and build TabletopCV game packs directly in your browser. Zero uploads, zero servers.">
+  <meta name="twitter:description" content="Every card in your match, named and timestamped. Clip, photo, or webcam in. Timeline, decklist, and YouTube timestamps out. Runs on your device.">
   <meta name="twitter:image" content="https://tabletop.cv/og-image.png">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/brand.css">
@@ -61,113 +61,206 @@
   </header>
 
   <main id="main" class="studio-main">
-    <section class="studio-head" aria-labelledby="studio-title">
-      <div class="wrap studio-head-row">
+    <div class="wrap">
+      <section class="studio-head" aria-labelledby="studio-title">
         <div class="studio-head-copy">
-          <h1 id="studio-title">Recognize cards right in your <span class="lockon">browser.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>
-          <p class="studio-lead">
-            Inspect sample matches, scrub clips, or build a shareable pack locally.
-          </p>
+          <h1 id="studio-title">Every card in your match, named and timestamped.</h1>
+          <p class="studio-lead" id="studio-lead">Clip, photo, or webcam in. Timeline, decklist, and YouTube timestamps out.</p>
         </div>
         <div class="studio-privacy-tag">
           <i class="studio-dot" data-tone="ready" aria-hidden="true"></i>
           <span>Runs on your device · nothing uploaded</span>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="studio-workspace" aria-label="Studio workspace">
-      <div class="wrap">
-        <div class="studio-top-row">
-          <div class="studio-tabs" role="tablist" aria-label="Studio mode">
-            <button type="button" role="tab" class="studio-tab" id="studio-tab-analyze" aria-selected="true" aria-controls="panel-analyze" data-mode="analyze">Analyze</button>
-            <button type="button" role="tab" class="studio-tab" id="studio-tab-build" aria-selected="false" aria-controls="panel-build" data-mode="build">Build a Game Pack</button>
+      <p id="studio-live-status" class="visually-hidden" role="status" aria-live="polite"></p>
+
+      <!-- ANALYZE WORKBENCH -->
+      <section id="panel-analyze" class="studio-panel" aria-label="Analyze tabletop footage">
+        <div class="studio-source-bar" role="region" aria-label="Game and input source">
+          <div class="studio-game-field">
+            <label class="studio-label studio-lg-only" for="analyze-game">Game</label>
+            <select id="analyze-game" class="studio-select" aria-label="Choose game">
+              <option value="riftbound">Riftbound · 1,534 cards</option>
+              <option value="pokemon">Pokémon TCG · 19,800 cards</option>
+              <option value="mtg">Magic: The Gathering · 54,091 cards</option>
+              <option value="lorcana">Disney Lorcana · 3,515 cards</option>
+              <option value="onepiece">One Piece · 5,316 cards</option>
+              <option value="yugioh">Yu-Gi-Oh! · 14,639 cards</option>
+              <option value="built" id="opt-built-pack" hidden>Built pack (in memory)</option>
+              <option value="local-pack" id="opt-local-pack" hidden>Local pack folder</option>
+              <option value="open-local-folder">Your own game: open its folder</option>
+            </select>
           </div>
-          <div class="studio-status" id="analyze-status" data-tone="idle" role="status" aria-live="polite">
-            <i class="studio-dot" id="analyze-status-dot" data-tone="idle" aria-hidden="true"></i>
-            <span id="analyze-status-text">Choose a photo, clip, or webcam to start.</span>
+
+          <div class="studio-seg" id="source-segment" role="group" aria-label="Input source">
+            <button type="button" class="studio-seg-btn" id="src-sample" aria-pressed="true" data-source="sample">
+              <svg class="studio-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/></svg>
+              <span id="src-sample-label">Sample match</span>
+            </button>
+            <button type="button" class="studio-seg-btn" id="src-upload" aria-pressed="false" data-source="upload">
+              <svg class="studio-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L8 8m4-4 4 4M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+              <span class="studio-lg-only">Your clip or photo</span>
+              <span class="studio-sm-only">Clip or photo</span>
+            </button>
+            <button type="button" class="studio-seg-btn" id="src-webcam" aria-pressed="false" data-source="webcam">
+              <svg class="studio-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="10" r="6.5"/><circle cx="12" cy="10" r="2.2"/><path d="M7.5 21h9M12 16.5V21"/></svg>
+              <span>Webcam</span>
+            </button>
           </div>
+
+          <button type="button" class="studio-door-link" id="btn-open-build">
+            <span>Add <span class="studio-lg-only">your own card</span><span class="studio-sm-only">a</span> game</span>
+            <svg class="studio-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5"/></svg>
+          </button>
+
+          <input id="media-input" class="visually-hidden" type="file" accept="image/*,video/*">
+          <input id="local-pack-input" class="visually-hidden" type="file" webkitdirectory multiple>
         </div>
 
-        <!-- MODE 1: ANALYZE -->
-        <section id="panel-analyze" class="studio-panel" role="tabpanel" aria-labelledby="studio-tab-analyze">
-          <div class="studio-toolbar">
-            <div class="studio-control-group">
-              <label class="studio-label" for="analyze-game">Game</label>
-              <select id="analyze-game" class="studio-select" aria-label="Choose game pack">
-                <option value="riftbound">Riftbound</option>
-                <option value="pokemon">Pokémon TCG</option>
-                <option value="mtg">Magic: The Gathering</option>
-                <option value="lorcana">Disney Lorcana</option>
-                <option value="onepiece">One Piece</option>
-                <option value="yugioh">Yu-Gi-Oh!</option>
-                <option value="built" id="opt-built-pack" hidden>Built pack (in memory)</option>
-              </select>
-              <input id="media-input" class="visually-hidden" type="file" accept="image/*,video/*">
-              <label class="btn primary studio-btn-sm" for="media-input">Choose photo or clip</label>
-              <button type="button" class="btn studio-btn-sm" id="btn-webcam-start">Start Webcam</button>
-              <button type="button" class="btn studio-btn-sm" id="btn-run-live-sample" hidden>Run live in browser</button>
-              <button type="button" class="btn studio-btn-sm" id="btn-play-sample-clip" hidden>Play sample clip</button>
-              <button type="button" class="btn studio-btn-sm" id="btn-load-sample" hidden>Try sample</button>
-              <input id="local-pack-input" class="visually-hidden" type="file" webkitdirectory multiple>
-              <label class="btn studio-btn-sm" for="local-pack-input">Load pack folder</label>
+        <div class="studio-wb">
+          <div class="studio-stage-col">
+            <div id="analyze-stage" class="studio-stage" data-empty="true">
+              <span class="studio-stage-chip" id="stage-chip" hidden>
+                <i class="studio-dot" id="stage-chip-dot" data-tone="ready" aria-hidden="true"></i>
+                <span id="stage-chip-text">Recorded sample · plays instantly</span>
+              </span>
+
+              <!-- Empty State 1: Drop a clip or photo (also used for games without samples) -->
+              <div id="stage-empty-drop" class="studio-stage-overlay">
+                <div class="studio-overlay-inner">
+                  <h2 id="drop-heading">Drop a clip or photo</h2>
+                  <p id="drop-sub">Or paste a screenshot with Cmd+V / Ctrl+V. MP4, WebM, MOV, PNG, JPG, or WebP.</p>
+                  <p id="drop-fallback-wrap" class="studio-drop-fallback" hidden>
+                    No file handy? <button type="button" class="studio-link-btn" id="btn-try-riftbound-fallback">Try the Riftbound sample match</button>
+                  </p>
+                  <div class="studio-overlay-actions">
+                    <label class="btn primary" for="media-input">Choose a file</label>
+                    <button type="button" class="btn" id="btn-webcam-from-drop">Start webcam</button>
+                  </div>
+                  <p class="studio-overlay-note" id="drop-download-note">First run downloads the card recognizer (31 MB) and this game's card list once. Your file never leaves this device.</p>
+                </div>
+              </div>
+
+              <!-- Empty State 2: Webcam prompt -->
+              <div id="stage-empty-webcam" class="studio-stage-overlay" hidden>
+                <div class="studio-overlay-inner">
+                  <h2>Point a webcam at your table</h2>
+                  <p>Overhead works best. Cards are named as they land, and the timeline fills while you play.</p>
+                  <div class="studio-overlay-actions">
+                    <button type="button" class="btn primary" id="btn-webcam-start">Start webcam</button>
+                  </div>
+                  <p class="studio-overlay-note" id="webcam-download-note">First run downloads the card recognizer (31 MB) and this game's card list once. Video never leaves this device.</p>
+                </div>
+              </div>
+
+              <!-- Empty State 3: Local pack folder prompt -->
+              <div id="stage-empty-pack" class="studio-stage-overlay" hidden>
+                <div class="studio-overlay-inner">
+                  <h2>Drop your pack folder</h2>
+                  <p>The folder you built or downloaded. It holds <code>tabletopcv-pack.json</code>, <code>catalog.json</code>, and <code>bank.bin</code>.</p>
+                  <div class="studio-overlay-actions">
+                    <label class="btn primary" for="local-pack-input">Choose pack folder</label>
+                    <button type="button" class="btn" id="btn-build-from-pack">Build one from card images</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Active Media Layer -->
+              <div id="analyze-media-wrap" class="studio-media-wrap" hidden>
+                <img id="analyze-img" alt="Analyzed tabletop frame" hidden>
+                <video id="analyze-video" playsinline muted hidden></video>
+                <canvas id="analyze-canvas"></canvas>
+                <div id="analyze-hover-pill" class="studio-hover-pill" hidden>
+                  <div id="hover-pill-art-wrap" class="studio-hover-art" hidden>
+                    <img id="hover-pill-art" alt="">
+                  </div>
+                  <div class="studio-hover-body">
+                    <strong id="hover-pill-name"></strong>
+                    <span id="hover-pill-meta"></span>
+                    <span id="hover-pill-attr" class="studio-hover-attr" hidden></span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- In-Stage Download / Model Loading Overlay -->
+              <div id="stage-loading" class="studio-stage-overlay studio-stage-loading" hidden>
+                <div class="studio-overlay-inner">
+                  <h2 id="loading-title">Getting the card recognizer</h2>
+                  <p id="loading-sub">Analysis starts automatically as soon as this finishes.</p>
+                  <div class="studio-load-bar" role="progressbar" id="loading-progress" aria-label="Recognizer download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                    <span class="studio-load-fill" id="loading-progress-fill"></span>
+                  </div>
+                  <p class="studio-overlay-note studio-load-detail">
+                    <i class="studio-dot" data-tone="busy" aria-hidden="true"></i>
+                    <span id="loading-detail">Preparing local models...</span>
+                  </p>
+                  <div class="studio-overlay-actions">
+                    <button type="button" class="btn" id="btn-loading-cancel">Cancel</button>
+                  </div>
+                </div>
+              </div>
             </div>
+
+            <!-- Video Transport + Scrubber with Palette #1 Card Appearance Ticks -->
+            <div class="studio-transport" id="stage-transport" hidden>
+              <button type="button" class="studio-play-btn" id="btn-play-pause" aria-label="Play">
+                <svg class="studio-ico studio-ico-play" id="ico-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5v14l12-7z" fill="currentColor" stroke="none"/></svg>
+                <svg class="studio-ico studio-ico-pause" id="ico-pause" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M9 6v12M15 6v12" stroke-width="2.4"/></svg>
+              </button>
+              <span class="studio-timecode" id="stage-timecode"><span id="stage-timecode-cur">0:00</span><span class="studio-lg-only" id="stage-timecode-dur"> / 0:12</span></span>
+              <div class="studio-scrubber-wrap" id="scrubber-wrap">
+                <div class="studio-scrubber-ticks" id="stage-ticks" aria-hidden="true"></div>
+                <input type="range" id="stage-scrubber" class="studio-scrubber" min="0" max="1000" step="1" value="0" aria-label="Seek video">
+              </div>
+              <label class="studio-check">
+                <input type="checkbox" id="toggle-all-boxes" checked>
+                <span>Outlines</span>
+              </label>
+            </div>
+
+            <!-- Secondary Controls Bar (Webcam or Still Photo) -->
+            <div class="studio-media-bar" id="stage-media-bar" hidden>
+              <div class="studio-media-bar-left">
+                <button type="button" class="btn studio-btn-sm" id="btn-webcam-pause" hidden>Pause</button>
+                <button type="button" class="btn studio-btn-sm" id="btn-webcam-mirror" aria-pressed="false" hidden>Mirror</button>
+                <button type="button" class="btn studio-btn-sm" id="btn-webcam-stop" hidden>Stop webcam</button>
+              </div>
+              <label class="studio-check">
+                <input type="checkbox" id="toggle-all-boxes-alt" checked>
+                <span>Outlines</span>
+              </label>
+            </div>
+
+            <!-- Caption & Live Re-Run / Reset Link -->
+            <div class="studio-caption" id="stage-caption" hidden>
+              <span class="studio-caption-text" id="stage-caption-text"></span>
+              <div class="studio-caption-actions">
+                <button type="button" class="studio-link-btn" id="btn-run-live" hidden>
+                  Run live <span class="studio-lg-only">on your device (31 MB first time)</span><span class="studio-sm-only">here (31 MB)</span>
+                </button>
+                <button type="button" class="studio-link-btn" id="btn-analyze-clear" hidden>Remove file</button>
+              </div>
+            </div>
+
+            <p class="studio-inline-error" id="analyze-error" role="alert" hidden></p>
           </div>
 
-          <div class="studio-workbench">
-            <div class="studio-stage-col">
-              <div id="analyze-stage" class="studio-stage" data-empty="true">
-                <div id="analyze-drop" class="studio-drop">
-                  <p class="studio-drop-title">Drop an image or MP4 clip here</p>
-                  <p class="studio-drop-sub">Paste a screenshot with Cmd+V / Ctrl+V, pick a file, start your webcam, or try a sample match.</p>
-                  <div class="studio-drop-actions">
-                    <label class="btn primary" for="media-input">Choose file</label>
-                    <button type="button" class="btn" id="btn-webcam-start-empty">Start Webcam</button>
-                    <button type="button" class="btn" id="btn-play-sample-clip-empty" hidden>Play sample clip</button>
-                    <button type="button" class="btn" id="btn-load-sample-empty" hidden>Try sample</button>
-                  </div>
-                </div>
-
-                <div id="analyze-media-wrap" class="studio-media-wrap" hidden>
-                  <img id="analyze-img" alt="Analyzed tabletop frame" hidden>
-                  <video id="analyze-video" playsinline muted hidden></video>
-                  <canvas id="analyze-canvas"></canvas>
-                  <div id="analyze-hover-pill" class="studio-hover-pill" hidden>
-                    <div id="hover-pill-art-wrap" class="studio-hover-art" hidden>
-                      <img id="hover-pill-art" alt="">
-                    </div>
-                    <div class="studio-hover-body">
-                      <strong id="hover-pill-name"></strong>
-                      <span id="hover-pill-meta"></span>
-                      <span id="hover-pill-attr" class="studio-hover-attr" hidden></span>
-                    </div>
-                  </div>
-                </div>
+          <!-- UNIFIED RIGHT PANEL: Results OR "What you get" -->
+          <aside class="studio-side" aria-label="Recognized cards and exports">
+            <div class="studio-result-panel" id="result-panel" hidden>
+              <div class="studio-result-tabs" id="result-tabs" role="tablist" aria-label="Result view">
+                <button type="button" role="tab" class="studio-rtab" id="tab-timeline" aria-controls="panel-timeline" aria-selected="true" tabindex="0">Timeline</button>
+                <button type="button" role="tab" class="studio-rtab" id="tab-decklist" aria-controls="panel-decklist" aria-selected="false" tabindex="-1">Decklist <b id="decklist-count">0</b></button>
+                <button type="button" role="tab" class="studio-rtab" id="tab-onscreen" aria-controls="panel-onscreen" aria-selected="false" tabindex="-1">On screen <b id="detected-count">0</b></button>
               </div>
 
-              <div class="studio-stage-bar" id="analyze-stage-bar" hidden>
-                <div class="studio-stage-bar-left">
-                  <span id="media-label" class="studio-media-label"></span>
-                  <button type="button" class="btn studio-btn-sm" id="btn-webcam-pause" hidden>Pause</button>
-                  <button type="button" class="btn studio-btn-sm" id="btn-webcam-mirror" aria-pressed="false" hidden>Mirror</button>
-                  <button type="button" class="btn studio-btn-sm" id="btn-webcam-stop" hidden>Stop webcam</button>
-                  <button type="button" class="btn studio-btn-sm" id="btn-analyze-clear">Clear</button>
-                </div>
-                <label class="studio-check"><input type="checkbox" id="toggle-all-boxes" checked> Show all outlines</label>
-              </div>
-              <p class="studio-inline-error" id="analyze-error" role="alert" hidden></p>
-            </div>
-
-            <aside class="studio-rail" aria-label="Selected card, detected cards, and match replay">
-              <div class="studio-rail-section studio-inspector" id="inspector-section">
-                <div class="studio-rail-head">
-                  <h2>Selected card</h2>
-                  <span class="studio-state-pill" id="selected-state-badge" hidden>Locked</span>
-                </div>
-                <div class="studio-inspect-body" id="selected-card-empty">
+              <!-- Selected Card Strip -->
+              <div class="studio-sel-strip" id="selected-card-strip">
+                <div class="studio-sel-empty" id="selected-card-empty">
                   <p class="studio-empty">Hover or click any card on the frame to inspect art and details.</p>
                 </div>
-                <div class="studio-inspect-card" id="selected-card-body" hidden>
+                <div class="studio-sel-card" id="selected-card-body" hidden>
                   <div class="studio-art-frame" id="selected-art-frame">
                     <img id="selected-art-img" class="studio-art-img" alt="" hidden>
                     <div class="studio-art-placeholder" id="selected-art-placeholder">
@@ -175,184 +268,212 @@
                       <span id="selected-art-fallback-id"></span>
                     </div>
                   </div>
-                  <div class="studio-inspect-meta">
-                    <strong class="studio-inspect-name" id="selected-card-name"></strong>
-                    <span class="studio-item-meta" id="selected-card-meta"></span>
+                  <div class="studio-sel-meta">
+                    <strong class="studio-sel-name" id="selected-card-name"></strong>
+                    <span class="studio-sel-id" id="selected-card-meta"></span>
                     <a class="studio-attribution" id="selected-card-attr" href="https://riftsight.gg" target="_blank" rel="noopener noreferrer" hidden></a>
                   </div>
+                  <span class="studio-state-tag" id="selected-state-badge" hidden>Locked</span>
                 </div>
               </div>
 
-              <div class="studio-rail-section" id="detected-section">
-                <div class="studio-rail-head">
-                  <h2>Detected cards</h2>
-                  <span class="studio-count" id="detected-count">0</span>
-                </div>
-                <p class="studio-empty" id="detected-empty">No recognized cards on this frame yet.</p>
-                <ul class="studio-list" id="detected-list" hidden></ul>
+              <!-- Tab Panel 1: Timeline -->
+              <div class="studio-rpanel" id="panel-timeline" role="tabpanel" aria-labelledby="tab-timeline">
+                <p class="studio-list-empty" id="timeline-empty">Play your clip or webcam to log card appearances. Click any timestamp to jump right to it.</p>
+                <ol class="studio-row-list" id="timeline-list" role="list" hidden></ol>
               </div>
 
-              <div class="studio-rail-section" id="timeline-section">
-                <div class="studio-rail-head">
-                  <h2>Match replay</h2>
-                  <span class="studio-count" id="timeline-count">0</span>
+              <!-- Tab Panel 2: Decklist + Inline Decklist Boost -->
+              <div class="studio-rpanel" id="panel-decklist" role="tabpanel" aria-labelledby="tab-decklist" hidden>
+                <details class="studio-boost-inline" id="decklist-boost-details">
+                  <summary class="studio-boost-trigger">
+                    <svg class="studio-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                    <span>Know the decks? Paste a list to sharpen matching</span>
+                    <span class="studio-boost-pill" id="decklist-boost-badge" hidden>0 boosted</span>
+                  </summary>
+                  <div class="studio-boost-body">
+                    <p class="studio-boost-help">Paste card names or IDs (one per line) to softly favor expected cards under glare. Off-list cards are still recognized.</p>
+                    <textarea id="decklist-boost-input" class="studio-textarea" rows="3" placeholder="4 Lightning Bolt&#10;Sol Ring&#10;OGN-042" aria-label="Decklist boost card names or IDs"></textarea>
+                    <div class="studio-boost-actions">
+                      <button type="button" class="btn primary studio-btn-sm" id="btn-boost-apply">Apply boost</button>
+                      <button type="button" class="btn studio-btn-sm" id="btn-boost-clear">Clear</button>
+                    </div>
+                    <p class="studio-boost-status" id="decklist-boost-status" role="status" aria-live="polite" hidden></p>
+                  </div>
+                </details>
+                <p class="studio-list-empty" id="decklist-empty">Unique recognized cards appear here as your clip or webcam runs.</p>
+                <ol class="studio-row-list" id="decklist-list" role="list" hidden></ol>
+              </div>
+
+              <!-- Tab Panel 3: On screen -->
+              <div class="studio-rpanel" id="panel-onscreen" role="tabpanel" aria-labelledby="tab-onscreen" hidden>
+                <p class="studio-state-legend" id="onscreen-legend">Locked is flat on the table. Rotated is turned sideways. Held is covered by a hand.</p>
+                <p class="studio-list-empty" id="detected-empty">No recognized cards on this frame yet.</p>
+                <ol class="studio-row-list" id="detected-list" role="list" hidden></ol>
+              </div>
+
+              <!-- Pinned Export Footer -->
+              <div class="studio-export-footer">
+                <div class="studio-export-primary-wrap">
+                  <button type="button" class="btn primary studio-export-primary" id="btn-copy-primary" disabled>
+                    <svg class="studio-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></svg>
+                    <span id="btn-copy-primary-label">Copy YouTube timestamps</span>
+                  </button>
                 </div>
-                <div class="studio-subtabs" role="tablist" aria-label="Replay view">
-                  <button type="button" role="tab" class="studio-subtab" id="subtab-timeline" aria-selected="true" aria-controls="panel-timeline">Timeline</button>
-                  <button type="button" role="tab" class="studio-subtab" id="subtab-decklist" aria-selected="false" aria-controls="panel-decklist">Decklist</button>
-                </div>
-                <div id="panel-timeline" role="tabpanel" aria-labelledby="subtab-timeline">
-                  <p class="studio-empty" id="timeline-empty">Play a video clip or start your webcam to log card appearances. Click any entry to jump right to it.</p>
-                  <ul class="studio-list studio-timeline-list" id="timeline-list" hidden></ul>
-                </div>
-                <div id="panel-decklist" role="tabpanel" aria-labelledby="subtab-decklist" hidden>
-                  <p class="studio-empty" id="decklist-empty">Unique recognized cards appear here as your clip or webcam runs.</p>
-                  <ul class="studio-list studio-decklist-list" id="decklist-list" hidden></ul>
-                </div>
-                <div class="studio-export-row">
-                  <button type="button" class="btn studio-btn-sm" id="btn-copy-chapters" disabled>Copy YouTube Chapters</button>
-                  <button type="button" class="btn studio-btn-sm" id="btn-export-csv" disabled>Export Decklist CSV</button>
-                  <button type="button" class="btn studio-btn-sm" id="btn-export-json" disabled>Download Replay JSON</button>
+                <div class="studio-export-links">
+                  <button type="button" class="studio-link-btn" id="btn-export-csv" disabled>Download decklist CSV</button>
+                  <button type="button" class="studio-link-btn" id="btn-export-json" disabled>Download replay JSON</button>
                 </div>
                 <p class="studio-export-note" id="export-note" role="status" aria-live="polite" hidden></p>
               </div>
+            </div>
 
-              <details class="studio-rail-section studio-decklist-boost" id="decklist-boost-details">
-                <summary class="studio-boost-summary">
-                  <span>Decklist boost (optional)</span>
-                  <span class="studio-count" id="decklist-boost-badge" hidden>0 boosted</span>
-                </summary>
-                <div class="studio-boost-body">
-                  <p class="studio-boost-help">Paste card names or IDs (one per line) to softly boost expected cards under glare. Off-list cards are still recognized.</p>
-                  <textarea id="decklist-boost-input" class="studio-textarea" rows="4" placeholder="4 Lightning Bolt&#10;Sol Ring&#10;OGN-042" aria-label="Decklist boost card names or IDs"></textarea>
-                  <div class="studio-boost-actions">
-                    <button type="button" class="btn primary studio-btn-sm" id="btn-boost-apply">Apply boost</button>
-                    <button type="button" class="btn studio-btn-sm" id="btn-boost-clear">Clear</button>
-                  </div>
-                  <p class="studio-boost-status" id="decklist-boost-status" role="status" aria-live="polite" hidden></p>
+            <!-- Empty-State Panel: What you get (replaces disabled 0 counters) -->
+            <div class="studio-what-you-get" id="what-you-get-panel">
+              <h2>What you get</h2>
+              <dl class="studio-wyg-list">
+                <div>
+                  <dt>Timeline</dt>
+                  <dd>When each card first appears. Click one to jump the video there.</dd>
                 </div>
-              </details>
-            </aside>
-          </div>
-        </section>
+                <div>
+                  <dt>Decklist</dt>
+                  <dd>Every unique card seen in the match, with set IDs and frame counts.</dd>
+                </div>
+                <div>
+                  <dt>To take with you</dt>
+                  <dd>YouTube timestamps, a decklist CSV, and a replay file.</dd>
+                </div>
+              </dl>
+              <p class="studio-wyg-foot">A photo gives you the card list. A clip or webcam adds the timeline.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
 
-        <!-- MODE 2: BUILD A GAME PACK -->
-        <section id="panel-build" class="studio-panel" role="tabpanel" aria-labelledby="studio-tab-build" hidden>
-          <div class="studio-build-grid">
-            <div class="studio-build-left">
-              <div id="build-drop" class="studio-build-drop">
-                <p class="studio-drop-title">Drop a folder of card images</p>
-                <p class="studio-drop-sub">Filenames become card IDs and names automatically (for example, pikachu_001.png becomes Pikachu). Nothing leaves your device.</p>
-                <div class="studio-drop-actions">
-                  <input id="card-folder-input" class="visually-hidden" type="file" webkitdirectory multiple accept="image/*">
-                  <label class="btn primary" for="card-folder-input">Choose image folder</label>
-                  <input id="card-files-input" class="visually-hidden" type="file" multiple accept="image/*">
-                  <label class="btn" for="card-files-input">Pick image files</label>
-                </div>
-              </div>
+      <!-- BUILD A GAME PACK VIEW (#build) -->
+      <section id="panel-build" class="studio-panel" aria-label="Build a game pack" hidden>
+        <div class="studio-build-bar">
+          <button type="button" class="studio-back-link" id="btn-back-analyze">
+            <svg class="studio-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5m5-5-5 5 5 5"/></svg>
+            <span>Back to Studio</span>
+          </button>
+          <p class="studio-build-steps">1. Drop card images · 2. Name your game · 3. Build locally &amp; test live</p>
+        </div>
 
-              <details class="studio-mapping-disclosure">
-                <summary class="studio-mapping-summary">Optional: match card names from a list or Scryfall</summary>
-                <div class="studio-mapping-bar">
-                  <div class="studio-mapping-group">
-                    <div class="studio-drop-actions">
-                      <input id="csv-map-input" class="visually-hidden" type="file" accept=".csv,text/csv">
-                      <label class="btn studio-btn-sm" for="csv-map-input">Import card list</label>
-                      <input id="scryfall-file-input" class="visually-hidden" type="file" accept=".json,application/json">
-                      <label class="btn studio-btn-sm" for="scryfall-file-input">Import Scryfall set file</label>
-                    </div>
-                  </div>
-                  <div class="studio-scryfall-row">
-                    <input id="scryfall-set-input" class="studio-input" type="text" placeholder="Scryfall set code (e.g. fdn)" maxlength="12" aria-label="Scryfall set code">
-                    <button type="button" class="btn studio-btn-sm" id="btn-fetch-scryfall">Fetch set names</button>
-                  </div>
-                  <p class="studio-hint" id="mapping-status" role="status" aria-live="polite" hidden></p>
-                </div>
-              </details>
-
-              <div class="studio-card-preview">
-                <div class="studio-rail-head">
-                  <h2>Cards queued</h2>
-                  <span class="studio-count" id="queued-count">0</span>
-                </div>
-                <p class="studio-empty" id="queued-empty">Drop or choose card images to preview IDs and names before building.</p>
-                <ul class="studio-queue-list" id="queued-list" hidden></ul>
+        <div class="studio-build-grid">
+          <div class="studio-build-left">
+            <div id="build-drop" class="studio-build-drop">
+              <p class="studio-drop-title">Drop a folder of card images</p>
+              <p class="studio-drop-sub">Filenames become card IDs and names automatically (for example, pikachu_001.png becomes Pikachu). Nothing leaves your device.</p>
+              <div class="studio-drop-actions">
+                <input id="card-folder-input" class="visually-hidden" type="file" webkitdirectory multiple accept="image/*">
+                <label class="btn primary" for="card-folder-input">Choose image folder</label>
+                <input id="card-files-input" class="visually-hidden" type="file" multiple accept="image/*">
+                <label class="btn" for="card-files-input">Pick image files</label>
               </div>
             </div>
 
-            <aside class="studio-build-right" aria-label="Pack details and builder">
-              <div class="studio-card">
-                <h2>Pack details</h2>
+            <details class="studio-mapping-disclosure">
+              <summary class="studio-mapping-summary">Optional: match card names from a list or Scryfall</summary>
+              <div class="studio-mapping-bar">
+                <div class="studio-mapping-group">
+                  <div class="studio-drop-actions">
+                    <input id="csv-map-input" class="visually-hidden" type="file" accept=".csv,text/csv">
+                    <label class="btn studio-btn-sm" for="csv-map-input">Import card list</label>
+                    <input id="scryfall-file-input" class="visually-hidden" type="file" accept=".json,application/json">
+                    <label class="btn studio-btn-sm" for="scryfall-file-input">Import Scryfall set file</label>
+                  </div>
+                </div>
+                <div class="studio-scryfall-row">
+                  <input id="scryfall-set-input" class="studio-input" type="text" placeholder="Scryfall set code (e.g. fdn)" maxlength="12" aria-label="Scryfall set code">
+                  <button type="button" class="btn studio-btn-sm" id="btn-fetch-scryfall">Fetch set names</button>
+                </div>
+                <p class="studio-hint" id="mapping-status" role="status" aria-live="polite" hidden></p>
+              </div>
+            </details>
+
+            <div class="studio-card-preview">
+              <div class="studio-rail-head">
+                <h2>Cards queued</h2>
+                <span class="studio-count" id="queued-count">0</span>
+              </div>
+              <p class="studio-empty" id="queued-empty">Drop or choose card images to preview IDs and names before building.</p>
+              <ul class="studio-queue-list" id="queued-list" hidden></ul>
+            </div>
+          </div>
+
+          <aside class="studio-build-right" aria-label="Pack details and builder">
+            <div class="studio-card">
+              <h2>Pack details</h2>
+              <div class="studio-field">
+                <label for="pack-display-name">Display name</label>
+                <input id="pack-display-name" class="studio-input" type="text" maxlength="80" placeholder="My Card Game" required>
+              </div>
+              <div class="studio-field">
+                <label for="pack-short-name">Short name</label>
+                <input id="pack-short-name" class="studio-input" type="text" maxlength="24" placeholder="My Game" required>
+              </div>
+              <div class="studio-field-row">
                 <div class="studio-field">
-                  <label for="pack-display-name">Display name</label>
-                  <input id="pack-display-name" class="studio-input" type="text" maxlength="80" placeholder="My Card Game" required>
+                  <label for="pack-format">Card format</label>
+                  <select id="pack-format" class="studio-select">
+                    <option value="standard">Standard (63 x 88 mm)</option>
+                    <option value="japanese">Japanese (59 x 86 mm)</option>
+                  </select>
                 </div>
                 <div class="studio-field">
-                  <label for="pack-short-name">Short name</label>
-                  <input id="pack-short-name" class="studio-input" type="text" maxlength="24" placeholder="My Game" required>
-                </div>
-                <div class="studio-field-row">
-                  <div class="studio-field">
-                    <label for="pack-format">Card format</label>
-                    <select id="pack-format" class="studio-select">
-                      <option value="standard">Standard (63 x 88 mm)</option>
-                      <option value="japanese">Japanese (59 x 86 mm)</option>
-                    </select>
-                  </div>
-                  <div class="studio-field">
-                    <label for="pack-twitch-cat">Twitch category (optional)</label>
-                    <input id="pack-twitch-cat" class="studio-input" type="text" maxlength="80" placeholder="Game category">
-                  </div>
-                </div>
-
-                <div class="studio-build-actions">
-                  <button type="button" class="btn primary" id="btn-build-pack" disabled>Build Pack in Browser</button>
-                  <button type="button" class="btn" id="btn-build-cancel" hidden>Cancel</button>
-                </div>
-
-                <div class="studio-progress-wrap" id="build-progress-wrap" hidden>
-                  <div class="studio-progress-track" role="progressbar" id="build-progress-bar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                    <div class="studio-progress-fill" id="build-progress-fill"></div>
-                  </div>
-                  <p class="studio-progress-text" id="build-progress-text">Preparing local recognizer...</p>
-                </div>
-
-                <p class="studio-inline-error" id="build-error" role="alert" hidden></p>
-
-                <div class="studio-receipt" id="build-receipt" hidden>
-                  <div class="studio-receipt-head">
-                    <i class="studio-dot" data-tone="ready" aria-hidden="true"></i>
-                    <strong>Pack verified locally</strong>
-                  </div>
-                  <dl class="studio-receipt-facts">
-                    <div><dt>Pack ID</dt><dd id="receipt-pack-id">-</dd></div>
-                    <div><dt>Cards</dt><dd id="receipt-card-count">0</dd></div>
-                    <div><dt>Pack size</dt><dd id="receipt-bank-size">0 KB</dd></div>
-                    <div><dt>SHA-256</dt><dd id="receipt-sha">-</dd></div>
-                  </dl>
-                  <div class="studio-receipt-actions">
-                    <button type="button" class="btn primary" id="btn-test-analyze">Test in Analyze</button>
-                    <button type="button" class="btn" id="btn-download-zip">Download Pack (.zip)</button>
-                  </div>
+                  <label for="pack-twitch-cat">Twitch category (optional)</label>
+                  <input id="pack-twitch-cat" class="studio-input" type="text" maxlength="80" placeholder="Game category">
                 </div>
               </div>
-              <p class="studio-footnote">
-                Builds a names-only pack on your device. No card artwork is copied or uploaded.
-                Open it in Studio Analyze, serve it with <code>tabletopcv serve</code>, or host it
-                online.
-              </p>
-            </aside>
-          </div>
-        </section>
-      </div>
-    </section>
+
+              <div class="studio-build-actions">
+                <button type="button" class="btn primary" id="btn-build-pack" disabled>Add card images to build</button>
+                <button type="button" class="btn" id="btn-build-cancel" hidden>Cancel</button>
+              </div>
+
+              <div class="studio-progress-wrap" id="build-progress-wrap" hidden>
+                <div class="studio-progress-track" role="progressbar" id="build-progress-bar" aria-label="Pack build progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div class="studio-progress-fill" id="build-progress-fill"></div>
+                </div>
+                <p class="studio-progress-text" id="build-progress-text">Preparing local recognizer...</p>
+              </div>
+
+              <p class="studio-inline-error" id="build-error" role="alert" hidden></p>
+
+              <div class="studio-receipt" id="build-receipt" hidden>
+                <div class="studio-receipt-head">
+                  <i class="studio-dot" data-tone="ready" aria-hidden="true"></i>
+                  <strong>Pack verified locally</strong>
+                </div>
+                <dl class="studio-receipt-facts">
+                  <div><dt>Pack ID</dt><dd id="receipt-pack-id">-</dd></div>
+                  <div><dt>Cards</dt><dd id="receipt-card-count">0</dd></div>
+                  <div><dt>Pack size</dt><dd id="receipt-bank-size">0 KB</dd></div>
+                  <div><dt>SHA-256</dt><dd id="receipt-sha">-</dd></div>
+                </dl>
+                <div class="studio-receipt-actions">
+                  <button type="button" class="btn primary" id="btn-test-analyze">Test in Studio</button>
+                  <button type="button" class="btn" id="btn-download-zip">Download Pack (.zip)</button>
+                </div>
+              </div>
+            </div>
+            <p class="studio-footnote">
+              Builds a names-only pack on your device. No card artwork is copied or uploaded.
+              Open it in Studio, serve it with <code>tabletopcv serve</code>, or host it online.
+            </p>
+          </aside>
+        </div>
+      </section>
+    </div>
   </main>
 
-  <footer class="site-footer">
+  <footer class="site-footer studio-footer">
     <div class="wrap footer-row">
       <nav class="footer-links" aria-label="Footer">
         <a href="/packs/">Game packs</a>
-        <a href="/inspect/">Replay inspector</a>
+        <a href="/inspect/">Vision debugger</a>
         <a href="/docs/">Docs</a>
         <a href="https://github.com/ryangswe/tabletopcv" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://discord.gg/dsmmyU6RTG" target="_blank" rel="noopener noreferrer">Discord</a>

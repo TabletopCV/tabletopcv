@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// TabletopCV Studio (/studio/): 100% browser-local Analyze + No-Code Game Pack Builder.
-// All ML inference, pack validation, spatial reranking, tracking, and pack building run inside
-// `studio-worker.ts` so the UI thread, pointer events, and native video controls stay responsive.
+// TabletopCV Studio (/studio/): 100% browser-local Analyze Workbench + Game Pack Builder.
+// All ML inference, pack validation, spatial reranking, BoardGraph tracking, and pack building run
+// inside `studio-worker.ts` so the UI thread, pointer events, and video playback stay responsive.
 
 import { type Point, type Quad } from "../../browser/src/boxes.js";
 import { analysisSize } from "../../browser/src/capture.js";
@@ -17,16 +17,24 @@ import {
   csvCell,
   cursorForStageHit,
   deriveCardFromFilename,
+  findReplayFrameAtTime,
   formatBytes,
+  formatCardListText,
+  formatShortTime,
   formatTimestamp,
+  formatYoutubeTimestamps,
+  groupDecklistEntries,
+  groupTimelineEntries,
   hitTestStageBoxes,
-  isInVideoControlsBand,
   LIVE_ANALYSIS_WIDTH,
+  LOW_CONFIDENCE_THRESHOLD,
   parseDecklistBoostLines,
+  parseSampleReplay,
   reconcileSelectedBoxIndex,
   SAFE_CARD_ID_RE,
   safeHttpsUrl,
   safeMediaUrl,
+  type SampleReplayData,
   slugifyPackId,
   STILL_ANALYSIS_WIDTH,
 } from "./studio-helpers.js";
@@ -44,13 +52,13 @@ import type {
 
 const DECKLIST_BOOST_DELTA = 0.06;
 
-const REMOTE_GAMES: Readonly<Record<RemoteGameKey, { readonly label: string }>> = {
-  riftbound: { label: "Riftbound" },
-  pokemon: { label: "Pokémon TCG" },
-  mtg: { label: "Magic: The Gathering" },
-  lorcana: { label: "Disney Lorcana" },
-  onepiece: { label: "One Piece" },
-  yugioh: { label: "Yu-Gi-Oh!" },
+const REMOTE_GAMES: Readonly<Record<RemoteGameKey, { readonly label: string; readonly countLabel: string }>> = {
+  riftbound: { label: "Riftbound", countLabel: "1,534" },
+  pokemon: { label: "Pokémon TCG", countLabel: "19,800" },
+  mtg: { label: "Magic: The Gathering", countLabel: "54,091" },
+  lorcana: { label: "Disney Lorcana", countLabel: "3,515" },
+  onepiece: { label: "One Piece", countLabel: "5,316" },
+  yugioh: { label: "Yu-Gi-Oh!", countLabel: "14,639" },
 };
 
 const GAME_ALIASES: Readonly<Record<string, RemoteGameKey>> = {
@@ -71,6 +79,8 @@ const ALLOWED_ART_HOSTS: ReadonlySet<string> = new Set([
   "assets.tcgdex.net",
   "cards.lorcast.io",
 ]);
+
+const OPEN_LOCAL_FOLDER_VALUE = "open-local-folder";
 
 interface ResolvedCardArt {
   url: string;
@@ -96,6 +106,7 @@ interface SampleGameEntry {
   label: string;
   still: string;
   sampleClip: string | null;
+  sampleReplay: string | null;
   width: number;
   height: number;
   defaultCard: number;
@@ -131,38 +142,62 @@ interface PendingWorkerRequest {
   sessionToken: number;
   resolve: (msg: WorkerToMainMessage) => void;
   reject: (err: Error) => void;
-  onProgress?: (message: string) => void;
+  onProgress?: (message: string, loadedBytes?: number, totalBytes?: number) => void;
 }
 
-const byId = <T extends HTMLElement>(id: string): T => {
+const byId = <T extends Element>(id: string): T => {
   const el = document.getElementById(id);
   if (!el) throw new Error(`Missing required element #${id}`);
-  return el as T;
+  return el as unknown as T;
 };
 
-// Shared DOM references.
-const tabAnalyze = byId<HTMLButtonElement>("studio-tab-analyze");
-const tabBuild = byId<HTMLButtonElement>("studio-tab-build");
+// Header & view containers.
+const studioTitle = byId<HTMLHeadingElement>("studio-title");
+const studioLead = byId<HTMLParagraphElement>("studio-lead");
+const studioLiveStatus = byId<HTMLParagraphElement>("studio-live-status");
 const panelAnalyze = byId<HTMLElement>("panel-analyze");
 const panelBuild = byId<HTMLElement>("panel-build");
+const btnOpenBuild = byId<HTMLButtonElement>("btn-open-build");
+const btnBackAnalyze = byId<HTMLButtonElement>("btn-back-analyze");
 
-// Analyze DOM.
+// Source bar DOM.
 const gameSelect = byId<HTMLSelectElement>("analyze-game");
 const optBuiltPack = byId<HTMLOptionElement>("opt-built-pack");
-const localPackInput = byId<HTMLInputElement>("local-pack-input");
-const statusWrap = byId<HTMLDivElement>("analyze-status");
-const statusDot = byId<HTMLElement>("analyze-status-dot");
-const statusText = byId<HTMLSpanElement>("analyze-status-text");
-const analyzeStage = byId<HTMLDivElement>("analyze-stage");
-const analyzeDrop = byId<HTMLDivElement>("analyze-drop");
+const optLocalPack = byId<HTMLOptionElement>("opt-local-pack");
+const sourceSegment = byId<HTMLDivElement>("source-segment");
+const btnSrcSample = byId<HTMLButtonElement>("src-sample");
+const srcSampleLabel = byId<HTMLSpanElement>("src-sample-label");
+const btnSrcUpload = byId<HTMLButtonElement>("src-upload");
+const btnSrcWebcam = byId<HTMLButtonElement>("src-webcam");
 const mediaInput = byId<HTMLInputElement>("media-input");
+const localPackInput = byId<HTMLInputElement>("local-pack-input");
+
+// Stage & overlays DOM.
+const analyzeStage = byId<HTMLDivElement>("analyze-stage");
+const stageChip = byId<HTMLSpanElement>("stage-chip");
+const stageChipDot = byId<HTMLElement>("stage-chip-dot");
+const stageChipText = byId<HTMLSpanElement>("stage-chip-text");
+const stageEmptyDrop = byId<HTMLDivElement>("stage-empty-drop");
+const dropHeading = byId<HTMLHeadingElement>("drop-heading");
+const dropSub = byId<HTMLParagraphElement>("drop-sub");
+const dropFallbackWrap = byId<HTMLParagraphElement>("drop-fallback-wrap");
+const btnTryRiftboundFallback = byId<HTMLButtonElement>("btn-try-riftbound-fallback");
+const btnWebcamFromDrop = byId<HTMLButtonElement>("btn-webcam-from-drop");
+const dropDownloadNote = byId<HTMLParagraphElement>("drop-download-note");
+const stageEmptyWebcam = byId<HTMLDivElement>("stage-empty-webcam");
 const btnWebcamStart = byId<HTMLButtonElement>("btn-webcam-start");
-const btnWebcamStartEmpty = byId<HTMLButtonElement>("btn-webcam-start-empty");
-const btnLoadSample = byId<HTMLButtonElement>("btn-load-sample");
-const btnLoadSampleEmpty = byId<HTMLButtonElement>("btn-load-sample-empty");
-const btnRunLiveSample = byId<HTMLButtonElement>("btn-run-live-sample");
-const btnPlaySampleClip = byId<HTMLButtonElement>("btn-play-sample-clip");
-const btnPlaySampleClipEmpty = byId<HTMLButtonElement>("btn-play-sample-clip-empty");
+const webcamDownloadNote = byId<HTMLParagraphElement>("webcam-download-note");
+const stageEmptyPack = byId<HTMLDivElement>("stage-empty-pack");
+const btnBuildFromPack = byId<HTMLButtonElement>("btn-build-from-pack");
+const stageLoading = byId<HTMLDivElement>("stage-loading");
+const loadingTitle = byId<HTMLHeadingElement>("loading-title");
+const loadingSub = byId<HTMLParagraphElement>("loading-sub");
+const loadingProgress = byId<HTMLDivElement>("loading-progress");
+const loadingProgressFill = byId<HTMLSpanElement>("loading-progress-fill");
+const loadingDetail = byId<HTMLSpanElement>("loading-detail");
+const btnLoadingCancel = byId<HTMLButtonElement>("btn-loading-cancel");
+
+// Active media & hover DOM.
 const analyzeMediaWrap = byId<HTMLDivElement>("analyze-media-wrap");
 const analyzeImg = byId<HTMLImageElement>("analyze-img");
 const analyzeVideo = byId<HTMLVideoElement>("analyze-video");
@@ -173,15 +208,39 @@ const hoverPillArt = byId<HTMLImageElement>("hover-pill-art");
 const hoverPillName = byId<HTMLElement>("hover-pill-name");
 const hoverPillMeta = byId<HTMLSpanElement>("hover-pill-meta");
 const hoverPillAttr = byId<HTMLSpanElement>("hover-pill-attr");
-const analyzeStageBar = byId<HTMLDivElement>("analyze-stage-bar");
-const mediaLabel = byId<HTMLSpanElement>("media-label");
+
+// Transport, webcam bar, caption DOM.
+const stageTransport = byId<HTMLDivElement>("stage-transport");
+const btnPlayPause = byId<HTMLButtonElement>("btn-play-pause");
+const icoPlay = byId<SVGElement>("ico-play");
+const icoPause = byId<SVGElement>("ico-pause");
+const stageTimecodeCur = byId<HTMLSpanElement>("stage-timecode-cur");
+const stageTimecodeDur = byId<HTMLSpanElement>("stage-timecode-dur");
+const stageTicks = byId<HTMLDivElement>("stage-ticks");
+const stageScrubber = byId<HTMLInputElement>("stage-scrubber");
+const toggleAllBoxes = byId<HTMLInputElement>("toggle-all-boxes");
+const stageMediaBar = byId<HTMLDivElement>("stage-media-bar");
+const toggleAllBoxesAlt = byId<HTMLInputElement>("toggle-all-boxes-alt");
 const btnWebcamPause = byId<HTMLButtonElement>("btn-webcam-pause");
 const btnWebcamMirror = byId<HTMLButtonElement>("btn-webcam-mirror");
 const btnWebcamStop = byId<HTMLButtonElement>("btn-webcam-stop");
+const stageCaption = byId<HTMLDivElement>("stage-caption");
+const stageCaptionText = byId<HTMLSpanElement>("stage-caption-text");
+const btnRunLive = byId<HTMLButtonElement>("btn-run-live");
 const btnAnalyzeClear = byId<HTMLButtonElement>("btn-analyze-clear");
-const toggleAllBoxes = byId<HTMLInputElement>("toggle-all-boxes");
 const analyzeError = byId<HTMLParagraphElement>("analyze-error");
-const selectedStateBadge = byId<HTMLSpanElement>("selected-state-badge");
+
+// Unified right-panel DOM.
+const resultPanel = byId<HTMLDivElement>("result-panel");
+const whatYouGetPanel = byId<HTMLDivElement>("what-you-get-panel");
+const tabTimeline = byId<HTMLButtonElement>("tab-timeline");
+const tabDecklist = byId<HTMLButtonElement>("tab-decklist");
+const tabOnscreen = byId<HTMLButtonElement>("tab-onscreen");
+const decklistCountEl = byId<HTMLElement>("decklist-count");
+const detectedCountEl = byId<HTMLElement>("detected-count");
+const panelTimeline = byId<HTMLDivElement>("panel-timeline");
+const panelDecklist = byId<HTMLDivElement>("panel-decklist");
+const panelOnscreen = byId<HTMLDivElement>("panel-onscreen");
 const selectedCardEmpty = byId<HTMLDivElement>("selected-card-empty");
 const selectedCardBody = byId<HTMLDivElement>("selected-card-body");
 const selectedArtFrame = byId<HTMLDivElement>("selected-art-frame");
@@ -192,27 +251,23 @@ const selectedArtFallbackId = byId<HTMLSpanElement>("selected-art-fallback-id");
 const selectedCardName = byId<HTMLElement>("selected-card-name");
 const selectedCardMeta = byId<HTMLSpanElement>("selected-card-meta");
 const selectedCardAttr = byId<HTMLAnchorElement>("selected-card-attr");
-const detectedCount = byId<HTMLSpanElement>("detected-count");
-const detectedEmpty = byId<HTMLParagraphElement>("detected-empty");
-const detectedList = byId<HTMLUListElement>("detected-list");
-const subtabTimeline = byId<HTMLButtonElement>("subtab-timeline");
-const subtabDecklist = byId<HTMLButtonElement>("subtab-decklist");
-const panelTimeline = byId<HTMLDivElement>("panel-timeline");
-const panelDecklist = byId<HTMLDivElement>("panel-decklist");
-const timelineCount = byId<HTMLSpanElement>("timeline-count");
+const selectedStateBadge = byId<HTMLSpanElement>("selected-state-badge");
 const timelineEmpty = byId<HTMLParagraphElement>("timeline-empty");
-const timelineList = byId<HTMLUListElement>("timeline-list");
+const timelineList = byId<HTMLOListElement>("timeline-list");
 const decklistEmpty = byId<HTMLParagraphElement>("decklist-empty");
-const decklistList = byId<HTMLUListElement>("decklist-list");
-const btnCopyChapters = byId<HTMLButtonElement>("btn-copy-chapters");
-const btnExportCsv = byId<HTMLButtonElement>("btn-export-csv");
-const btnExportJson = byId<HTMLButtonElement>("btn-export-json");
-const exportNote = byId<HTMLParagraphElement>("export-note");
+const decklistList = byId<HTMLOListElement>("decklist-list");
+const detectedEmpty = byId<HTMLParagraphElement>("detected-empty");
+const detectedList = byId<HTMLOListElement>("detected-list");
 const decklistBoostBadge = byId<HTMLSpanElement>("decklist-boost-badge");
 const decklistBoostInput = byId<HTMLTextAreaElement>("decklist-boost-input");
 const btnBoostApply = byId<HTMLButtonElement>("btn-boost-apply");
 const btnBoostClear = byId<HTMLButtonElement>("btn-boost-clear");
 const decklistBoostStatus = byId<HTMLParagraphElement>("decklist-boost-status");
+const btnCopyPrimary = byId<HTMLButtonElement>("btn-copy-primary");
+const btnCopyPrimaryLabel = byId<HTMLSpanElement>("btn-copy-primary-label");
+const btnExportCsv = byId<HTMLButtonElement>("btn-export-csv");
+const btnExportJson = byId<HTMLButtonElement>("btn-export-json");
+const exportNote = byId<HTMLParagraphElement>("export-note");
 
 // Build DOM.
 const buildDrop = byId<HTMLDivElement>("build-drop");
@@ -251,6 +306,7 @@ let nextRequestId = 1;
 const pendingRequests = new Map<number, PendingWorkerRequest>();
 let engineLoadToken = 0;
 let activeEngineMeta: ActiveEngineMeta | null = null;
+let modelsLoadedOnce = false;
 let hasBuiltPack = false;
 let lastBuiltZipBytes: ArrayBuffer | null = null;
 let lastBuiltPackId = "";
@@ -258,7 +314,22 @@ let activeBuildToken = 0;
 let buildFiles: File[] = [];
 let buildDecodeDeadline = 0;
 
-// Analyze UI state.
+// Analyze state.
+type SourceMode = "sample" | "upload" | "webcam";
+type MediaMode = "none" | "recorded-clip" | "sample-photo" | "image" | "video" | "webcam";
+type ResultTab = "timeline" | "decklist" | "onscreen";
+
+let sourceMode: SourceMode = "sample";
+let mediaMode: MediaMode = "none";
+let activeResultTab: ResultTab = "timeline";
+let lastRealGameValue = "riftbound";
+let activeSampleGames = new Map<RemoteGameKey, SampleGameEntry>();
+let sampleReplayCache = new Map<RemoteGameKey, SampleReplayData>();
+let activeSampleKey: RemoteGameKey | null = null;
+let activeRecordedReplay: SampleReplayData | null = null;
+let lastRecordedFrameIdx = -1;
+let loadingCancelRestoreSample: RemoteGameKey | null = null;
+
 let boostRawLines: string[] = [];
 let lastRawStageBoxes: readonly WorkerStageBox[] = [];
 let lastStageBoxes: StageBox[] = [];
@@ -267,8 +338,6 @@ let lastAppearances: readonly CardAppearance[] = [];
 let hoveredBoxIdx: number | null = null;
 let selectedBoxIdx: number | null = null;
 let selectedCardId: string | null = null;
-let activeSampleGames = new Map<RemoteGameKey, SampleGameEntry>();
-let activeSampleKey: RemoteGameKey | null = null;
 let seekHighlight: {
   box: { x: number; y: number; width: number; height: number };
   cardId: string;
@@ -276,15 +345,11 @@ let seekHighlight: {
   tSec: number;
 } | null = null;
 let lastHandPolys: ReadonlyArray<readonly Point[]> = [];
-let replayTab: "timeline" | "decklist" = "timeline";
 let lastTimelineSignature = "";
-let lastTimelineTotal = 0;
-let lastDecklistUnique = 0;
 const lastStateByCardId = new Map<string, { state: "lock" | "rot" | "hold"; tiltDeg: number }>();
 
-// Media state.
-let mediaMode: "none" | "sample" | "image" | "video" | "webcam" = "none";
 let mediaObjectUrl: string | null = null;
+let activeMediaFilename = "";
 let webcamStream: MediaStream | null = null;
 let webcamStartToken = 0;
 let webcamPaused = false;
@@ -293,8 +358,8 @@ let loopTimer: number | null = null;
 let loopGeneration = 0;
 let analyzeInFlight = false;
 let lastWebcamStartMs = 0;
+let scrubberDragging = false;
 
-// Pointer rAF throttling state.
 let pointerRafId: number | null = null;
 let pendingPointer: { clientX: number; clientY: number } | null = null;
 let lastPointerPos: { clientX: number; clientY: number } | null = null;
@@ -305,13 +370,22 @@ let buildingPack = false;
 
 const offscreenCanvas = document.createElement("canvas");
 const offscreenCtx = offscreenCanvas.getContext("2d", { willReadFrequently: true });
+const reducedMotionMql = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 // ---- Utilities ---------------------------------------------------------------
 
-function setStatus(tone: "idle" | "busy" | "ready" | "error", text: string): void {
-  statusWrap.dataset.tone = tone;
-  statusDot.dataset.tone = tone;
-  statusText.textContent = text;
+function announce(text: string): void {
+  studioLiveStatus.textContent = text;
+}
+
+function setStageChip(tone: "ready" | "busy" | "error", text: string | null): void {
+  if (!text) {
+    stageChip.hidden = true;
+    return;
+  }
+  stageChipDot.dataset.tone = tone;
+  stageChipText.textContent = text;
+  stageChip.hidden = false;
 }
 
 function showError(el: HTMLElement, text: string | null): void {
@@ -319,15 +393,77 @@ function showError(el: HTMLElement, text: string | null): void {
   el.hidden = text === null;
 }
 
+function isRemoteGame(val: string): val is RemoteGameKey {
+  return val in REMOTE_GAMES;
+}
+
+function currentGameLabel(): string {
+  const val = gameSelect.value;
+  if (isRemoteGame(val)) return REMOTE_GAMES[val].label;
+  if (val === "built" && optBuiltPack.textContent) return optBuiltPack.textContent.replace(/\s*\(in memory\)$/, "");
+  if (val === "local-pack" && optLocalPack.textContent) return optLocalPack.textContent.replace(/\s*\(local folder\)$/, "");
+  return "selected game";
+}
+
 function currentEngineTarget(): EngineTarget {
   const choice = gameSelect.value;
   if (choice === "built") return { kind: "built" };
   if (choice === "local-pack") return { kind: "local-pack" };
-  const key: RemoteGameKey = choice in REMOTE_GAMES ? (choice as RemoteGameKey) : "riftbound";
+  const key: RemoteGameKey = isRemoteGame(choice) ? choice : "riftbound";
   return { kind: "remote", key };
 }
 
+function showOutlinesEnabled(): boolean {
+  return toggleAllBoxes.checked;
+}
+
+function syncOutlineToggles(checked: boolean): void {
+  toggleAllBoxes.checked = checked;
+  toggleAllBoxesAlt.checked = checked;
+}
+
+function showStageLoading(title: string, sub: string, detail: string, pct: number | null): void {
+  loadingTitle.textContent = title;
+  loadingSub.textContent = sub;
+  loadingDetail.textContent = detail;
+  const clamped = pct === null ? 15 : Math.max(4, Math.min(100, Math.round(pct)));
+  loadingProgress.setAttribute("aria-valuenow", String(clamped));
+  loadingProgressFill.style.width = `${clamped}%`;
+  stageLoading.hidden = false;
+}
+
+function updateStageLoadingProgress(message: string, loadedBytes?: number, totalBytes?: number): void {
+  if (stageLoading.hidden) return;
+  if (typeof loadedBytes === "number" && typeof totalBytes === "number" && totalBytes > 0) {
+    const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+    const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+    const pct = Math.max(4, Math.min(99, Math.round((loadedBytes / totalBytes) * 100)));
+    loadingProgress.setAttribute("aria-valuenow", String(pct));
+    loadingProgressFill.style.width = `${pct}%`;
+    loadingDetail.textContent = `${loadedMb} of ${totalMb} MB · one time, then kept on this device`;
+  } else {
+    loadingDetail.textContent = message;
+  }
+}
+
+function hideStageLoading(): void {
+  stageLoading.hidden = true;
+  loadingCancelRestoreSample = null;
+}
+
+function updateDownloadFootnotes(): void {
+  const readyText = "Card recognizer is ready on this device. Your media never leaves this browser.";
+  const coldDrop =
+    "First run downloads the card recognizer (31 MB) and this game's card list once. Your file never leaves this device.";
+  const coldCam =
+    "First run downloads the card recognizer (31 MB) and this game's card list once. Video never leaves this device.";
+  dropDownloadNote.textContent = modelsLoadedOnce ? readyText : coldDrop;
+  webcamDownloadNote.textContent = modelsLoadedOnce ? readyText : coldCam;
+}
+
 function applyEngineMetadata(meta: EngineMetadata): ActiveEngineMeta {
+  modelsLoadedOnce = true;
+  updateDownloadFootnotes();
   const next: ActiveEngineMeta = {
     key: meta.key,
     label: meta.label,
@@ -370,15 +506,16 @@ function renderBoostSummary(boost: BoostSummary): void {
     return;
   }
   if (!activeEngineMeta || activeEngineMeta.key !== gameSelect.value) {
-    decklistBoostBadge.hidden = true;
-    decklistBoostStatus.textContent = `${boost.totalLines} line${boost.totalLines === 1 ? "" : "s"} queued · applies once game loads.`;
+    decklistBoostBadge.textContent = `${boost.totalLines} queued`;
+    decklistBoostBadge.hidden = false;
+    decklistBoostStatus.textContent = `${boost.totalLines} line${boost.totalLines === 1 ? "" : "s"} queued · applies when live recognition runs.`;
     decklistBoostStatus.hidden = false;
     return;
   }
   if (boost.boostedCount > 0) {
     decklistBoostBadge.textContent = `${boost.boostedCount} boosted`;
     decklistBoostBadge.hidden = false;
-    decklistBoostStatus.textContent = `Matched ${boost.matchedLines} of ${boost.totalLines} lines · +${DECKLIST_BOOST_DELTA.toFixed(2)} soft boost active`;
+    decklistBoostStatus.textContent = `Matched ${boost.matchedLines} of ${boost.totalLines} lines · soft boost active.`;
   } else {
     decklistBoostBadge.hidden = true;
     decklistBoostStatus.textContent = `Matched 0 of ${boost.totalLines} lines in ${activeEngineMeta.label}.`;
@@ -429,9 +566,13 @@ function previewLocalBoost(): void {
   });
 }
 
-function resolveCardArt(cardId: string | null, sampleHint?: { thumb: string | null; landscape: boolean }): ResolvedCardArt | null {
+function resolveCardArt(
+  cardId: string | null,
+  sampleHint?: { thumb: string | null; landscape: boolean },
+): ResolvedCardArt | null {
   if (!cardId) return null;
   const choice = gameSelect.value;
+
   if (activeEngineMeta && activeEngineMeta.key === choice && activeEngineMeta.artTemplate) {
     const ext = activeEngineMeta.externalIdsById.get(cardId);
     const url = resolvePackCardArtUrl(activeEngineMeta.artTemplate, {
@@ -454,6 +595,30 @@ function resolveCardArt(cardId: string | null, sampleHint?: { thumb: string | nu
       }
     }
   }
+
+  if (activeRecordedReplay && activeRecordedReplay.game === choice && activeRecordedReplay.artTemplate) {
+    const ext = activeRecordedReplay.externalIds.get(cardId);
+    const url = resolvePackCardArtUrl(activeRecordedReplay.artTemplate, {
+      id: cardId,
+      ...(ext ? { externalIds: ext } : {}),
+    });
+    if (url) {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "https:" && ALLOWED_ART_HOSTS.has(parsed.hostname.toLowerCase())) {
+          return {
+            url: parsed.href,
+            attribution: activeRecordedReplay.artTemplate.attribution,
+            attributionUrl: activeRecordedReplay.artTemplate.attributionUrl ?? null,
+            landscape: Boolean(sampleHint?.landscape),
+          };
+        }
+      } catch {
+        // Ignore unparseable resolved URL.
+      }
+    }
+  }
+
   if (sampleHint?.thumb) {
     const safeLocal = safeMediaUrl(sampleHint.thumb);
     if (safeLocal) {
@@ -465,6 +630,7 @@ function resolveCardArt(cardId: string | null, sampleHint?: { thumb: string | nu
       };
     }
   }
+
   const activeSample = activeSampleKey ? activeSampleGames.get(activeSampleKey) : undefined;
   if (choice === activeSampleKey && activeSample?.thumbsById.has(cardId)) {
     const hit = activeSample.thumbsById.get(cardId)!;
@@ -475,6 +641,7 @@ function resolveCardArt(cardId: string | null, sampleHint?: { thumb: string | nu
       landscape: hit.landscape,
     };
   }
+
   if (choice === "riftbound" && SAFE_CARD_ID_RE.test(cardId)) {
     return {
       url: `https://assets.riftsight.gg/cards/${encodeURIComponent(cardId)}.webp`,
@@ -484,18 +651,6 @@ function resolveCardArt(cardId: string | null, sampleHint?: { thumb: string | nu
     };
   }
   return null;
-}
-
-function syncSampleButtons(): void {
-  const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : null;
-  const sample = key ? activeSampleGames.get(key) : undefined;
-  const hasSample = sample !== undefined;
-  const hasSampleClip = Boolean(sample?.sampleClip);
-  btnLoadSample.hidden = !hasSample || mediaMode === "sample";
-  btnLoadSampleEmpty.hidden = !hasSample;
-  btnRunLiveSample.hidden = mediaMode !== "sample";
-  btnPlaySampleClip.hidden = !hasSampleClip;
-  btnPlaySampleClipEmpty.hidden = !hasSampleClip;
 }
 
 function downloadBlob(blob: Blob, filename: string): void {
@@ -519,6 +674,138 @@ function cancelPendingPointer(): void {
     pointerRafId = null;
   }
   pendingPointer = null;
+}
+
+// ---- Source Controls, Empty States & Right Panel Chrome ----------------------
+
+function sampleForCurrentGame(): SampleGameEntry | null {
+  const val = gameSelect.value;
+  if (!isRemoteGame(val)) return null;
+  return activeSampleGames.get(val) ?? null;
+}
+
+function syncSourceControls(): void {
+  const isOwnFolder = gameSelect.value === OPEN_LOCAL_FOLDER_VALUE;
+  sourceSegment.dataset.disabled = String(isOwnFolder);
+  const sample = sampleForCurrentGame();
+  const hasSample = sample !== null;
+  const hasClip = Boolean(sample?.sampleClip);
+
+  btnSrcSample.hidden = !hasSample;
+  srcSampleLabel.textContent = hasClip ? "Sample match" : "Sample photo";
+
+  if (!hasSample && sourceMode === "sample") {
+    sourceMode = "upload";
+  }
+
+  btnSrcSample.setAttribute("aria-pressed", String(!isOwnFolder && sourceMode === "sample"));
+  btnSrcUpload.setAttribute("aria-pressed", String(!isOwnFolder && sourceMode === "upload"));
+  btnSrcWebcam.setAttribute("aria-pressed", String(!isOwnFolder && sourceMode === "webcam"));
+
+  // Honest game-aware empty-drop copy (never promise a sample for MTG or Lorcana).
+  const gameVal = gameSelect.value;
+  if (isRemoteGame(gameVal) && !hasSample) {
+    const cfg = REMOTE_GAMES[gameVal];
+    dropHeading.textContent = `Drop a ${cfg.label} clip or photo`;
+    dropSub.textContent = `There is no sample match for ${cfg.label} yet (${cfg.countLabel} cards ready on your device). Drop a file, paste with Cmd+V / Ctrl+V, or hold a card up to your webcam.`;
+    dropFallbackWrap.hidden = !activeSampleGames.has("riftbound");
+  } else {
+    dropHeading.textContent = "Drop a clip or photo";
+    dropSub.textContent = "Or paste a screenshot with Cmd+V / Ctrl+V. MP4, WebM, MOV, PNG, JPG, or WebP.";
+    dropFallbackWrap.hidden = true;
+  }
+}
+
+function syncEmptyOverlays(): void {
+  const hasMedia = mediaMode !== "none";
+  analyzeStage.dataset.empty = String(!hasMedia);
+  analyzeMediaWrap.hidden = !hasMedia;
+  resultPanel.hidden = !hasMedia;
+  whatYouGetPanel.hidden = hasMedia;
+
+  if (hasMedia) {
+    stageEmptyDrop.hidden = true;
+    stageEmptyWebcam.hidden = true;
+    stageEmptyPack.hidden = true;
+    return;
+  }
+
+  stageChip.hidden = true;
+  stageTransport.hidden = true;
+  stageMediaBar.hidden = true;
+  stageCaption.hidden = true;
+  btnRunLive.hidden = true;
+  btnAnalyzeClear.hidden = true;
+
+  const isOwnFolder = gameSelect.value === OPEN_LOCAL_FOLDER_VALUE;
+  stageEmptyPack.hidden = !isOwnFolder;
+  stageEmptyWebcam.hidden = isOwnFolder || sourceMode !== "webcam";
+  stageEmptyDrop.hidden = isOwnFolder || sourceMode === "webcam";
+}
+
+function isPhotoMode(): boolean {
+  return mediaMode === "sample-photo" || mediaMode === "image";
+}
+
+function syncResultChromeForMedia(): void {
+  const photo = isPhotoMode();
+  tabTimeline.hidden = photo;
+  tabDecklist.hidden = photo;
+  tabOnscreen.hidden = false;
+
+  if (photo && activeResultTab !== "onscreen") {
+    setResultTab("onscreen");
+  } else if (!photo && (mediaMode === "recorded-clip" || mediaMode === "video" || mediaMode === "webcam")) {
+    // Keep user's selected tab if valid; default to Timeline when entering moving media.
+  }
+
+  btnCopyPrimaryLabel.textContent = photo ? "Copy card list" : "Copy YouTube timestamps";
+  updateExportButtonState();
+}
+
+function setResultTab(tab: ResultTab): void {
+  const photo = isPhotoMode();
+  const effective: ResultTab = photo ? "onscreen" : tab;
+  activeResultTab = effective;
+
+  const pairs: readonly [ResultTab, HTMLButtonElement, HTMLDivElement][] = [
+    ["timeline", tabTimeline, panelTimeline],
+    ["decklist", tabDecklist, panelDecklist],
+    ["onscreen", tabOnscreen, panelOnscreen],
+  ];
+  for (const [id, btn, panel] of pairs) {
+    const selected = id === effective;
+    btn.setAttribute("aria-selected", String(selected));
+    btn.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+  }
+}
+
+for (const [id, btn] of [
+  ["timeline", tabTimeline],
+  ["decklist", tabDecklist],
+  ["onscreen", tabOnscreen],
+] as const) {
+  btn.addEventListener("click", () => setResultTab(id));
+  btn.addEventListener("keydown", (event) => {
+    const visibleTabs = [tabTimeline, tabDecklist, tabOnscreen].filter((t) => !t.hidden);
+    if (visibleTabs.length <= 1) return;
+    const cur = visibleTabs.indexOf(btn);
+    if (cur < 0) return;
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (cur + 1) % visibleTabs.length;
+    else if (event.key === "ArrowLeft") nextIdx = (cur - 1 + visibleTabs.length) % visibleTabs.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = visibleTabs.length - 1;
+    if (nextIdx >= 0) {
+      event.preventDefault();
+      const target = visibleTabs[nextIdx]!;
+      const targetId: ResultTab =
+        target === tabTimeline ? "timeline" : target === tabDecklist ? "decklist" : "onscreen";
+      setResultTab(targetId);
+      target.focus();
+    }
+  });
 }
 
 // ---- Worker lifecycle --------------------------------------------------------
@@ -550,6 +837,7 @@ function handleWorkerFailure(worker: Worker, message: string): void {
   activeEngineMeta = null;
   buildFiles = [];
   stopLoop();
+  hideStageLoading();
   rejectPendingRequests(new Error(message));
   try {
     worker.terminate();
@@ -559,11 +847,11 @@ function handleWorkerFailure(worker: Worker, message: string): void {
   if (buildingPack) {
     buildingPack = false;
     btnBuildCancel.hidden = true;
-    btnBuildPack.disabled = queuedCards.length === 0;
+    syncBuildButtonLabel();
     showError(buildError, message);
     buildProgressText.textContent = "Build failed.";
   } else if (mediaMode !== "none") {
-    setStatus("error", "Local recognizer worker failed.");
+    setStageChip("error", "Recognizer stopped");
     showError(analyzeError, message);
   }
 }
@@ -640,7 +928,7 @@ function handleWorkerMessage(msg: WorkerToMainMessage): void {
     if (msg.buildToken === activeBuildToken) {
       buildingPack = false;
       btnBuildCancel.hidden = true;
-      btnBuildPack.disabled = queuedCards.length === 0;
+      syncBuildButtonLabel();
       hasBuiltPack = true;
       lastBuiltZipBytes = msg.zipBytes;
       lastBuiltPackId = msg.packId;
@@ -661,7 +949,7 @@ function handleWorkerMessage(msg: WorkerToMainMessage): void {
     if (msg.buildToken === activeBuildToken) {
       buildingPack = false;
       btnBuildCancel.hidden = true;
-      btnBuildPack.disabled = queuedCards.length === 0;
+      syncBuildButtonLabel();
       buildProgressText.textContent = "Build cancelled.";
     }
     pendingRequests.delete(msg.requestId);
@@ -671,7 +959,7 @@ function handleWorkerMessage(msg: WorkerToMainMessage): void {
     if (msg.buildToken === activeBuildToken) {
       buildingPack = false;
       btnBuildCancel.hidden = true;
-      btnBuildPack.disabled = queuedCards.length === 0;
+      syncBuildButtonLabel();
       showError(buildError, msg.message);
       buildProgressText.textContent = "Build failed.";
     }
@@ -684,7 +972,7 @@ function handleWorkerMessage(msg: WorkerToMainMessage): void {
 
   if (msg.type === "progress") {
     if (msg.sessionToken === pending.sessionToken && msg.sessionToken === engineLoadToken) {
-      pending.onProgress?.(msg.message);
+      pending.onProgress?.(msg.message, msg.loadedBytes, msg.totalBytes);
     }
     return;
   }
@@ -717,7 +1005,7 @@ function getWorker(): Worker {
 function sendWorkerRequest<T extends WorkerToMainMessage>(
   msg: MainToWorkerMessage & { readonly requestId: number; readonly sessionToken: number },
   transfer: Transferable[] = [],
-  onProgress?: (message: string) => void,
+  onProgress?: (message: string, loadedBytes?: number, totalBytes?: number) => void,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     pendingRequests.set(msg.requestId, {
@@ -739,31 +1027,43 @@ function ownedArrayBuffer(view: Uint8ClampedArray | Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-// ---- Mode switching ----------------------------------------------------------
+// ---- Studio View Switching (Analyze vs #build) -------------------------------
 
-function setStudioMode(
-  mode: "analyze" | "build",
+function setStudioView(
+  view: "analyze" | "build",
   updateHash = true,
   opts?: { suppressAutoSample?: boolean },
 ): void {
-  const isAnalyze = mode === "analyze";
+  const isAnalyze = view === "analyze";
   if (!isAnalyze) {
+    engineLoadToken += 1;
     webcamStartToken += 1;
+    hideStageLoading();
     if (mediaMode !== "none") {
       stopMedia();
-      setStatus("idle", "Choose a photo, clip, or webcam to start.");
+    } else if (studioWorker) {
+      studioWorker.postMessage({ type: "resetScanner", sessionToken: engineLoadToken } satisfies MainToWorkerMessage);
     }
+    studioTitle.textContent = "Build a game pack.";
+    studioLead.textContent = "Drop card images, name your game, and build a verified pack right in your browser.";
+  } else {
+    studioTitle.textContent = "Every card in your match, named and timestamped.";
+    studioLead.textContent = "Clip, photo, or webcam in. Timeline, decklist, and YouTube timestamps out.";
   }
-  tabAnalyze.setAttribute("aria-selected", String(isAnalyze));
-  tabAnalyze.tabIndex = isAnalyze ? 0 : -1;
-  tabBuild.setAttribute("aria-selected", String(!isAnalyze));
-  tabBuild.tabIndex = isAnalyze ? -1 : 0;
   panelAnalyze.hidden = !isAnalyze;
   panelBuild.hidden = isAnalyze;
-  statusWrap.hidden = !isAnalyze;
-  if (isAnalyze && mediaMode === "none" && !opts?.suppressAutoSample) {
-    const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : null;
-    if (key && activeSampleGames.has(key)) openSampleGame(key);
+  if (isAnalyze) {
+    if (gameSelect.value === OPEN_LOCAL_FOLDER_VALUE) {
+      gameSelect.value = lastRealGameValue;
+    }
+    syncSourceControls();
+    if (mediaMode === "none" && !opts?.suppressAutoSample && sourceMode === "sample") {
+      const sample = sampleForCurrentGame();
+      if (sample) void openBestSampleForGame(sample.id);
+      else syncEmptyOverlays();
+    } else {
+      syncEmptyOverlays();
+    }
   }
   if (updateHash) {
     const nextHash = isAnalyze ? "#analyze" : "#build";
@@ -771,26 +1071,13 @@ function setStudioMode(
   }
 }
 
-tabAnalyze.tabIndex = 0;
-tabBuild.tabIndex = -1;
-tabAnalyze.addEventListener("click", () => setStudioMode("analyze"));
-tabBuild.addEventListener("click", () => setStudioMode("build"));
-for (const tab of [tabAnalyze, tabBuild]) {
-  tab.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowRight" || event.key === "ArrowLeft" || event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      const target =
-        event.key === "Home" ? tabAnalyze
-        : event.key === "End" ? tabBuild
-        : tab === tabAnalyze ? tabBuild : tabAnalyze;
-      setStudioMode(target === tabAnalyze ? "analyze" : "build");
-      target.focus();
-    }
-  });
-}
+btnOpenBuild.addEventListener("click", () => setStudioView("build"));
+btnBuildFromPack.addEventListener("click", () => setStudioView("build"));
+btnBackAnalyze.addEventListener("click", () => setStudioView("analyze"));
+
 window.addEventListener("hashchange", () => {
-  if (location.hash === "#build") setStudioMode("build", false);
-  else if (location.hash === "#analyze") setStudioMode("analyze", false);
+  if (location.hash === "#build") setStudioView("build", false);
+  else if (location.hash === "#analyze") setStudioView("analyze", false);
 });
 
 window.addEventListener("blur", () => {
@@ -814,9 +1101,12 @@ window.addEventListener("pagehide", () => {
   terminateWorker();
 });
 
-// ---- Engine coordination via worker ------------------------------------------
+// ---- Engine Coordination via Worker ------------------------------------------
 
-async function ensureActiveEngine(): Promise<ActiveEngineMeta | null> {
+async function ensureActiveEngine(
+  contextLabel: string,
+  restoreSampleOnCancel: RemoteGameKey | null = null,
+): Promise<ActiveEngineMeta | null> {
   const token = engineLoadToken;
   const choice = gameSelect.value;
   const target = currentEngineTarget();
@@ -824,41 +1114,91 @@ async function ensureActiveEngine(): Promise<ActiveEngineMeta | null> {
   if (activeEngineMeta && activeEngineMeta.key === choice) return activeEngineMeta;
 
   showError(analyzeError, null);
-  resetTimelineUi();
-  const label =
-    target.kind === "remote" ? REMOTE_GAMES[target.key].label
-    : choice === "built" ? "built pack"
-    : "local pack";
-  setStatus("busy", `Loading ${label} & shared models in background worker...`);
-
-  const reply = await sendWorkerRequest<WorkerToMainMessage>(
-    {
-      type: "ensureEngine",
-      requestId: nextRequestId++,
-      sessionToken: token,
-      target,
-      boostLines: boostRawLines,
-    },
-    [],
-    (message) => {
-      if (isCurrent()) setStatus("busy", message);
-    },
+  loadingCancelRestoreSample = restoreSampleOnCancel;
+  const label = currentGameLabel();
+  showStageLoading(
+    modelsLoadedOnce ? `Loading ${label}` : "Getting the card recognizer",
+    contextLabel,
+    modelsLoadedOnce ? `Loading ${label} card index...` : "Starting download (~31 MB one time)...",
+    modelsLoadedOnce ? 35 : 8,
   );
-  if (!isCurrent() || reply.type === "stale") return null;
-  if (reply.type !== "engineReady") return null;
-  const meta = applyEngineMetadata(reply.metadata);
-  renderBoostSummary(reply.boost);
-  const countText =
-    meta.key === "built" || meta.key === "local-pack"
-      ? `${meta.cardCount} cards`
-      : `${meta.cardCount.toLocaleString()} cards`;
-  setStatus("ready", `${meta.label} ready (${countText}, ${meta.ep}).`);
-  return meta;
+  setStageChip("busy", "Loading recognizer...");
+
+  try {
+    const reply = await sendWorkerRequest<WorkerToMainMessage>(
+      {
+        type: "ensureEngine",
+        requestId: nextRequestId++,
+        sessionToken: token,
+        target,
+        boostLines: boostRawLines,
+      },
+      [],
+      (message, loadedBytes, totalBytes) => {
+        if (isCurrent()) updateStageLoadingProgress(message, loadedBytes, totalBytes);
+      },
+    );
+    if (!isCurrent() || reply.type === "stale") return null;
+    if (reply.type !== "engineReady") return null;
+    const meta = applyEngineMetadata(reply.metadata);
+    if (boostRawLines.length > 0 && reply.boost.totalLines === 0) {
+      previewLocalBoost();
+      void sendWorkerRequest<WorkerToMainMessage>({
+        type: "setBoost",
+        requestId: nextRequestId++,
+        sessionToken: token,
+        boostLines: boostRawLines,
+      })
+        .then((boostReply) => {
+          if (isCurrent() && boostReply.type === "boostResult") {
+            renderBoostSummary(boostReply.boost);
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      renderBoostSummary(reply.boost);
+    }
+    hideStageLoading();
+    announce(`${meta.label} ready on ${meta.ep}.`);
+    return meta;
+  } catch (err) {
+    if (isCurrent()) hideStageLoading();
+    throw err;
+  }
 }
+
+btnLoadingCancel.addEventListener("click", () => {
+  const restoreKey = loadingCancelRestoreSample;
+  engineLoadToken += 1;
+  webcamStartToken += 1;
+  hideStageLoading();
+  stopMedia();
+  if (restoreKey && activeSampleGames.has(restoreKey)) {
+    sourceMode = "sample";
+    syncSourceControls();
+    void openBestSampleForGame(restoreKey);
+  } else {
+    syncSourceControls();
+    syncEmptyOverlays();
+  }
+  announce("Loading cancelled.");
+});
+
+// ---- Game & Source Switching -------------------------------------------------
 
 gameSelect.addEventListener("change", () => {
   engineLoadToken += 1;
   const token = engineLoadToken;
+  const choice = gameSelect.value;
+
+  if (choice === OPEN_LOCAL_FOLDER_VALUE) {
+    stopMedia();
+    syncSourceControls();
+    syncEmptyOverlays();
+    return;
+  }
+
+  lastRealGameValue = choice;
   stopLoop();
   activeEngineMeta = null;
   lastRawStageBoxes = [];
@@ -880,37 +1220,87 @@ gameSelect.addEventListener("change", () => {
     studioWorker.postMessage({ type: "resetScanner", sessionToken: token, clearEngine: true } satisfies MainToWorkerMessage);
   }
 
-  const choice = gameSelect.value;
-  const sampleKey = choice in REMOTE_GAMES ? (choice as RemoteGameKey) : null;
-  const isSampleMedia = mediaMode === "sample" || (mediaMode === "video" && activeSampleKey !== null);
-  if ((isSampleMedia || mediaMode === "none") && sampleKey && activeSampleGames.has(sampleKey)) {
-    openSampleGame(sampleKey);
-    return;
-  }
-  if (isSampleMedia) {
+  const wasSampleOrEmpty =
+    mediaMode === "none" ||
+    mediaMode === "recorded-clip" ||
+    mediaMode === "sample-photo" ||
+    (mediaMode === "video" && activeSampleKey !== null) ||
+    (mediaMode === "image" && activeSampleKey !== null);
+
+  if (wasSampleOrEmpty) {
     stopMedia();
-    syncSampleButtons();
-    setStatus("idle", "Choose a photo, clip, or webcam to analyze with this pack.");
+    const sample = sampleForCurrentGame();
+    if (sample && sourceMode === "sample") {
+      syncSourceControls();
+      void openBestSampleForGame(sample.id);
+    } else if (sample && sourceMode !== "webcam") {
+      sourceMode = "sample";
+      syncSourceControls();
+      void openBestSampleForGame(sample.id);
+    } else {
+      if (!sample && sourceMode === "sample") sourceMode = "upload";
+      syncSourceControls();
+      syncEmptyOverlays();
+    }
     return;
   }
-  syncSampleButtons();
-  if (mediaMode !== "none") {
-    void ensureActiveEngine()
+
+  syncSourceControls();
+  if (mediaMode === "image") {
+    void analyzeCurrentImage();
+  } else if (mediaMode === "video" || mediaMode === "webcam") {
+    void ensureActiveEngine(`Switching to ${currentGameLabel()}...`)
       .then((meta) => {
         if (!meta || token !== engineLoadToken || gameSelect.value !== choice) return;
-        if (mediaMode === "image") void analyzeCurrentImage();
-        else if ((mediaMode === "video" || mediaMode === "webcam") && !analyzeVideo.paused && !analyzeVideo.ended) {
-          startVideoLoop();
-        }
+        updateLiveStageChip(meta.ep);
+        if (!analyzeVideo.paused && !analyzeVideo.ended) startVideoLoop();
       })
       .catch((err) => {
         if (token !== engineLoadToken || gameSelect.value !== choice) return;
-        setStatus("error", "Could not load selected game.");
+        setStageChip("error", "Could not load game");
         showError(analyzeError, err instanceof Error ? err.message : String(err));
       });
-  } else {
-    setStatus("idle", "Choose a photo, clip, or webcam to start.");
   }
+});
+
+btnSrcSample.addEventListener("click", () => {
+  if (gameSelect.value === OPEN_LOCAL_FOLDER_VALUE) return;
+  const sample = sampleForCurrentGame();
+  if (!sample) return;
+  sourceMode = "sample";
+  syncSourceControls();
+  void openBestSampleForGame(sample.id);
+});
+
+btnSrcUpload.addEventListener("click", () => {
+  if (gameSelect.value === OPEN_LOCAL_FOLDER_VALUE) return;
+  sourceMode = "upload";
+  stopMedia();
+  syncSourceControls();
+  syncEmptyOverlays();
+});
+
+btnSrcWebcam.addEventListener("click", () => {
+  if (gameSelect.value === OPEN_LOCAL_FOLDER_VALUE) return;
+  sourceMode = "webcam";
+  stopMedia();
+  syncSourceControls();
+  syncEmptyOverlays();
+});
+
+btnWebcamFromDrop.addEventListener("click", () => {
+  sourceMode = "webcam";
+  syncSourceControls();
+  void startWebcam();
+});
+
+btnTryRiftboundFallback.addEventListener("click", () => {
+  if (!activeSampleGames.has("riftbound")) return;
+  gameSelect.value = "riftbound";
+  lastRealGameValue = "riftbound";
+  sourceMode = "sample";
+  syncSourceControls();
+  void openBestSampleForGame("riftbound");
 });
 
 // Load a local Pack v1 folder into Analyze mode (validated inside the worker).
@@ -959,13 +1349,16 @@ localPackInput.addEventListener("change", async () => {
 
     const [catBytes, bankBytes] = await Promise.all([catFile.arrayBuffer(), bankFile.arrayBuffer()]);
     if (engineLoadToken !== startToken) return;
-    if (mediaMode === "sample" || (mediaMode === "video" && activeSampleKey !== null)) {
-      stopMedia();
-    }
+    stopMedia();
     engineLoadToken += 1;
     const token = engineLoadToken;
     resetDecklistBoost();
-    setStatus("busy", "Verifying local pack in background worker...");
+    showStageLoading(
+      "Verifying your pack folder",
+      "Checking manifest, catalog, and embedding hashes locally.",
+      "Verifying pack...",
+      25,
+    );
     const reply = await sendWorkerRequest<WorkerToMainMessage>(
       {
         type: "registerLocalPack",
@@ -977,32 +1370,30 @@ localPackInput.addEventListener("change", async () => {
         boostLines: boostRawLines,
       },
       [catBytes, bankBytes],
-      (message) => {
-        if (token === engineLoadToken) setStatus("busy", message);
+      (message, loadedBytes, totalBytes) => {
+        if (token === engineLoadToken) updateStageLoadingProgress(message, loadedBytes, totalBytes);
       },
     );
     if (token !== engineLoadToken || reply.type === "stale") return;
     if (reply.type !== "packRegistered") return;
 
-    let opt = document.getElementById("opt-local-pack") as HTMLOptionElement | null;
-    if (!opt) {
-      opt = document.createElement("option");
-      opt.id = "opt-local-pack";
-      opt.value = "local-pack";
-      gameSelect.append(opt);
-    }
-    opt.textContent = `${reply.label} (local folder)`;
+    hideStageLoading();
+    optLocalPack.hidden = false;
+    optLocalPack.textContent = `${reply.label} (local folder)`;
     gameSelect.value = "local-pack";
-    const meta = applyEngineMetadata(reply.metadata);
-    setStatus("ready", `${meta.label} ready (${meta.cardCount} cards, ${meta.ep}).`);
-    if (mediaMode === "image") await analyzeCurrentImage();
+    lastRealGameValue = "local-pack";
+    sourceMode = "upload";
+    applyEngineMetadata(reply.metadata);
+    syncSourceControls();
+    syncEmptyOverlays();
+    announce(`${reply.label} loaded with ${reply.cardCount} cards.`);
   } catch (err) {
-    setStatus("error", "Local pack rejected.");
+    hideStageLoading();
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   }
 });
 
-// ---- Frame capture, drawing & hover ------------------------------------------
+// ---- Frame Capture, Drawing & Hover ------------------------------------------
 
 function captureSourceFrame(
   source: HTMLImageElement | HTMLVideoElement,
@@ -1043,30 +1434,11 @@ function materializeStageBoxes(rawBoxes: readonly WorkerStageBox[], frameW: numb
   }));
 }
 
-function stateBadgeLabel(state: "lock" | "rot" | "hold" | "hand", tiltDeg = 0): string {
-  if (state === "rot") return tiltDeg >= 12 ? `Rotated · ${Math.round(tiltDeg)}°` : "Rotated";
-  if (state === "hold") return "Held";
-  if (state === "hand") return "Hand";
-  return "Locked";
-}
-
 function canonicalStateLabel(state: "lock" | "rot" | "hold" | "hand"): string {
   if (state === "rot") return "Rotated";
   if (state === "hold") return "Held";
   if (state === "hand") return "Hand";
   return "Locked";
-}
-
-function normalizeSampleMetaLine(cardId: string, rawStateLabel: string, state: "lock" | "rot" | "hold"): string {
-  const base = canonicalStateLabel(state);
-  const scoreMatch = /(?:^|[^0-9])(0\.[0-9]+|1(?:\.0+)?)(?![0-9]|\.[0-9]|\s*°)/.exec(rawStateLabel);
-  if (scoreMatch) {
-    const val = Number(scoreMatch[1]);
-    if (Number.isFinite(val) && val > 0 && val <= 1) {
-      return `${cardId} · ${base} · ${Math.round(val * 100)}%`;
-    }
-  }
-  return `${cardId} · ${base}`;
 }
 
 function stageBoxesFromSample(sample: SampleGameEntry, w: number, h: number): {
@@ -1095,12 +1467,45 @@ function stageBoxesFromSample(sample: SampleGameEntry, w: number, h: number): {
       cardId: card.cardId,
       name: card.name,
       confidenceLabel: canonicalStateLabel(state),
-      metaLine: normalizeSampleMetaLine(card.cardId, card.stateLabel, state),
+      confidencePct: null,
+      metaLine: card.cardId,
       tiltDeg: Math.abs(card.angleDeg),
       sampleThumb: card.thumb,
       landscape: card.landscape,
     });
   }
+  return { boxes, hands };
+}
+
+function stageBoxesFromRecordedFrame(
+  replay: SampleReplayData,
+  frameIdx: number,
+  w: number,
+  h: number,
+): { boxes: StageBox[]; hands: Point[][] } {
+  const frame = replay.frames[frameIdx];
+  if (!frame) return { boxes: [], hands: [] };
+  const hands: Point[][] = frame.hands.map((poly) => poly.map(([nx, ny]) => [nx * w, ny * h] as Point));
+  const boxes: StageBox[] = frame.boxes.map((b) => {
+    const scaledQuad: Quad = [
+      [b.quad[0][0] * w, b.quad[0][1] * h],
+      [b.quad[1][0] * w, b.quad[1][1] * h],
+      [b.quad[2][0] * w, b.quad[2][1] * h],
+      [b.quad[3][0] * w, b.quad[3][1] * h],
+    ];
+    return {
+      quad: scaledQuad,
+      state: b.state,
+      cardId: b.cardId,
+      name: b.name,
+      confidenceLabel: canonicalStateLabel(b.state),
+      confidencePct: b.confidencePct > 0 ? b.confidencePct : null,
+      metaLine: b.confidencePct > 0 ? `${b.cardId} · Match ${b.confidencePct}%` : b.cardId,
+      tiltDeg: b.tiltDeg,
+      sampleThumb: null,
+      landscape: false,
+    };
+  });
   return { boxes, hands };
 }
 
@@ -1113,7 +1518,7 @@ function drawStageBoxes(boxes: readonly StageBox[], w: number, h: number): void 
   if (!ctx) return;
   ctx.clearRect(0, 0, w, h);
 
-  const showAll = toggleAllBoxes.checked;
+  const showAll = showOutlinesEnabled();
   const lineScale = Math.max(1.5, Math.min(4, w / 480));
 
   if (showAll && lastHandPolys.length > 0) {
@@ -1200,18 +1605,20 @@ function drawStageBoxes(boxes: readonly StageBox[], w: number, h: number): void 
 
   if (seekHighlight) {
     const b = seekHighlight.box;
-    const x = b.x * w;
-    const y = b.y * h;
-    const bw = b.width * w;
-    const bh = b.height * h;
-    ctx.save();
-    ctx.strokeStyle = "rgba(8, 7, 12, 0.8)";
-    ctx.lineWidth = lineScale * 3.0;
-    ctx.strokeRect(x, y, bw, bh);
-    ctx.strokeStyle = "#FFFFFF";
-    ctx.lineWidth = lineScale * 1.4;
-    ctx.strokeRect(x, y, bw, bh);
-    ctx.restore();
+    if (b.width > 0 && b.height > 0) {
+      const x = b.x * w;
+      const y = b.y * h;
+      const bw = b.width * w;
+      const bh = b.height * h;
+      ctx.save();
+      ctx.strokeStyle = "rgba(8, 7, 12, 0.8)";
+      ctx.lineWidth = lineScale * 3.0;
+      ctx.strokeRect(x, y, bw, bh);
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = lineScale * 1.4;
+      ctx.strokeRect(x, y, bw, bh);
+      ctx.restore();
+    }
   }
 }
 
@@ -1283,7 +1690,6 @@ function showSelectedCardInfo(info: {
   cardId: string | null;
   metaLine: string;
   state: "lock" | "rot" | "hold" | "hand";
-  tiltDeg?: number;
   sampleThumb?: string | null;
   landscape?: boolean;
 }): void {
@@ -1294,7 +1700,7 @@ function showSelectedCardInfo(info: {
   selectedCardMeta.textContent = info.metaLine;
   selectedStateBadge.hidden = false;
   selectedStateBadge.dataset.state = info.state;
-  selectedStateBadge.textContent = stateBadgeLabel(info.state, info.tiltDeg ?? 0);
+  selectedStateBadge.textContent = canonicalStateLabel(info.state);
 
   selectedArtFallbackName.textContent = info.name;
   selectedArtFallbackId.textContent = info.cardId ?? "";
@@ -1341,7 +1747,9 @@ function positionHoverPill(clientX: number, clientY: number, rect: DOMRect): voi
 function updateHoverPillForBox(hit: StageBox, clientX: number, clientY: number, rect: DOMRect): void {
   hoverPill.dataset.state = hit.state;
   hoverPillName.textContent = hit.name ?? hit.cardId ?? "Unrecognized card";
-  hoverPillMeta.textContent = hit.metaLine;
+  hoverPillMeta.textContent = hit.cardId
+    ? `${hit.cardId} · ${canonicalStateLabel(hit.state)}`
+    : hit.metaLine;
   const art = resolveCardArt(hit.cardId, { thumb: hit.sampleThumb, landscape: hit.landscape });
   applyLandscapeAwareImage(hoverPillArt, hoverPillArtWrap, art, hit.name ?? hit.cardId ?? "", (visible) => {
     hoverPillArtWrap.hidden = !visible;
@@ -1356,25 +1764,42 @@ function updateHoverPillForBox(hit: StageBox, clientX: number, clientY: number, 
   positionHoverPill(clientX, clientY, rect);
 }
 
+// ---- Result Lists: On Screen, Timeline, Decklist & Scrubber Ticks ------------
+
+function updateExportButtonState(): void {
+  if (isPhotoMode()) {
+    const hasCards = lastStageBoxes.some((b) => b.cardId !== null);
+    btnCopyPrimary.disabled = !hasCards;
+    btnExportCsv.disabled = !hasCards;
+    btnExportJson.disabled = !hasCards;
+    return;
+  }
+  const hasItems = lastAppearances.length > 0;
+  btnCopyPrimary.disabled = !hasItems;
+  btnExportCsv.disabled = !hasItems;
+  btnExportJson.disabled = !hasItems;
+}
+
 function renderDetectedStageList(boxes: readonly StageBox[]): void {
   const recognized = boxes
     .map((item, idx) => ({ item, idx }))
     .filter(({ item }) => item.cardId !== null);
-  detectedCount.textContent = String(recognized.length);
+  detectedCountEl.textContent = String(recognized.length);
   detectedList.replaceChildren();
   if (recognized.length === 0) {
     detectedEmpty.hidden = false;
     detectedList.hidden = true;
+    updateExportButtonState();
     return;
   }
   detectedEmpty.hidden = true;
   detectedList.hidden = false;
-  for (const { item, idx } of recognized) {
+  recognized.forEach(({ item, idx }, order) => {
     const li = document.createElement("li");
     li.dataset.selected = String(selectedBoxIdx === idx || (selectedCardId !== null && selectedCardId === item.cardId));
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "studio-item-btn";
+    btn.className = "studio-row-btn";
     btn.addEventListener("click", () => {
       selectedBoxIdx = idx;
       seekHighlight = null;
@@ -1383,7 +1808,6 @@ function renderDetectedStageList(boxes: readonly StageBox[]): void {
         cardId: item.cardId,
         metaLine: item.metaLine,
         state: item.state,
-        tiltDeg: item.tiltDeg,
         sampleThumb: item.sampleThumb,
         landscape: item.landscape,
       });
@@ -1391,68 +1815,80 @@ function renderDetectedStageList(boxes: readonly StageBox[]): void {
       renderDetectedStageList(lastStageBoxes);
     });
 
+    const lead = document.createElement("span");
+    lead.className = "studio-row-lead";
+    lead.textContent = `#${order + 1}`;
+
     const main = document.createElement("div");
-    main.className = "studio-item-main";
+    main.className = "studio-row-main";
     const nameEl = document.createElement("span");
-    nameEl.className = "studio-item-name";
+    nameEl.className = "studio-row-name";
     nameEl.textContent = item.name ?? item.cardId!;
-    const metaEl = document.createElement("span");
-    metaEl.className = "studio-item-meta";
-    metaEl.textContent = item.cardId!;
-    main.append(nameEl, metaEl);
+    const subEl = document.createElement("span");
+    subEl.className = "studio-row-sub";
+    subEl.textContent = item.cardId!;
+    main.append(nameEl, subEl);
 
-    const scoreEl = document.createElement("span");
-    scoreEl.className = "studio-item-score";
-    scoreEl.dataset.state = item.state;
-    scoreEl.textContent = item.confidenceLabel;
+    const tag = document.createElement("span");
+    tag.className = "studio-state-tag";
+    const isLowConf =
+      typeof item.confidencePct === "number" &&
+      item.confidencePct > 0 &&
+      item.confidencePct < Math.round(LOW_CONFIDENCE_THRESHOLD * 100);
+    if (isLowConf && item.state === "lock") {
+      tag.dataset.state = "check";
+      tag.textContent = `Check ${item.confidencePct}%`;
+    } else {
+      tag.dataset.state = item.state;
+      tag.textContent = canonicalStateLabel(item.state);
+    }
 
-    btn.append(main, scoreEl);
+    btn.append(lead, main, tag);
     li.append(btn);
     detectedList.append(li);
-  }
-}
-
-function setReplayTab(tab: "timeline" | "decklist"): void {
-  replayTab = tab;
-  const isTimeline = tab === "timeline";
-  subtabTimeline.setAttribute("aria-selected", String(isTimeline));
-  subtabTimeline.tabIndex = isTimeline ? 0 : -1;
-  subtabDecklist.setAttribute("aria-selected", String(!isTimeline));
-  subtabDecklist.tabIndex = isTimeline ? -1 : 0;
-  panelTimeline.hidden = !isTimeline;
-  panelDecklist.hidden = isTimeline;
-  timelineCount.textContent = String(isTimeline ? lastTimelineTotal : lastDecklistUnique);
-}
-
-subtabTimeline.tabIndex = 0;
-subtabDecklist.tabIndex = -1;
-subtabTimeline.addEventListener("click", () => setReplayTab("timeline"));
-subtabDecklist.addEventListener("click", () => setReplayTab("decklist"));
-for (const tab of [subtabTimeline, subtabDecklist]) {
-  tab.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowRight" || event.key === "ArrowLeft" || event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      const target =
-        event.key === "Home" ? subtabTimeline
-        : event.key === "End" ? subtabDecklist
-        : tab === subtabTimeline ? subtabDecklist : subtabTimeline;
-      setReplayTab(target === subtabTimeline ? "timeline" : "decklist");
-      target.focus();
-    }
   });
+  updateExportButtonState();
+}
+
+function renderScrubberTicks(appearances: readonly CardAppearance[]): void {
+  stageTicks.replaceChildren();
+  const duration = effectiveVideoDuration();
+  if (!(duration > 0) || appearances.length === 0) return;
+  const rows = groupTimelineEntries(appearances);
+  for (const row of rows) {
+    if (row.tSec <= 0) continue;
+    const pct = Math.max(0, Math.min(100, (row.tSec / duration) * 100));
+    const tick = document.createElement("span");
+    tick.className = "studio-scrubber-tick";
+    tick.style.left = `${pct.toFixed(2)}%`;
+    stageTicks.append(tick);
+  }
 }
 
 function seekToAppearance(app: CardAppearance): void {
   const recorded = lastStateByCardId.get(app.cardId);
   const state = recorded?.state ?? "lock";
-  const tiltDeg = recorded?.tiltDeg ?? 0;
+  const pct = app.bestScore > 0 ? Math.round(app.bestScore * 100) : null;
   showSelectedCardInfo({
     name: app.name ?? app.cardId,
     cardId: app.cardId,
-    metaLine: `${app.cardId} · ${canonicalStateLabel(state)} · first seen ${formatTimestamp(app.tFirstSec)} · ${Math.round(app.bestScore * 100)}%`,
+    metaLine: pct ? `${app.cardId} · Match ${pct}% · ${formatShortTime(app.tFirstSec)}` : app.cardId,
     state,
-    tiltDeg,
   });
+
+  if (mediaMode === "recorded-clip" && activeRecordedReplay) {
+    seekHighlight = null;
+    try {
+      analyzeVideo.currentTime = Math.max(0, app.tFirstSec);
+    } catch {
+      // Video metadata not loaded yet.
+    }
+    syncRecordedFrameAtTime(app.tFirstSec, app.cardId);
+    syncTransportUi();
+    announce(`Jumped to ${app.name ?? app.cardId} at ${formatShortTime(app.tFirstSec)}.`);
+    return;
+  }
+
   if (mediaMode === "video") {
     lastRawStageBoxes = [];
     lastStageBoxes = [];
@@ -1470,28 +1906,26 @@ function seekToAppearance(app: CardAppearance): void {
     const w = analyzeVideo.videoWidth || lastStageFrameSize?.width || 1280;
     const h = analyzeVideo.videoHeight || lastStageFrameSize?.height || 720;
     drawStageBoxes([], w, h);
-    setStatus("ready", `Jumped to ${app.name ?? app.cardId} at ${formatTimestamp(app.tFirstSec)}.`);
+    syncTransportUi();
+    announce(`Jumped to ${app.name ?? app.cardId} at ${formatShortTime(app.tFirstSec)}.`);
   }
 }
 
 function resetTimelineUi(): void {
   lastTimelineSignature = "";
-  lastTimelineTotal = 0;
-  lastDecklistUnique = 0;
   lastAppearances = [];
   lastStateByCardId.clear();
-  timelineCount.textContent = "0";
+  decklistCountEl.textContent = "0";
   timelineList.replaceChildren();
   timelineList.hidden = true;
   timelineEmpty.hidden = false;
   decklistList.replaceChildren();
   decklistList.hidden = true;
   decklistEmpty.hidden = false;
-  btnCopyChapters.disabled = true;
-  btnExportCsv.disabled = true;
-  btnExportJson.disabled = true;
+  stageTicks.replaceChildren();
   exportNote.hidden = true;
   seekHighlight = null;
+  updateExportButtonState();
 }
 
 function renderTimeline(appearances: readonly CardAppearance[]): void {
@@ -1502,24 +1936,9 @@ function renderTimeline(appearances: readonly CardAppearance[]): void {
   if (sig === lastTimelineSignature) return;
   lastTimelineSignature = sig;
 
-  const grouped = new Map<string, { app: CardAppearance; sightings: number; firstSec: number; bestScore: number }>();
-  for (const app of appearances) {
-    const prev = grouped.get(app.cardId);
-    if (!prev) {
-      grouped.set(app.cardId, { app, sightings: app.sightings, firstSec: app.tFirstSec, bestScore: app.bestScore });
-    } else {
-      prev.sightings += app.sightings;
-      if (app.tFirstSec < prev.firstSec) {
-        prev.firstSec = app.tFirstSec;
-        prev.app = app;
-      }
-      prev.bestScore = Math.max(prev.bestScore, app.bestScore);
-    }
-  }
-
-  lastTimelineTotal = appearances.length;
-  lastDecklistUnique = grouped.size;
-  timelineCount.textContent = String(replayTab === "timeline" ? lastTimelineTotal : lastDecklistUnique);
+  const timelineRows = groupTimelineEntries(appearances);
+  const deckRows = groupDecklistEntries(appearances);
+  decklistCountEl.textContent = String(deckRows.length);
 
   timelineList.replaceChildren();
   decklistList.replaceChildren();
@@ -1528,62 +1947,190 @@ function renderTimeline(appearances: readonly CardAppearance[]): void {
   timelineList.hidden = !hasItems;
   decklistEmpty.hidden = hasItems;
   decklistList.hidden = !hasItems;
-  btnCopyChapters.disabled = !hasItems;
-  btnExportCsv.disabled = !hasItems;
-  btnExportJson.disabled = !hasItems;
 
-  for (const app of appearances) {
+  for (const row of timelineRows) {
     const li = document.createElement("li");
+    li.dataset.tSec = row.tSec.toFixed(2);
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "studio-item-btn";
-    btn.addEventListener("click", () => seekToAppearance(app));
+    btn.className = "studio-row-btn";
+
+    const lead = document.createElement("span");
+    lead.className = "studio-row-lead";
+    lead.textContent = formatShortTime(row.tSec);
 
     const main = document.createElement("div");
-    main.className = "studio-item-main";
+    main.className = "studio-row-main";
     const nameEl = document.createElement("span");
-    nameEl.className = "studio-item-name";
-    nameEl.textContent = app.name ?? app.cardId;
-    const metaEl = document.createElement("span");
-    metaEl.className = "studio-item-meta";
-    metaEl.textContent = `${formatTimestamp(app.tFirstSec)} · ${app.cardId}`;
-    main.append(nameEl, metaEl);
+    nameEl.className = "studio-row-name";
+    const subEl = document.createElement("span");
+    subEl.className = "studio-row-sub";
 
-    const scoreEl = document.createElement("span");
-    scoreEl.className = "studio-item-score";
-    scoreEl.textContent = `${app.sightings}x`;
-    btn.append(main, scoreEl);
+    if (row.kind === "opening") {
+      nameEl.textContent = "On the table at the start";
+      subEl.textContent = row.summaryNames;
+      btn.addEventListener("click", () => {
+        seekToAppearance(row.primary);
+      });
+      main.append(nameEl, subEl);
+      btn.append(lead, main);
+    } else {
+      nameEl.textContent = row.appearance.name ?? row.appearance.cardId;
+      subEl.textContent = row.appearance.cardId;
+      btn.addEventListener("click", () => seekToAppearance(row.appearance));
+      main.append(nameEl, subEl);
+      if (row.lowConfidence) {
+        const tag = document.createElement("span");
+        tag.className = "studio-state-tag";
+        tag.dataset.state = "check";
+        tag.textContent = `Check ${Math.round(row.appearance.bestScore * 100)}%`;
+        btn.append(lead, main, tag);
+      } else {
+        btn.append(lead, main);
+      }
+    }
+
     li.append(btn);
     timelineList.append(li);
   }
 
-  for (const entry of [...grouped.values()].sort((a, b) => a.firstSec - b.firstSec)) {
+  for (const entry of deckRows) {
     const li = document.createElement("li");
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "studio-item-btn";
-    btn.addEventListener("click", () => seekToAppearance(entry.app));
+    btn.className = "studio-row-btn";
+    btn.addEventListener("click", () => seekToAppearance(entry.appearance));
+
+    const lead = document.createElement("span");
+    lead.className = "studio-row-lead";
+    lead.textContent = formatShortTime(entry.firstSec);
 
     const main = document.createElement("div");
-    main.className = "studio-item-main";
+    main.className = "studio-row-main";
     const nameEl = document.createElement("span");
-    nameEl.className = "studio-item-name";
-    nameEl.textContent = entry.app.name ?? entry.app.cardId;
-    const metaEl = document.createElement("span");
-    metaEl.className = "studio-item-meta";
-    metaEl.textContent = `First ${formatTimestamp(entry.firstSec)} · ${entry.app.cardId}`;
-    main.append(nameEl, metaEl);
+    nameEl.className = "studio-row-name";
+    nameEl.textContent = entry.name;
+    const subEl = document.createElement("span");
+    subEl.className = "studio-row-sub";
+    subEl.textContent = `${entry.cardId} · ${entry.sightings} ${entry.sightings === 1 ? "frame" : "frames"}`;
+    main.append(nameEl, subEl);
 
-    const countEl = document.createElement("span");
-    countEl.className = "studio-item-score";
-    countEl.textContent = `${entry.sightings}x`;
-    btn.append(main, countEl);
+    if (entry.lowConfidence) {
+      const tag = document.createElement("span");
+      tag.className = "studio-state-tag";
+      tag.dataset.state = "check";
+      tag.textContent = `Check ${Math.round(entry.bestScore * 100)}%`;
+      btn.append(lead, main, tag);
+    } else {
+      btn.append(lead, main);
+    }
+
     li.append(btn);
     decklistList.append(li);
   }
+
+  renderScrubberTicks(appearances);
+  updateCurrentTimelineHighlight(analyzeVideo.currentTime || 0);
+  updateExportButtonState();
 }
 
-// ---- Hover, cursor & native video controls guard -----------------------------
+function updateCurrentTimelineHighlight(tSec: number): void {
+  const items = Array.from(timelineList.children) as HTMLLIElement[];
+  if (items.length === 0) return;
+  let activeIdx = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const itemT = Number(items[i]!.dataset.tSec ?? "0");
+    if (itemT <= tSec + 0.15) activeIdx = i;
+  }
+  items.forEach((li, i) => {
+    li.dataset.current = String(i === activeIdx);
+  });
+}
+
+// ---- Custom Video Transport & Native Range Scrubber --------------------------
+
+function effectiveVideoDuration(): number {
+  const vidDur = analyzeVideo.duration;
+  if (Number.isFinite(vidDur) && vidDur > 0) return vidDur;
+  if (activeRecordedReplay && activeRecordedReplay.durationSec > 0) return activeRecordedReplay.durationSec;
+  return 0;
+}
+
+function syncPlayPauseButton(): void {
+  const playing = !analyzeVideo.paused && !analyzeVideo.ended;
+  btnPlayPause.setAttribute("aria-label", playing ? "Pause" : "Play");
+  icoPlay.toggleAttribute("hidden", playing);
+  icoPause.toggleAttribute("hidden", !playing);
+}
+
+function syncTransportUi(): void {
+  if (mediaMode !== "recorded-clip" && mediaMode !== "video") return;
+  const dur = effectiveVideoDuration();
+  const cur = Number.isFinite(analyzeVideo.currentTime) ? analyzeVideo.currentTime : 0;
+  const curText = formatShortTime(cur);
+  const durText = dur > 0 ? formatShortTime(dur) : "0:00";
+
+  stageTimecodeCur.textContent = curText;
+  stageTimecodeDur.textContent = ` / ${durText}`;
+  const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
+  if (!scrubberDragging) {
+    stageScrubber.value = String(Math.round(pct * 10));
+  }
+  stageScrubber.style.setProperty("--slider-progress", `${pct.toFixed(2)}%`);
+  stageScrubber.setAttribute("aria-valuetext", `${curText} of ${durText}`);
+  syncPlayPauseButton();
+  updateCurrentTimelineHighlight(cur);
+}
+
+btnPlayPause.addEventListener("click", () => {
+  if (mediaMode !== "recorded-clip" && mediaMode !== "video") return;
+  if (analyzeVideo.paused || analyzeVideo.ended) {
+    if (analyzeVideo.ended) analyzeVideo.currentTime = 0;
+    void analyzeVideo.play().catch(() => undefined);
+  } else {
+    analyzeVideo.pause();
+  }
+});
+
+stageScrubber.addEventListener("pointerdown", () => {
+  scrubberDragging = true;
+});
+stageScrubber.addEventListener("pointerup", () => {
+  scrubberDragging = false;
+});
+stageScrubber.addEventListener("pointercancel", () => {
+  scrubberDragging = false;
+});
+
+stageScrubber.addEventListener("input", () => {
+  const dur = effectiveVideoDuration();
+  const frac = Math.max(0, Math.min(1, Number(stageScrubber.value) / 1000));
+  stageScrubber.style.setProperty("--slider-progress", `${(frac * 100).toFixed(2)}%`);
+  if (dur > 0) {
+    const targetSec = frac * dur;
+    stageTimecodeCur.textContent = formatShortTime(targetSec);
+    stageTimecodeDur.textContent = ` / ${formatShortTime(dur)}`;
+    stageScrubber.setAttribute("aria-valuetext", `${formatShortTime(targetSec)} of ${formatShortTime(dur)}`);
+    if (mediaMode === "video") {
+      seekHighlight = null;
+    }
+    try {
+      analyzeVideo.currentTime = targetSec;
+    } catch {
+      // Ignore seek before metadata.
+    }
+    if (mediaMode === "recorded-clip") {
+      syncRecordedFrameAtTime(targetSec);
+    }
+  }
+});
+
+stageScrubber.addEventListener("change", () => {
+  scrubberDragging = false;
+  syncTransportUi();
+});
+
+// ---- Hover, Pointer & Click Interaction on Stage -----------------------------
 
 function processPointerMove(
   clientX: number,
@@ -1595,19 +2142,6 @@ function processPointerMove(
     hoverPill.hidden = true;
     resetStageCursor();
     return;
-  }
-
-  if (mediaMode === "video" && !analyzeVideo.hidden) {
-    if (isInVideoControlsBand(clientY, analyzeVideo.getBoundingClientRect(), mediaMode, analyzeVideo.controls)) {
-      const changed = hoveredBoxIdx !== null;
-      hoveredBoxIdx = null;
-      if (changed && !opts?.skipDraw) {
-        drawStageBoxes(lastStageBoxes, lastStageFrameSize.width, lastStageFrameSize.height);
-      }
-      hoverPill.hidden = true;
-      resetStageCursor();
-      return;
-    }
   }
 
   const rect = analyzeCanvas.getBoundingClientRect();
@@ -1659,7 +2193,6 @@ function processPointerMove(
         cardId: hit.cardId,
         metaLine: hit.metaLine,
         state: hit.state,
-        tiltDeg: hit.tiltDeg,
         sampleThumb: hit.sampleThumb,
         landscape: hit.landscape,
       });
@@ -1672,11 +2205,6 @@ function processPointerMove(
 
 function stageHitAtPointerEvent(event: MouseEvent): number | null {
   if (!lastStageFrameSize || lastStageBoxes.length === 0) return null;
-  if (mediaMode === "video" && !analyzeVideo.hidden) {
-    if (isInVideoControlsBand(event.clientY, analyzeVideo.getBoundingClientRect(), mediaMode, analyzeVideo.controls)) {
-      return null;
-    }
-  }
   const rect = analyzeCanvas.getBoundingClientRect();
   if (!(rect.width > 0 && rect.height > 0)) return null;
   if (
@@ -1721,10 +2249,8 @@ analyzeMediaWrap.addEventListener("click", (event) => {
   const hitIdx = stageHitAtPointerEvent(event);
   if (hitIdx === null || !lastStageFrameSize) return;
   const hit = lastStageBoxes[hitIdx]!;
-  if (mediaMode === "video") {
-    event.preventDefault();
-    event.stopPropagation();
-  }
+  event.preventDefault();
+  event.stopPropagation();
   selectedBoxIdx = hitIdx;
   seekHighlight = null;
   showSelectedCardInfo({
@@ -1732,20 +2258,11 @@ analyzeMediaWrap.addEventListener("click", (event) => {
     cardId: hit.cardId,
     metaLine: hit.metaLine,
     state: hit.state,
-    tiltDeg: hit.tiltDeg,
     sampleThumb: hit.sampleThumb,
     landscape: hit.landscape,
   });
   drawStageBoxes(lastStageBoxes, lastStageFrameSize.width, lastStageFrameSize.height);
   renderDetectedStageList(lastStageBoxes);
-});
-
-analyzeMediaWrap.addEventListener("dblclick", (event) => {
-  if (mediaMode !== "video") return;
-  if (stageHitAtPointerEvent(event) !== null) {
-    event.preventDefault();
-    event.stopPropagation();
-  }
 });
 
 analyzeMediaWrap.addEventListener("pointerleave", () => {
@@ -1764,20 +2281,25 @@ analyzeMediaWrap.addEventListener("pointerleave", () => {
       cardId: sel.cardId,
       metaLine: sel.metaLine,
       state: sel.state,
-      tiltDeg: sel.tiltDeg,
       sampleThumb: sel.sampleThumb,
       landscape: sel.landscape,
     });
-  } else if (!seekHighlight) {
+  } else if (!seekHighlight && lastStageBoxes.length === 0) {
     resetSelectedCard();
   }
 });
 
 toggleAllBoxes.addEventListener("change", () => {
+  syncOutlineToggles(toggleAllBoxes.checked);
   if (lastStageFrameSize) drawStageBoxes(lastStageBoxes, lastStageFrameSize.width, lastStageFrameSize.height);
 });
 
-// ---- Adaptive video loop & media lifecycle -----------------------------------
+toggleAllBoxesAlt.addEventListener("change", () => {
+  syncOutlineToggles(toggleAllBoxesAlt.checked);
+  if (lastStageFrameSize) drawStageBoxes(lastStageBoxes, lastStageFrameSize.width, lastStageFrameSize.height);
+});
+
+// ---- Video Loop & Recorded Sample Sync ---------------------------------------
 
 function stopLoop(): void {
   loopGeneration += 1;
@@ -1826,8 +2348,83 @@ async function runVideoLoopTick(expectedGen: number): Promise<void> {
   scheduleNextFrame(adaptiveLoopDelayMs(elapsedMs), expectedGen);
 }
 
+function syncRecordedFrameAtTime(tSec: number, preferCardId?: string): void {
+  if (mediaMode !== "recorded-clip" || !activeRecordedReplay) return;
+  const frame = findReplayFrameAtTime(activeRecordedReplay.frames, tSec);
+  if (!frame) return;
+  const frameIdx = activeRecordedReplay.frames.indexOf(frame);
+  if (frameIdx === lastRecordedFrameIdx && !preferCardId) return;
+  lastRecordedFrameIdx = frameIdx;
+
+  const w = analyzeVideo.videoWidth || activeRecordedReplay.frameWidth || 1280;
+  const h = analyzeVideo.videoHeight || activeRecordedReplay.frameHeight || 720;
+  lastStageFrameSize = { width: w, height: h };
+  const built = stageBoxesFromRecordedFrame(activeRecordedReplay, frameIdx, w, h);
+  lastRawStageBoxes = [];
+  lastStageBoxes = built.boxes;
+  lastHandPolys = built.hands;
+  for (const item of lastStageBoxes) {
+    if (item.cardId && item.state !== "hand") {
+      lastStateByCardId.set(item.cardId, { state: item.state, tiltDeg: item.tiltDeg });
+    }
+  }
+  if (preferCardId) {
+    selectedCardId = preferCardId;
+  }
+  selectedBoxIdx = reconcileSelectedBoxIndex(lastStageBoxes, selectedCardId);
+  if (selectedBoxIdx !== null) {
+    const sel = lastStageBoxes[selectedBoxIdx]!;
+    showSelectedCardInfo({
+      name: sel.name ?? sel.cardId!,
+      cardId: sel.cardId,
+      metaLine: sel.metaLine,
+      state: sel.state,
+    });
+  } else if (!preferCardId && selectedCardId === null) {
+    const first = lastStageBoxes.findIndex((b) => b.cardId !== null);
+    if (first >= 0) {
+      selectedBoxIdx = first;
+      const sel = lastStageBoxes[first]!;
+      showSelectedCardInfo({
+        name: sel.name ?? sel.cardId!,
+        cardId: sel.cardId,
+        metaLine: sel.metaLine,
+        state: sel.state,
+      });
+    }
+  }
+  syncHoverAtLastPointer({ skipDraw: true });
+  drawStageBoxes(lastStageBoxes, w, h);
+  renderDetectedStageList(lastStageBoxes);
+}
+
+analyzeVideo.addEventListener("timeupdate", () => {
+  if (mediaMode === "recorded-clip") {
+    syncRecordedFrameAtTime(analyzeVideo.currentTime || 0);
+    syncTransportUi();
+  } else if (mediaMode === "video") {
+    syncTransportUi();
+  }
+});
+
+analyzeVideo.addEventListener("loadedmetadata", () => {
+  if (mediaMode === "recorded-clip") {
+    syncRecordedFrameAtTime(analyzeVideo.currentTime || 0);
+    renderScrubberTicks(lastAppearances);
+    syncTransportUi();
+  } else if (mediaMode === "video") {
+    syncTransportUi();
+  }
+});
+
 analyzeVideo.addEventListener("seeked", () => {
+  if (mediaMode === "recorded-clip") {
+    syncRecordedFrameAtTime(analyzeVideo.currentTime || 0);
+    syncTransportUi();
+    return;
+  }
   if (mediaMode !== "video") return;
+  syncTransportUi();
   if (seekHighlight) {
     const w = analyzeVideo.videoWidth || lastStageFrameSize?.width || 1280;
     const h = analyzeVideo.videoHeight || lastStageFrameSize?.height || 720;
@@ -1840,6 +2437,7 @@ analyzeVideo.addEventListener("seeked", () => {
 });
 
 analyzeVideo.addEventListener("play", () => {
+  syncPlayPauseButton();
   if (mediaMode !== "video" && mediaMode !== "webcam") return;
   if (seekHighlight) {
     seekHighlight = null;
@@ -1849,10 +2447,12 @@ analyzeVideo.addEventListener("play", () => {
 });
 
 analyzeVideo.addEventListener("pause", () => {
+  syncPlayPauseButton();
   if (mediaMode === "video" || mediaMode === "webcam") stopLoop();
 });
 
 analyzeVideo.addEventListener("ended", () => {
+  syncPlayPauseButton();
   if (mediaMode === "video" || mediaMode === "webcam") stopLoop();
 });
 
@@ -1860,6 +2460,7 @@ function stopMedia(): void {
   engineLoadToken += 1;
   webcamStartToken += 1;
   stopLoop();
+  hideStageLoading();
   cancelPendingPointer();
   lastPointerPos = null;
   resetStageCursor();
@@ -1886,6 +2487,9 @@ function stopMedia(): void {
   }
   mediaMode = "none";
   activeSampleKey = null;
+  activeRecordedReplay = null;
+  lastRecordedFrameIdx = -1;
+  activeMediaFilename = "";
   webcamPaused = false;
   hoveredBoxIdx = null;
   selectedBoxIdx = null;
@@ -1895,37 +2499,155 @@ function stopMedia(): void {
   lastStageBoxes = [];
   lastHandPolys = [];
   lastStageFrameSize = null;
+  analyzeStage.dataset.liveFrames = "0";
+  analyzeStage.dataset.liveBoxes = "0";
   clearCanvas();
   renderDetectedStageList([]);
   resetSelectedCard();
   resetTimelineUi();
-  analyzeDrop.hidden = false;
-  analyzeMediaWrap.hidden = true;
-  analyzeStageBar.hidden = true;
-  analyzeStage.dataset.empty = "true";
   btnWebcamPause.hidden = true;
   btnWebcamMirror.hidden = true;
   btnWebcamStop.hidden = true;
-  syncSampleButtons();
+  stageTransport.hidden = true;
+  stageMediaBar.hidden = true;
+  stageCaption.hidden = true;
+  stageChip.hidden = true;
+  btnRunLive.hidden = true;
+  btnAnalyzeClear.hidden = true;
 }
 
-function openSampleGame(key: RemoteGameKey): void {
+// ---- Sample Loading (0 MB Recorded Replay First, Still Fallback, Live Re-run) -
+
+async function fetchSampleReplay(key: RemoteGameKey, url: string): Promise<SampleReplayData | null> {
+  const cached = sampleReplayCache.get(key);
+  if (cached) return cached;
+  try {
+    const resp = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
+    if (!resp.ok) return null;
+    const parsed = parseSampleReplay(await resp.json(), ALLOWED_ART_HOSTS);
+    if (parsed) sampleReplayCache.set(key, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function openBestSampleForGame(key: RemoteGameKey): Promise<void> {
+  const sample = activeSampleGames.get(key);
+  if (!sample) {
+    syncSourceControls();
+    syncEmptyOverlays();
+    return;
+  }
+  if (sample.sampleClip && sample.sampleReplay) {
+    const status = await openRecordedSampleClip(key);
+    if (status === "opened" || status === "stale") return;
+    if (panelAnalyze.hidden || gameSelect.value !== key || sourceMode !== "sample") {
+      return;
+    }
+  }
+  if (sample.still) {
+    openSamplePhoto(key);
+    return;
+  }
+  syncSourceControls();
+  syncEmptyOverlays();
+}
+
+async function openRecordedSampleClip(key: RemoteGameKey): Promise<"opened" | "stale" | "missing"> {
+  const sample = activeSampleGames.get(key);
+  const clipUrl = sample?.sampleClip ? safeMediaUrl(sample.sampleClip) : null;
+  const replayUrl = sample?.sampleReplay ? safeMediaUrl(sample.sampleReplay) : null;
+  if (!sample || !clipUrl || !replayUrl) return "missing";
+
+  showError(analyzeError, null);
+  stopMedia();
+  const token = engineLoadToken;
+  const replay = await fetchSampleReplay(key, replayUrl);
+  if (
+    token !== engineLoadToken ||
+    panelAnalyze.hidden ||
+    gameSelect.value !== key ||
+    sourceMode !== "sample"
+  ) {
+    return "stale";
+  }
+  if (!replay) return "missing";
+
+  mediaMode = "recorded-clip";
+  activeSampleKey = key;
+  activeRecordedReplay = replay;
+  lastRecordedFrameIdx = -1;
+  gameSelect.value = key;
+  lastRealGameValue = key;
+
+  syncSourceControls();
+  syncEmptyOverlays();
+  setResultTab("timeline");
+  syncResultChromeForMedia();
+
+  setStageChip("ready", "Recorded sample · plays instantly");
+  stageTransport.hidden = false;
+  stageMediaBar.hidden = true;
+  stageCaption.hidden = false;
+  const durLabel = formatShortTime(replay.durationSec);
+  const captionDetail = document.createElement("span");
+  captionDetail.className = "studio-lg-only";
+  captionDetail.textContent = " · each mark on the bar is a card's first appearance";
+  stageCaptionText.replaceChildren(`Sample match · ${durLabel}`, captionDetail);
+  btnRunLive.hidden = false;
+  btnAnalyzeClear.hidden = true;
+
+  renderTimeline(replay.appearances);
+  syncRecordedFrameAtTime(0);
+
+  analyzeVideo.onerror = () => {
+    if (token !== engineLoadToken || mediaMode !== "recorded-clip" || activeSampleKey !== key) return;
+    showError(analyzeError, "Could not load the sample video clip.");
+  };
+  analyzeVideo.preload = "auto";
+  analyzeVideo.src = clipUrl;
+  analyzeVideo.controls = false;
+  analyzeVideo.muted = true;
+  analyzeVideo.playsInline = true;
+  analyzeVideo.loop = false;
+  analyzeVideo.dataset.mirror = "false";
+  analyzeVideo.hidden = false;
+  syncTransportUi();
+
+  if (!reducedMotionMql.matches) {
+    void analyzeVideo.play().catch(() => {
+      syncPlayPauseButton();
+    });
+  }
+  return "opened";
+}
+
+function openSamplePhoto(key: RemoteGameKey): void {
   const sample = activeSampleGames.get(key);
   if (!sample) return;
   showError(analyzeError, null);
   stopMedia();
-  mediaMode = "sample";
+  mediaMode = "sample-photo";
   activeSampleKey = key;
   gameSelect.value = key;
-  mediaLabel.textContent = `Sample: ${sample.label} match frame`;
-  analyzeDrop.hidden = true;
-  analyzeMediaWrap.hidden = false;
-  analyzeStageBar.hidden = false;
-  analyzeStage.dataset.empty = "false";
-  syncSampleButtons();
+  lastRealGameValue = key;
+
+  syncSourceControls();
+  syncEmptyOverlays();
+  setResultTab("onscreen");
+  syncResultChromeForMedia();
+
+  setStageChip("ready", "Recorded sample · no download");
+  stageTransport.hidden = true;
+  stageMediaBar.hidden = false;
+  stageCaption.hidden = false;
+  stageCaptionText.textContent = `Sample photo · ${sample.label} · hover or tap any card`;
+  btnRunLive.hidden = false;
+  btnAnalyzeClear.hidden = true;
 
   const renderSample = () => {
-    if (mediaMode !== "sample" || activeSampleKey !== key) return;
+    if (mediaMode !== "sample-photo" || activeSampleKey !== key) return;
     const w = analyzeImg.naturalWidth || sample.width || 1600;
     const h = analyzeImg.naturalHeight || sample.height || 900;
     lastStageFrameSize = { width: w, height: h };
@@ -1948,26 +2670,35 @@ function openSampleGame(key: RemoteGameKey): void {
         cardId: sel.cardId,
         metaLine: sel.metaLine,
         state: sel.state,
-        tiltDeg: sel.tiltDeg,
         sampleThumb: sel.sampleThumb,
         landscape: sel.landscape,
       });
     }
-    setStatus("ready", `${sample.cards.length} sample cards · hover or click to inspect.`);
   };
 
   analyzeImg.onload = renderSample;
   analyzeImg.onerror = () => {
-    if (mediaMode !== "sample" || activeSampleKey !== key) return;
+    if (mediaMode !== "sample-photo" || activeSampleKey !== key) return;
     showError(analyzeError, "Could not load the sample frame.");
-    setStatus("error", "Sample unavailable.");
+    setStageChip("error", "Sample unavailable");
   };
   analyzeImg.src = sample.still;
   analyzeImg.hidden = false;
   if (analyzeImg.complete && analyzeImg.naturalWidth > 0) renderSample();
 }
 
-function playSampleClip(key: RemoteGameKey): void {
+function updateLiveStageChip(ep: string): void {
+  const isGpu = ep.toLowerCase() === "webgpu";
+  if (mediaMode === "webcam") {
+    setStageChip("ready", isGpu ? "Live webcam · WebGPU" : "Live webcam · CPU");
+  } else if (mediaMode === "video") {
+    setStageChip("ready", isGpu ? "Live · WebGPU" : "Live · CPU (slower on this device)");
+  } else if (mediaMode === "image") {
+    setStageChip("ready", isGpu ? "Live · WebGPU" : "Live · CPU");
+  }
+}
+
+function openLiveSampleClip(key: RemoteGameKey): void {
   const sample = activeSampleGames.get(key);
   const clipUrl = sample?.sampleClip ? safeMediaUrl(sample.sampleClip) : null;
   if (!sample || !clipUrl) return;
@@ -1977,13 +2708,22 @@ function playSampleClip(key: RemoteGameKey): void {
   let clipFailed = false;
   mediaMode = "video";
   activeSampleKey = key;
+  activeMediaFilename = `${sample.label} sample clip`;
   gameSelect.value = key;
-  mediaLabel.textContent = `Sample clip: ${sample.label}`;
-  analyzeDrop.hidden = true;
-  analyzeMediaWrap.hidden = false;
-  analyzeStageBar.hidden = false;
-  analyzeStage.dataset.empty = "false";
-  syncSampleButtons();
+  lastRealGameValue = key;
+
+  syncSourceControls();
+  syncEmptyOverlays();
+  setResultTab("timeline");
+  syncResultChromeForMedia();
+
+  stageTransport.hidden = false;
+  stageMediaBar.hidden = true;
+  stageCaption.hidden = false;
+  stageCaptionText.textContent = `Live run · ${sample.label} sample clip`;
+  btnRunLive.hidden = true;
+  btnAnalyzeClear.hidden = false;
+  btnAnalyzeClear.textContent = "Back to recorded sample";
 
   const isClipActive = () =>
     !clipFailed &&
@@ -1997,7 +2737,8 @@ function playSampleClip(key: RemoteGameKey): void {
     clipFailed = true;
     engineLoadToken += 1;
     stopLoop();
-    setStatus("error", "Sample clip unavailable.");
+    hideStageLoading();
+    setStageChip("error", "Sample clip unavailable");
     showError(analyzeError, "Could not load or decode the sample video clip.");
   };
 
@@ -2005,17 +2746,21 @@ function playSampleClip(key: RemoteGameKey): void {
     "loadedmetadata",
     () => {
       if (!isClipActive()) return;
-      void ensureActiveEngine()
+      syncTransportUi();
+      void ensureActiveEngine(
+        `${sample.label} sample clip starts playing with live recognition as soon as this finishes.`,
+        key,
+      )
         .then((meta) => {
           if (!meta || !isClipActive()) return;
+          updateLiveStageChip(meta.ep);
           void analyzeVideo.play().catch(() => {
-            if (!isClipActive()) return;
-            setStatus("ready", `${sample.label} clip ready. Press play to analyze.`);
+            syncPlayPauseButton();
           });
         })
         .catch((err) => {
           if (!isClipActive()) return;
-          setStatus("error", "Could not load models for sample clip.");
+          setStageChip("error", "Could not load models");
           showError(analyzeError, err instanceof Error ? err.message : String(err));
         });
     },
@@ -2024,7 +2769,7 @@ function playSampleClip(key: RemoteGameKey): void {
 
   analyzeVideo.preload = "auto";
   analyzeVideo.src = clipUrl;
-  analyzeVideo.controls = true;
+  analyzeVideo.controls = false;
   analyzeVideo.muted = true;
   analyzeVideo.playsInline = true;
   analyzeVideo.loop = false;
@@ -2032,35 +2777,26 @@ function playSampleClip(key: RemoteGameKey): void {
   analyzeVideo.hidden = false;
 }
 
-btnRunLiveSample.addEventListener("click", () => {
-  if (mediaMode !== "sample" || !analyzeImg.naturalWidth) return;
-  mediaMode = "image";
-  mediaLabel.textContent = `Live check: ${REMOTE_GAMES[activeSampleKey ?? "riftbound"].label} sample`;
-  syncSampleButtons();
-  void analyzeCurrentImage();
+btnRunLive.addEventListener("click", () => {
+  const key = activeSampleKey;
+  if (!key) return;
+  if (mediaMode === "recorded-clip") {
+    openLiveSampleClip(key);
+    return;
+  }
+  if (mediaMode === "sample-photo" && analyzeImg.naturalWidth > 0) {
+    mediaMode = "image";
+    activeMediaFilename = `${REMOTE_GAMES[key].label} sample photo`;
+    stageCaptionText.textContent = `Live check · ${activeMediaFilename}`;
+    btnRunLive.hidden = true;
+    btnAnalyzeClear.hidden = false;
+    btnAnalyzeClear.textContent = "Back to recorded sample";
+    syncResultChromeForMedia();
+    void analyzeCurrentImage(key);
+  }
 });
 
-btnPlaySampleClip.addEventListener("click", () => {
-  const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
-  playSampleClip(key);
-});
-
-btnPlaySampleClipEmpty.addEventListener("click", () => {
-  const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
-  playSampleClip(key);
-});
-
-btnLoadSample.addEventListener("click", () => {
-  const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
-  if (activeSampleGames.has(key)) openSampleGame(key);
-});
-
-btnLoadSampleEmpty.addEventListener("click", () => {
-  const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
-  if (activeSampleGames.has(key)) openSampleGame(key);
-});
-
-// ---- Optional decklist boost (Lever 4 soft prior) ---------------------------
+// ---- Optional Decklist Boost (Inside Decklist Tab) ---------------------------
 
 function resetDecklistBoost(): void {
   boostRawLines = [];
@@ -2105,9 +2841,9 @@ btnBoostClear.addEventListener("click", () => {
   if (mediaMode === "image") void analyzeCurrentImage();
 });
 
-// ---- Worker inference calls --------------------------------------------------
+// ---- Worker Inference Calls --------------------------------------------------
 
-async function analyzeCurrentImage(): Promise<void> {
+async function analyzeCurrentImage(restoreSampleOnCancel: RemoteGameKey | null = null): Promise<void> {
   if (mediaMode !== "image" || !analyzeImg.naturalWidth) return;
   const token = engineLoadToken;
   const choice = gameSelect.value;
@@ -2121,7 +2857,21 @@ async function analyzeCurrentImage(): Promise<void> {
     const capturedTarget = analysisSize(analyzeImg.naturalWidth, analyzeImg.naturalHeight, STILL_ANALYSIS_WIDTH);
     const frame = captureSourceFrame(analyzeImg, capturedTarget);
     if (!frame) return;
-    setStatus("busy", `Analyzing frame in background worker...`);
+
+    const needsLoad = !activeEngineMeta || activeEngineMeta.key !== choice;
+    if (needsLoad) {
+      loadingCancelRestoreSample = restoreSampleOnCancel;
+      showStageLoading(
+        modelsLoadedOnce ? `Loading ${currentGameLabel()}` : "Getting the card recognizer",
+        `${activeMediaFilename || "Your photo"} will be analyzed as soon as this finishes.`,
+        modelsLoadedOnce ? `Loading ${currentGameLabel()} card index...` : "Starting download (~31 MB one time)...",
+        modelsLoadedOnce ? 35 : 8,
+      );
+      setStageChip("busy", "Loading recognizer...");
+    } else {
+      setStageChip("busy", "Recognizing cards...");
+    }
+
     const reply = await sendWorkerRequest<WorkerToMainMessage>(
       {
         type: "analyzeImage",
@@ -2134,13 +2884,14 @@ async function analyzeCurrentImage(): Promise<void> {
         boostLines: boostRawLines,
       },
       [frame.rgba],
-      (message) => {
+      (message, loadedBytes, totalBytes) => {
         if (token === engineLoadToken && gameSelect.value === choice && mediaMode === "image") {
-          setStatus("busy", message);
+          updateStageLoadingProgress(message, loadedBytes, totalBytes);
         }
       },
     );
     if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== "image") return;
+    hideStageLoading();
     if (reply.type === "stale" || reply.type !== "imageResult") return;
 
     if (reply.metadata) applyEngineMetadata(reply.metadata);
@@ -2160,20 +2911,18 @@ async function analyzeCurrentImage(): Promise<void> {
         cardId: firstAccepted.cardId,
         metaLine: firstAccepted.metaLine,
         state: firstAccepted.state,
-        tiltDeg: firstAccepted.tiltDeg,
       });
     } else {
       resetSelectedCard();
     }
     drawStageBoxes(lastStageBoxes, reply.frameWidth, reply.frameHeight);
     renderDetectedStageList(lastStageBoxes);
-    setStatus(
-      "ready",
-      `${reply.hits} card${reply.hits === 1 ? "" : "s"} recognized in ${Math.round(reply.analyzeMs)} ms (${reply.summary.ep}).`,
-    );
+    updateLiveStageChip(reply.summary.ep);
+    announce(`${reply.hits} card${reply.hits === 1 ? "" : "s"} recognized.`);
   } catch (err) {
     if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== "image") return;
-    setStatus("error", "Analysis failed.");
+    hideStageLoading();
+    setStageChip("error", "Analysis failed");
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   }
 }
@@ -2213,9 +2962,9 @@ async function analyzeVideoStep(
         boostLines: boostRawLines,
       },
       [frame.rgba],
-      (message) => {
+      (message, loadedBytes, totalBytes) => {
         if (token === engineLoadToken && gameSelect.value === choice && mediaMode === modeAtStart) {
-          setStatus("busy", message);
+          updateStageLoadingProgress(message, loadedBytes, totalBytes);
         }
       },
     );
@@ -2232,8 +2981,11 @@ async function analyzeVideoStep(
     if (reply.metadata) applyEngineMetadata(reply.metadata);
     else updateEngineSummary(reply.summary);
     renderBoostSummary(reply.boost);
+    updateLiveStageChip(reply.summary.ep);
 
     if (reply.analysisUpdated && reply.stageBoxes) {
+      analyzeStage.dataset.liveFrames = String(Number(analyzeStage.dataset.liveFrames || "0") + 1);
+      analyzeStage.dataset.liveBoxes = String(reply.stageBoxes.length);
       seekHighlight = null;
       lastHandPolys = [];
       lastRawStageBoxes = reply.stageBoxes;
@@ -2248,7 +3000,7 @@ async function analyzeVideoStep(
         }
       }
       renderDetectedStageList(lastStageBoxes);
-      if (activeSampleKey !== null && selectedBoxIdx === null && hoveredBoxIdx === null && selectedCardId === null) {
+      if (selectedBoxIdx === null && hoveredBoxIdx === null && selectedCardId === null) {
         const firstRecognized = lastStageBoxes.find((b) => b.cardId !== null);
         if (firstRecognized) {
           showSelectedCardInfo({
@@ -2256,27 +3008,21 @@ async function analyzeVideoStep(
             cardId: firstRecognized.cardId,
             metaLine: firstRecognized.metaLine,
             state: firstRecognized.state,
-            tiltDeg: firstRecognized.tiltDeg,
           });
         }
       }
     }
     renderTimeline(reply.appearances);
-    if (reply.analyzeMs !== null) {
-      const countText =
-        reply.summary.key === "built" || reply.summary.key === "local-pack"
-          ? `${reply.summary.cardCount} cards`
-          : `${reply.summary.cardCount.toLocaleString()} cards`;
-      setStatus("ready", `${reply.summary.label} ready (${countText}, ${reply.summary.ep}, ${Math.round(reply.analyzeMs)} ms/frame).`);
-    }
   } catch (err) {
     if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== modeAtStart) return;
-    setStatus("error", "Frame analysis interrupted.");
+    setStageChip("error", "Frame analysis interrupted");
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   } finally {
     analyzeInFlight = false;
   }
 }
+
+// ---- User Media Upload, Paste & Webcam ---------------------------------------
 
 const ALLOWED_VIDEO_MIMES: ReadonlyMap<string, string> = new Map([
   ["video/mp4", "video/mp4"],
@@ -2314,11 +3060,15 @@ function safeMediaMime(file: File): { kind: "video" | "image"; mime: string } | 
 
 function openMediaFile(file: File): void {
   showError(analyzeError, null);
+  if (gameSelect.value === OPEN_LOCAL_FOLDER_VALUE) {
+    gameSelect.value = lastRealGameValue;
+  }
   stopMedia();
   const resolved = safeMediaMime(file);
   if (!resolved) {
-    showError(analyzeError, "Unsupported file format. Choose a PNG, JPEG, WebP, MP4, or WebM file.");
-    setStatus("error", "Unsupported file.");
+    showError(analyzeError, "Unsupported file format. Choose a PNG, JPEG, WebP, MP4, WebM, or MOV file.");
+    syncSourceControls();
+    syncEmptyOverlays();
     return;
   }
   const safeBlob = file.slice(0, file.size, resolved.mime);
@@ -2330,18 +3080,27 @@ function openMediaFile(file: File): void {
     return;
   }
   mediaObjectUrl = `${blobPrefix}${encodeURIComponent(blobId)}`;
-  mediaLabel.textContent = file.name || "Pasted image";
-  analyzeDrop.hidden = true;
-  analyzeMediaWrap.hidden = false;
-  analyzeStageBar.hidden = false;
-  analyzeStage.dataset.empty = "false";
+  activeMediaFilename = file.name || "Pasted screenshot";
+  sourceMode = "upload";
 
   if (resolved.kind === "video") {
     const token = engineLoadToken;
     mediaMode = "video";
-    syncSampleButtons();
+    syncSourceControls();
+    syncEmptyOverlays();
+    setResultTab("timeline");
+    syncResultChromeForMedia();
+
+    stageTransport.hidden = false;
+    stageMediaBar.hidden = true;
+    stageCaption.hidden = false;
+    stageCaptionText.textContent = `${activeMediaFilename} · click any timestamp to jump`;
+    btnRunLive.hidden = true;
+    btnAnalyzeClear.hidden = false;
+    btnAnalyzeClear.textContent = "Remove file";
+
     analyzeVideo.src = mediaObjectUrl;
-    analyzeVideo.controls = true;
+    analyzeVideo.controls = false;
     analyzeVideo.muted = true;
     analyzeVideo.playsInline = true;
     analyzeVideo.loop = false;
@@ -2351,21 +3110,42 @@ function openMediaFile(file: File): void {
       "loadedmetadata",
       () => {
         if (token !== engineLoadToken || mediaMode !== "video") return;
-        void ensureActiveEngine().catch((err) => {
-          if (token !== engineLoadToken || mediaMode !== "video") return;
-          setStatus("error", "Could not load models.");
-          showError(analyzeError, err instanceof Error ? err.message : String(err));
-        });
+        syncTransportUi();
+        void ensureActiveEngine(`${activeMediaFilename} starts playing with live recognition as soon as this finishes.`)
+          .then((meta) => {
+            if (!meta || token !== engineLoadToken || mediaMode !== "video") return;
+            updateLiveStageChip(meta.ep);
+            void analyzeVideo.play().catch(() => {
+              syncPlayPauseButton();
+            });
+          })
+          .catch((err) => {
+            if (token !== engineLoadToken || mediaMode !== "video") return;
+            setStageChip("error", "Could not load models");
+            showError(analyzeError, err instanceof Error ? err.message : String(err));
+          });
       },
       { once: true },
     );
   } else {
     mediaMode = "image";
-    syncSampleButtons();
+    syncSourceControls();
+    syncEmptyOverlays();
+    setResultTab("onscreen");
+    syncResultChromeForMedia();
+
+    stageTransport.hidden = true;
+    stageMediaBar.hidden = false;
+    stageCaption.hidden = false;
+    stageCaptionText.textContent = `${activeMediaFilename} · hover or tap any card`;
+    btnRunLive.hidden = true;
+    btnAnalyzeClear.hidden = false;
+    btnAnalyzeClear.textContent = "Remove file";
+
     analyzeImg.onload = () => void analyzeCurrentImage();
     analyzeImg.onerror = () => {
       showError(analyzeError, "Could not decode that image file.");
-      setStatus("error", "Image unreadable.");
+      setStageChip("error", "Image unreadable");
     };
     analyzeImg.src = mediaObjectUrl;
     analyzeImg.hidden = false;
@@ -2374,14 +3154,18 @@ function openMediaFile(file: File): void {
 
 async function startWebcam(): Promise<void> {
   showError(analyzeError, null);
+  if (gameSelect.value === OPEN_LOCAL_FOLDER_VALUE) {
+    gameSelect.value = lastRealGameValue;
+  }
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
     showError(analyzeError, "Webcam access is unavailable in this browser or context. Drop a photo or clip instead.");
-    setStatus("error", "Webcam unavailable.");
     return;
   }
   stopMedia();
+  sourceMode = "webcam";
+  syncSourceControls();
   const startToken = ++webcamStartToken;
-  setStatus("busy", "Requesting camera access...");
+  setStageChip("busy", "Requesting camera...");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -2406,24 +3190,30 @@ async function startWebcam(): Promise<void> {
       stopMedia();
       return;
     }
-    mediaLabel.textContent = "Live webcam";
-    analyzeDrop.hidden = true;
-    analyzeMediaWrap.hidden = false;
-    analyzeStageBar.hidden = false;
-    analyzeStage.dataset.empty = "false";
+    syncEmptyOverlays();
+    setResultTab("timeline");
+    syncResultChromeForMedia();
+
+    stageTransport.hidden = true;
+    stageMediaBar.hidden = false;
     btnWebcamPause.hidden = false;
     btnWebcamPause.textContent = "Pause";
     btnWebcamMirror.hidden = false;
     btnWebcamMirror.setAttribute("aria-pressed", "false");
     btnWebcamStop.hidden = false;
-    syncSampleButtons();
-    const meta = await ensureActiveEngine();
+    stageCaption.hidden = false;
+    stageCaptionText.textContent = "Live webcam · cards appear in Timeline and Decklist as you play";
+    btnRunLive.hidden = true;
+    btnAnalyzeClear.hidden = true;
+
+    const meta = await ensureActiveEngine("Live webcam recognition starts as soon as this finishes.");
     if (!meta || startToken !== webcamStartToken || panelAnalyze.hidden) return;
-    setStatus("ready", `Webcam active (${meta.ep}, local only).`);
+    updateLiveStageChip(meta.ep);
     startVideoLoop();
   } catch (err) {
     if (startToken !== webcamStartToken) return;
     stopMedia();
+    syncEmptyOverlays();
     const isDenied = err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError");
     showError(
       analyzeError,
@@ -2431,12 +3221,10 @@ async function startWebcam(): Promise<void> {
         ? "Camera permission was denied. Allow camera access in your browser settings or drop an image or video clip instead."
         : "Could not start the webcam. Check that a camera is connected and not in use by another app.",
     );
-    setStatus("error", isDenied ? "Camera permission denied." : "Webcam unavailable.");
   }
 }
 
 btnWebcamStart.addEventListener("click", () => void startWebcam());
-btnWebcamStartEmpty.addEventListener("click", () => void startWebcam());
 
 btnWebcamPause.addEventListener("click", () => {
   webcamPaused = !webcamPaused;
@@ -2444,10 +3232,10 @@ btnWebcamPause.addEventListener("click", () => {
   if (webcamPaused) {
     stopLoop();
     analyzeVideo.pause();
-    setStatus("idle", "Webcam paused.");
+    setStageChip("ready", "Webcam paused");
   } else {
     void analyzeVideo.play().catch(() => {});
-    setStatus("ready", "Webcam active (local only).");
+    updateLiveStageChip(activeEngineMeta?.ep ?? "webgpu");
     startVideoLoop();
   }
 });
@@ -2465,13 +3253,21 @@ btnWebcamMirror.addEventListener("click", () => {
 btnWebcamStop.addEventListener("click", () => {
   webcamStartToken += 1;
   stopMedia();
-  setStatus("idle", "Webcam stopped.");
+  syncSourceControls();
+  syncEmptyOverlays();
+  announce("Webcam stopped.");
 });
 
 btnAnalyzeClear.addEventListener("click", () => {
+  const sampleKey = activeSampleKey;
   webcamStartToken += 1;
   stopMedia();
-  setStatus("idle", "Choose a photo, clip, or webcam to start.");
+  if (sampleKey && activeSampleGames.has(sampleKey) && sourceMode === "sample") {
+    void openBestSampleForGame(sampleKey);
+    return;
+  }
+  syncSourceControls();
+  syncEmptyOverlays();
 });
 
 mediaInput.addEventListener("change", () => {
@@ -2505,76 +3301,104 @@ document.addEventListener("paste", (e) => {
   if (file && safeMime) {
     e.preventDefault();
     void file.arrayBuffer().then((buf) => {
-      openMediaFile(new File([new Uint8Array(buf)], "pasted-image", { type: safeMime }));
+      openMediaFile(new File([new Uint8Array(buf)], "pasted-screenshot.png", { type: safeMime }));
     });
   }
 });
 
-// Timeline exports.
+// ---- Exports: YouTube Timestamps / Card List, CSV, Replay JSON ---------------
+
+let exportNoteTimer: number | null = null;
 function showExportNote(text: string): void {
   exportNote.textContent = text;
   exportNote.hidden = false;
-  window.setTimeout(() => {
+  if (exportNoteTimer !== null) window.clearTimeout(exportNoteTimer);
+  exportNoteTimer = window.setTimeout(() => {
     exportNote.hidden = true;
+    exportNoteTimer = null;
   }, 2600);
 }
 
-btnCopyChapters.addEventListener("click", async () => {
-  const apps = lastAppearances;
-  if (apps.length === 0) return;
-  const seenNames = new Set<string>();
-  const lines: string[] = [];
-  for (const app of apps) {
-    const label = app.name ?? app.cardId;
-    if (seenNames.has(label)) continue;
-    seenNames.add(label);
-    const stamp = lines.length === 0 ? "00:00" : formatTimestamp(app.tFirstSec);
-    lines.push(`${stamp} ${label}`);
+btnCopyPrimary.addEventListener("click", async () => {
+  if (isPhotoMode()) {
+    const text = formatCardListText(lastStageBoxes);
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      const count = text.split("\n").length;
+      showExportNote(`Copied ${count} card${count === 1 ? "" : "s"} to clipboard.`);
+    } catch {
+      showExportNote("Could not access clipboard.");
+    }
+    return;
   }
+
+  const text = formatYoutubeTimestamps(lastAppearances);
+  if (!text) return;
   try {
-    await navigator.clipboard.writeText(lines.join("\n"));
-    showExportNote(`Copied ${lines.length} YouTube chapter line${lines.length === 1 ? "" : "s"}.`);
+    await navigator.clipboard.writeText(text);
+    const count = text.split("\n").length;
+    showExportNote(`Copied ${count} YouTube timestamp line${count === 1 ? "" : "s"}.`);
   } catch {
     showExportNote("Could not access clipboard.");
   }
 });
 
 btnExportCsv.addEventListener("click", () => {
-  const apps = lastAppearances;
-  if (apps.length === 0) return;
-  const grouped = new Map<string, { name: string; sightings: number; firstSec: number; bestScore: number }>();
-  for (const app of apps) {
-    const prev = grouped.get(app.cardId);
-    if (!prev) {
-      grouped.set(app.cardId, {
-        name: app.name ?? app.cardId,
-        sightings: app.sightings,
-        firstSec: app.tFirstSec,
-        bestScore: app.bestScore,
-      });
-    } else {
-      prev.sightings += app.sightings;
-      prev.firstSec = Math.min(prev.firstSec, app.tFirstSec);
-      prev.bestScore = Math.max(prev.bestScore, app.bestScore);
-    }
+  if (isPhotoMode()) {
+    const recognized = lastStageBoxes.filter((b) => b.cardId !== null);
+    if (recognized.length === 0) return;
+    const rows = [
+      ["card_id", "card_name", "state"].join(","),
+      ...recognized.map((b) => [csvCell(b.cardId!), csvCell(b.name ?? b.cardId!), canonicalStateLabel(b.state)].join(",")),
+    ];
+    downloadBlob(new Blob([`${rows.join("\n")}\n`], { type: "text/csv;charset=utf-8" }), "tabletopcv-cards.csv");
+    showExportNote("Downloaded card list CSV.");
+    return;
   }
+
+  const entries = groupDecklistEntries(lastAppearances);
+  if (entries.length === 0) return;
   const rows = [
     ["card_id", "card_name", "appearances", "first_seen", "best_score"].join(","),
-    ...[...grouped.entries()].map(([id, info]) =>
-      [csvCell(id), csvCell(info.name), String(info.sightings), formatTimestamp(info.firstSec), info.bestScore.toFixed(4)].join(","),
+    ...entries.map((entry) =>
+      [
+        csvCell(entry.cardId),
+        csvCell(entry.name),
+        String(entry.sightings),
+        formatTimestamp(entry.firstSec),
+        entry.bestScore.toFixed(4),
+      ].join(","),
     ),
   ];
   downloadBlob(new Blob([`${rows.join("\n")}\n`], { type: "text/csv;charset=utf-8" }), "tabletopcv-decklist.csv");
-  showExportNote("Exported decklist CSV.");
+  showExportNote("Downloaded decklist CSV.");
 });
 
 btnExportJson.addEventListener("click", () => {
-  const apps = lastAppearances;
-  if (apps.length === 0) return;
+  if (isPhotoMode()) {
+    const recognized = lastStageBoxes.filter((b) => b.cardId !== null);
+    if (recognized.length === 0) return;
+    const payload = {
+      game: currentGameLabel(),
+      generatedAt: new Date().toISOString(),
+      cards: recognized.map((b) => ({
+        cardId: b.cardId,
+        name: b.name,
+        state: canonicalStateLabel(b.state),
+        ...(typeof b.confidencePct === "number" ? { matchPct: b.confidencePct } : {}),
+      })),
+    };
+    downloadBlob(new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: "application/json" }), "tabletopcv-frame.json");
+    showExportNote("Downloaded frame JSON.");
+    return;
+  }
+
+  if (lastAppearances.length === 0) return;
   const payload = {
-    game: activeEngineMeta?.label ?? gameSelect.value,
+    game: activeEngineMeta?.label ?? currentGameLabel(),
     generatedAt: new Date().toISOString(),
-    appearances: apps.map((a) => ({
+    appearances: lastAppearances.map((a) => ({
       cardId: a.cardId,
       name: a.name,
       tFirstSec: Number(a.tFirstSec.toFixed(2)),
@@ -2583,15 +3407,26 @@ btnExportJson.addEventListener("click", () => {
       bestScore: Number(a.bestScore.toFixed(4)),
     })),
   };
-  downloadBlob(new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: "application/json" }), "tabletopcv-timeline.json");
-  showExportNote("Exported appearance JSON.");
+  downloadBlob(new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: "application/json" }), "tabletopcv-replay.json");
+  showExportNote("Downloaded replay JSON.");
 });
 
-// ---- Build a Game Pack mode --------------------------------------------------
+// ---- Build a Game Pack Mode (#build) -----------------------------------------
+
+function syncBuildButtonLabel(): void {
+  btnBuildPack.disabled = queuedCards.length === 0 || buildingPack;
+  if (buildingPack) {
+    btnBuildPack.textContent = "Building pack...";
+  } else if (queuedCards.length === 0) {
+    btnBuildPack.textContent = "Add card images to build";
+  } else {
+    btnBuildPack.textContent = `Build Pack (${queuedCards.length} card${queuedCards.length === 1 ? "" : "s"})`;
+  }
+}
 
 function renderQueuedCards(): void {
   queuedCount.textContent = String(queuedCards.length);
-  btnBuildPack.disabled = queuedCards.length === 0 || buildingPack;
+  syncBuildButtonLabel();
   queuedList.replaceChildren();
   if (queuedCards.length === 0) {
     queuedEmpty.hidden = false;
@@ -2921,7 +3756,7 @@ btnBuildPack.addEventListener("click", () => {
   const buildToken = activeBuildToken;
   buildFiles = queuedCards.map((q) => q.file);
   buildDecodeDeadline = performance.now() + 50;
-  btnBuildPack.disabled = true;
+  syncBuildButtonLabel();
   btnBuildCancel.hidden = false;
 
   const itemsMeta: BuildPackItemMeta[] = queuedCards.map((q) => ({
@@ -2969,32 +3804,42 @@ btnTestAnalyze.addEventListener("click", async () => {
   engineLoadToken += 1;
   const token = engineLoadToken;
   gameSelect.value = "built";
+  lastRealGameValue = "built";
+  sourceMode = "upload";
   activeEngineMeta = null;
   resetDecklistBoost();
-  setStudioMode("analyze", true, { suppressAutoSample: true });
+  setStudioView("analyze", true, { suppressAutoSample: true });
   try {
-    const meta = await ensureActiveEngine();
+    const meta = await ensureActiveEngine("Preparing your custom pack for local recognition...");
     if (!meta || token !== engineLoadToken || gameSelect.value !== "built") return;
     if (mediaMode === "image") await analyzeCurrentImage();
   } catch (err) {
     if (token !== engineLoadToken || gameSelect.value !== "built") return;
-    setStatus("error", "Could not initialize built pack in Analyze.");
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   }
 });
 
+// ---- Sample Manifest Boot ----------------------------------------------------
+
 async function loadSampleManifest(): Promise<void> {
   try {
     const resp = await fetch("/media/manifest.json", { credentials: "omit", referrerPolicy: "no-referrer" });
-    if (!resp.ok) return;
+    if (!resp.ok) {
+      syncSourceControls();
+      syncEmptyOverlays();
+      return;
+    }
     const raw = (await resp.json()) as { games?: Array<Record<string, unknown>> };
-    if (!Array.isArray(raw?.games)) return;
+    if (!Array.isArray(raw?.games)) {
+      syncSourceControls();
+      syncEmptyOverlays();
+      return;
+    }
 
     const parsed = new Map<RemoteGameKey, SampleGameEntry>();
     for (const g of raw.games) {
       const id = typeof g.id === "string" ? g.id : "";
-      if (!(id in REMOTE_GAMES)) continue;
-      const key = id as RemoteGameKey;
+      if (!isRemoteGame(id)) continue;
       const still = safeMediaUrl(g.still);
       if (!still) continue;
       const cards: SampleCardEntry[] = [];
@@ -3064,11 +3909,12 @@ async function loadSampleManifest(): Promise<void> {
         }
         if (ok && hPts.length >= 3) hands.push(hPts);
       }
-      parsed.set(key, {
-        id: key,
-        label: typeof g.label === "string" && g.label.trim() ? g.label.trim() : REMOTE_GAMES[key].label,
+      parsed.set(id, {
+        id,
+        label: typeof g.label === "string" && g.label.trim() ? g.label.trim() : REMOTE_GAMES[id].label,
         still,
         sampleClip: safeMediaUrl(g.sampleClip),
+        sampleReplay: safeMediaUrl(g.sampleReplay),
         width: typeof g.width === "number" && g.width > 0 ? g.width : 1600,
         height: typeof g.height === "number" && g.height > 0 ? g.height : 900,
         defaultCard: typeof g.defaultCard === "number" ? g.defaultCard : 0,
@@ -3078,17 +3924,31 @@ async function loadSampleManifest(): Promise<void> {
       });
     }
     activeSampleGames = parsed;
-    syncSampleButtons();
+    syncSourceControls();
     if (!panelAnalyze.hidden && mediaMode === "none") {
-      const requested = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
-      if (activeSampleGames.has(requested)) {
-        openSampleGame(requested);
-      } else if (!resolvedGameParam && activeSampleGames.has("riftbound")) {
-        openSampleGame("riftbound");
+      const requested = isRemoteGame(gameSelect.value) ? gameSelect.value : null;
+      if (requested && activeSampleGames.has(requested)) {
+        sourceMode = "sample";
+        syncSourceControls();
+        await openBestSampleForGame(requested);
+      } else {
+        // Preserve explicit ?game= (e.g., MTG / Lorcana from /packs/) cleanly without overriding to Riftbound.
+        if (!resolvedGameParam && activeSampleGames.has("riftbound")) {
+          gameSelect.value = "riftbound";
+          lastRealGameValue = "riftbound";
+          sourceMode = "sample";
+          syncSourceControls();
+          await openBestSampleForGame("riftbound");
+        } else {
+          sourceMode = "upload";
+          syncSourceControls();
+          syncEmptyOverlays();
+        }
       }
     }
   } catch {
-    // No deployed sample manifest; keep clean empty upload stage.
+    syncSourceControls();
+    syncEmptyOverlays();
   }
 }
 
@@ -3097,8 +3957,13 @@ const initialGameParam = new URLSearchParams(window.location.search).get("game")
 const resolvedGameParam = Object.hasOwn(GAME_ALIASES, initialGameParam) ? GAME_ALIASES[initialGameParam] : undefined;
 if (resolvedGameParam) {
   gameSelect.value = resolvedGameParam;
+  lastRealGameValue = resolvedGameParam;
 }
+syncBuildButtonLabel();
 if (location.hash === "#build") {
-  setStudioMode("build", false);
+  setStudioView("build", false);
+} else {
+  syncSourceControls();
+  syncEmptyOverlays();
 }
 void loadSampleManifest();

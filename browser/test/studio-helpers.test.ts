@@ -9,12 +9,19 @@ import {
   csvCell,
   cursorForStageHit,
   deriveCardFromFilename,
+  findReplayFrameAtTime,
   formatBytes,
+  formatCardListText,
+  formatShortTime,
   formatTimestamp,
+  formatYoutubeTimestamps,
+  groupDecklistEntries,
+  groupTimelineEntries,
   hitTestStageBoxes,
   isInVideoControlsBand,
   MIN_LOOP_DELAY_MS,
   parseDecklistBoostLines,
+  parseSampleReplay,
   reconcileSelectedBoxIndex,
   safeHttpsUrl,
   safeMediaUrl,
@@ -169,6 +176,190 @@ describe("studio-helpers", () => {
       expect(slugifyPackId("tabletopcv")).toBe("tabletopcv-pack");
       expect(slugifyPackId("?")).toBe("custom-tcg-pack");
       expect(deriveCardFromFilename("pikachu_001.png", 0)).toEqual({ id: "PIKACHU-001", name: "Pikachu" });
+      expect(formatShortTime(9)).toBe("0:09");
+      expect(formatShortTime(125)).toBe("2:05");
+      expect(formatShortTime(3661)).toBe("1:01:01");
+      expect(formatShortTime(Number.NaN)).toBe("0:00");
+    });
+  });
+
+  describe("timeline grouping, decklist merging, and YouTube timestamps", () => {
+    const mkApp = (cardId: string, name: string, tFirstSec: number, sightings: number, bestScore: number) => ({
+      cardId,
+      name,
+      tFirstSec,
+      tLastSec: tFirstSec + 2,
+      sightings,
+      bestScore,
+      box: { x: 0.1, y: 0.1, width: 0.2, height: 0.3 },
+      boxes: [{ tSec: tFirstSec, score: bestScore, box: { x: 0.1, y: 0.1, width: 0.2, height: 0.3 } }],
+      active: false,
+    });
+
+    const sampleApps = [
+      mkApp("VEN-068", "Jayce, Brilliant Inventor", 0.02, 20, 0.95),
+      mkApp("VEN-068A", "Jayce, Brilliant Inventor", 0.02, 10, 0.84),
+      mkApp("OGN-089", "Mind Rune", 0.02, 25, 0.92),
+      mkApp("OGS-021", "Lux, Lady of Luminosity", 0.5, 24, 0.91),
+      mkApp("SFD-189", "Ornn, Fire Below the Mountain", 3.5, 18, 0.62),
+      mkApp("OGN-114", "Progress Day", 6.0, 13, 0.82),
+      mkApp("OGN-089", "Mind Rune", 8.0, 5, 0.88),
+    ];
+
+    it("folds multiple opening cards into one 0:00 row and deduplicates printings", () => {
+      const rows = groupTimelineEntries(sampleApps);
+      expect(rows).toHaveLength(3);
+      expect(rows[0]?.kind).toBe("opening");
+      if (rows[0]?.kind === "opening") {
+        expect(rows[0].uniqueCount).toBe(3);
+        expect(rows[0].tSec).toBe(0);
+        expect(rows[0].summaryNames).toContain("3 cards");
+      }
+      expect(rows[1]?.kind).toBe("card");
+      if (rows[1]?.kind === "card") {
+        expect(rows[1].appearance.cardId).toBe("SFD-189");
+        expect(rows[1].lowConfidence).toBe(true);
+      }
+      expect(rows[2]?.kind).toBe("card");
+      if (rows[2]?.kind === "card") {
+        expect(rows[2].appearance.cardId).toBe("OGN-114");
+        expect(rows[2].lowConfidence).toBe(false);
+      }
+    });
+
+    it("merges duplicate printings in Decklist with combined sightings and highest-score ID", () => {
+      const deck = groupDecklistEntries(sampleApps);
+      expect(deck).toHaveLength(5);
+      const jayce = deck.find((d) => d.name === "Jayce, Brilliant Inventor");
+      expect(jayce?.cardId).toBe("VEN-068");
+      expect(jayce?.sightings).toBe(30);
+      expect(jayce?.bestScore).toBe(0.95);
+    });
+
+    it("formats clean YouTube timestamps and still-photo card lists", () => {
+      const yt = formatYoutubeTimestamps(sampleApps);
+      expect(yt).toContain("0:00 On the table at start:");
+      expect(yt).toContain("0:03 Ornn, Fire Below the Mountain");
+      expect(yt).toContain("0:06 Progress Day");
+      expect(yt.split("\n")).toHaveLength(3);
+
+      // When no card appears in the opening window, prepend 0:00 Match start without altering card time.
+      const delayedYt = formatYoutubeTimestamps([
+        mkApp("SFD-189", "Ornn, Fire Below the Mountain", 5.2, 4, 0.88),
+        mkApp("OGN-114", "Progress Day", 12.1, 3, 0.85),
+      ]);
+      expect(delayedYt).toBe("0:00 Match start\n0:05 Ornn, Fire Below the Mountain\n0:12 Progress Day");
+
+      // Single card inside the opening window stays a single card row at 0:00.
+      const singleOpen = groupTimelineEntries([mkApp("VEN-068", "Jayce, Brilliant Inventor", 0.2, 5, 0.91)]);
+      expect(singleOpen).toHaveLength(1);
+      expect(singleOpen[0]?.kind).toBe("card");
+      expect(formatYoutubeTimestamps([mkApp("VEN-068", "Jayce, Brilliant Inventor", 0.2, 5, 0.91)])).toBe(
+        "0:00 Jayce, Brilliant Inventor",
+      );
+
+      const list = formatCardListText([
+        { cardId: "OGN-089", name: "Mind Rune" },
+        { cardId: "OGN-089", name: "Mind Rune" },
+        { cardId: "VEN-068", name: "Jayce, Brilliant Inventor" },
+        { cardId: null, name: null },
+      ]);
+      expect(list).toBe("2x Mind Rune (OGN-089)\n1x Jayce, Brilliant Inventor (VEN-068)");
+    });
+  });
+
+  describe("sample replay parser and frame lookup", () => {
+    const allowedHosts = new Set(["assets.riftsight.gg", "assets.tcgdex.net"]);
+
+    it("validates a well-formed sample replay and strips untrusted art hosts", () => {
+      const parsed = parseSampleReplay(
+        {
+          schemaVersion: 1,
+          game: "riftbound",
+          durationSec: 12.08,
+          frameWidth: 1280,
+          frameHeight: 720,
+          artTemplate: {
+            mode: "template",
+            urlTemplate: "https://evil.example/{cardId}.webp",
+            attribution: "Untrusted",
+          },
+          externalIds: { "VEN-068": { tcgdexPath: "en/sv1" } },
+          appearances: [
+            {
+              cardId: "VEN-068",
+              name: "Jayce, Brilliant Inventor",
+              tFirstSec: 0,
+              tLastSec: 12,
+              sightings: 25,
+              bestScore: 0.95,
+              box: { x: 0.1, y: 0.1, width: 0.2, height: 0.3 },
+            },
+          ],
+          frames: [
+            {
+              t: 0,
+              boxes: [{ q: [[0.1, 0.1], [0.2, 0.1], [0.2, 0.3], [0.1, 0.3]], s: "lock", id: "VEN-068", n: "Jayce", p: 95, a: 3 }],
+              hands: [[[0.0, 0.5], [0.2, 0.5], [0.2, 0.9], [0.0, 0.9]]],
+            },
+            {
+              t: 3.5,
+              boxes: [{ q: [[0.3, 0.2], [0.4, 0.2], [0.4, 0.4], [0.3, 0.4]], s: "hold", id: "SFD-189", n: "Ornn", p: 65, a: 2 }],
+              hands: [],
+            },
+          ],
+        },
+        allowedHosts,
+      );
+      expect(parsed).not.toBeNull();
+      expect(parsed?.artTemplate).toBeNull();
+      expect(parsed?.frames).toHaveLength(2);
+      expect(findReplayFrameAtTime(parsed!.frames, 0)?.t).toBe(0);
+      expect(findReplayFrameAtTime(parsed!.frames, 2.0)?.t).toBe(0);
+      expect(findReplayFrameAtTime(parsed!.frames, 3.5)?.t).toBe(3.5);
+      expect(findReplayFrameAtTime(parsed!.frames, 12.0)?.t).toBe(3.5);
+    });
+
+    it("rejects malformed, credentialed, or unsafe payloads", () => {
+      expect(parseSampleReplay({ schemaVersion: 2 }, allowedHosts)).toBeNull();
+      expect(parseSampleReplay({ schemaVersion: 1, game: "x", durationSec: 10, frames: [] }, allowedHosts)).toBeNull();
+      expect(findReplayFrameAtTime([], 5)).toBeNull();
+
+      const credUrl = new URL("https://assets.riftsight.gg/cards/{cardId}.webp");
+      credUrl.username = "user";
+      const hardened = parseSampleReplay(
+        {
+          schemaVersion: 1,
+          game: "riftbound",
+          durationSec: 10,
+          artTemplate: { mode: "template", urlTemplate: credUrl.href, attribution: "Bad" },
+          externalIds: { "VEN-068": { __proto__: "polluted", constructor: "bad", tcgdexPath: "en/sv1" } },
+          appearances: [
+            { cardId: "../evil", name: "Bad", tFirstSec: 0, tLastSec: 1, sightings: 1, bestScore: 0.9 },
+            { cardId: "VEN-068", name: "Jayce", tFirstSec: 0, tLastSec: 1, sightings: 1, bestScore: 0.9 },
+          ],
+          frames: [
+            {
+              t: 0,
+              boxes: [
+                { q: [[0.1, 0.1], [0.2, 0.1], [0.2, 0.3], [0.1, 0.3]], s: "lock", id: "../evil", n: "Bad", p: 90, a: 0 },
+                { q: [[0.1, 0.1], [0.2, 0.1], [0.2, 0.3], [0.1, 0.3]], s: "lock", id: "VEN-068", n: "Jayce", p: 90, a: 0 },
+              ],
+              hands: [],
+            },
+          ],
+        },
+        allowedHosts,
+      );
+      expect(hardened).not.toBeNull();
+      expect(hardened?.artTemplate).toBeNull();
+      expect(hardened?.appearances.map((a) => a.cardId)).toEqual(["VEN-068"]);
+      expect(hardened?.frames[0]?.boxes.map((b) => b.cardId)).toEqual(["VEN-068"]);
+      const ext = hardened?.externalIds.get("VEN-068");
+      expect(ext).toBeDefined();
+      expect(Object.getPrototypeOf(ext)).toBeNull();
+      expect(ext?.tcgdexPath).toBe("en/sv1");
+      expect("constructor" in ext!).toBe(false);
     });
   });
 });
