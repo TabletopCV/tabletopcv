@@ -246,16 +246,7 @@ describe("parse-worker-core: shared Pack v1 parity fixtures (all valid + hostile
         spatialBytes: spatialBytes ? toArrayBuffer(spatialBytes) : null,
       });
 
-      const artObj = manifest.art as Record<string, unknown> | undefined;
-      const isTemplateArt = artObj !== undefined && artObj.mode === "template";
-
-      if (isTemplateArt) {
-        // Mode A v0.1 enforces namesOnly-only until template rendering ships in the extension.
-        expect(res.ok, `Mode A v0.1 must reject template art case ${rawCase.id}`).toBe(false);
-        if (!res.ok) {
-          expect(res.issues.map((i) => i.code)).toContain("UNSUPPORTED_ART_MODE");
-        }
-      } else if (rawCase.expect === "valid") {
+      if (rawCase.expect === "valid") {
         expect(res.ok, JSON.stringify(res)).toBe(true);
       } else {
         expect(res.ok, `hostile case ${rawCase.id} must be rejected`).toBe(false);
@@ -268,26 +259,38 @@ describe("parse-worker-core: shared Pack v1 parity fixtures (all valid + hostile
 });
 
 describe("parse-worker: H4 pre-allocation ceilings & 15s watchdog", () => {
-  it("H4: rejects bank claiming dim=4096 (> Mode A 2048 cap) or entryCount=100000 (> Mode A 50000 cap)", () => {
+  it("H4: accepts MTG-scale bank entryCount (54091, 100000) and rejects dim=4096 or entryCount=100001", () => {
     const magic = new Uint8Array([0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00, 0x01]);
     const enc = new TextEncoder();
+
+    const mtgCountHdr = enc.encode(JSON.stringify({ kind: "embedding-bank", version: 1, dim: 384, entryCount: 54_091, cardIds: [] }));
+    expect(checkModeABankCeilings(concatBytes(magic, u32le(mtgCountHdr.byteLength), mtgCountHdr))).toBeNull();
+
+    const maxCountHdr = enc.encode(JSON.stringify({ kind: "embedding-bank", version: 1, dim: 384, entryCount: 100_000, cardIds: [] }));
+    expect(checkModeABankCeilings(concatBytes(magic, u32le(maxCountHdr.byteLength), maxCountHdr))).toBeNull();
 
     const bigDimHdr = enc.encode(JSON.stringify({ kind: "embedding-bank", version: 1, dim: 4096, entryCount: 1, cardIds: ["A"] }));
     const bigDimErr = checkModeABankCeilings(concatBytes(magic, u32le(bigDimHdr.byteLength), bigDimHdr));
     expect(bigDimErr?.code).toBe("ALLOCATION_BOMB");
 
-    const bigCountHdr = enc.encode(JSON.stringify({ kind: "embedding-bank", version: 1, dim: 384, entryCount: 100_000, cardIds: [] }));
+    const bigCountHdr = enc.encode(JSON.stringify({ kind: "embedding-bank", version: 1, dim: 384, entryCount: 100_001, cardIds: [] }));
     const bigCountErr = checkModeABankCeilings(concatBytes(magic, u32le(bigCountHdr.byteLength), bigCountHdr));
     expect(bigCountErr?.code).toBe("ALLOCATION_BOMB");
   });
 
-  it("H4: rejects spatial index claiming huge header length or >50k cards", () => {
+  it("H4: accepts spatial cardCount up to 100000 and rejects huge header length or >100k cards", () => {
     const magic = new Uint8Array([0x43, 0x56, 0x53, 0x50, 0x41, 0x54, 0x00, 0x02]);
     const enc = new TextEncoder();
 
     expect(checkModeASpatialCeilings(concatBytes(magic, u32le(0x7fffffff), enc.encode("{}")))?.code).toBe("ALLOCATION_BOMB");
 
-    const bigCards = enc.encode(JSON.stringify({ kind: "spatial-index", cardCount: 60_000, cardIds: [] }));
+    const mtgCards = enc.encode(JSON.stringify({ kind: "spatial-index", cardCount: 54_091, cardIds: [] }));
+    expect(checkModeASpatialCeilings(concatBytes(magic, u32le(mtgCards.byteLength), mtgCards))).toBeNull();
+
+    const maxCards = enc.encode(JSON.stringify({ kind: "spatial-index", cardCount: 100_000, cardIds: [] }));
+    expect(checkModeASpatialCeilings(concatBytes(magic, u32le(maxCards.byteLength), maxCards))).toBeNull();
+
+    const bigCards = enc.encode(JSON.stringify({ kind: "spatial-index", cardCount: 100_001, cardIds: [] }));
     expect(checkModeASpatialCeilings(concatBytes(magic, u32le(bigCards.byteLength), bigCards))?.code).toBe("ALLOCATION_BOMB");
   });
 

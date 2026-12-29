@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Thin Mode A v0.1 pack verification & remote fetch adapter over `@tabletopcv/core`'s Pack v1
-// primitives. Enforces namesOnly-only, universal-v0.24 profile, canonical-URL pack keys,
-// HTTPS-only redirects with CORS `*`, and Consent Card origin/matcher diffs.
+// primitives. Accepts namesOnly and validated template manifests while keeping runtime rendering
+// strictly namesOnly, universal-v0.24 profile, canonical-URL pack keys, HTTPS-only redirects
+// with CORS `*`, and Consent Card origin/matcher diffs.
 
 import {
   fetchVerifiedPackBytes,
@@ -9,7 +10,6 @@ import {
   type PackBankEntry,
   type PackIssue,
   type PackManifestV1,
-  packOrigins,
   selectPackBank,
   validatePackHttpsUrl,
   validatePackLocalPath,
@@ -33,6 +33,7 @@ export interface ConsentSummary {
   readonly declaredTotalBytes: number;
   readonly cardCount: number | null;
   readonly hasSpatial: boolean;
+  readonly artMode: "namesOnly" | "template";
 }
 
 export interface ConsentDiff {
@@ -94,7 +95,8 @@ export function safeHomepageHref(homepage: string | null | undefined): string | 
   }
 }
 
-/** All distinct HTTPS origins the user must consent to (manifest origin + every asset origin). */
+/** All distinct HTTPS origins Mode A actually fetches (manifest, catalog, banks, spatial, redirects).
+ *  Excludes `art.urlTemplate` because Mode A v0.1 renders names only and never requests card art. */
 export function collectConsentOrigins(manifest: PackManifestV1, manifestUrl: string | null, extraUrls: readonly string[] = []): string[] {
   const set = new Set<string>();
   const add = (url: string | null | undefined): void => {
@@ -107,7 +109,11 @@ export function collectConsentOrigins(manifest: PackManifestV1, manifestUrl: str
     }
   };
   add(manifestUrl);
-  for (const o of packOrigins(manifest)) set.add(o.toLowerCase());
+  add(manifest.catalog.url);
+  for (const bank of manifest.banks) {
+    add(bank.url);
+    add(bank.spatialUrl);
+  }
   for (const u of extraUrls) add(u);
   return [...set].sort();
 }
@@ -144,6 +150,7 @@ export function buildConsentSummary(
     declaredTotalBytes,
     cardCount: manifest.catalog.cardCount ?? null,
     hasSpatial: Boolean(bank.spatialUrl || bank.spatialPath),
+    artMode: manifest.art.mode === "template" ? "template" : "namesOnly",
   };
 }
 
@@ -315,7 +322,7 @@ export interface PreflightResult {
 
 /**
  * Step 1 of remote pack install: fetch ONLY `tabletopcv-pack.json` (<= 256 KiB, CORS `*`,
- * HTTPS-only redirects), validate strictly for Mode A v0.1 (`namesOnly`, `universal-v0.24`),
+ * HTTPS-only redirects), validate for Mode A v0.1 (`namesOnly` or `template` manifest, `universal-v0.24`),
  * and build the Consent Card summary before downloading any heavy binary assets.
  */
 export async function preflightRemotePack(
@@ -344,7 +351,6 @@ export async function preflightRemotePack(
     expectedMode: "remote",
     modelProfile: SUPPORTED_MODEL_PROFILE,
     allowOptInArt: false,
-    allowArtTemplate: false,
   });
   if (!validated.ok || !validated.manifest) {
     return { ok: false, issues: validated.issues };

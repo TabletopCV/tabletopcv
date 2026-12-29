@@ -142,7 +142,12 @@ function showConsent(pending: PendingConsent): void {
   addRow("Card Count", s.cardCount !== null ? String(s.cardCount) : "Verified on load");
   addRow("Declared Size", `${formatBytes(s.declaredTotalBytes)}${s.hasSpatial ? " (includes spatial index)" : ""}`);
   addRow("License", s.license);
-  addRow("Art Mode", "namesOnly (no remote card images in v0.1)");
+  addRow(
+    "Art Mode",
+    s.artMode === "template"
+      ? "namesOnly (extension ignores pack art links in v0.1)"
+      : "namesOnly (no remote card images in v0.1)",
+  );
   addRow("Origins", formatConsentOrigins(s.origins));
   addRow(
     "Twitch Matchers",
@@ -457,7 +462,6 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
       expectedMode: "local",
       modelProfile: SUPPORTED_MODEL_PROFILE,
       allowOptInArt: false,
-      allowArtTemplate: false,
     });
     if (!validated.ok || !validated.manifest) {
       setStatus("error", `Local pack manifest rejected: ${formatIssues(validated.issues)}`);

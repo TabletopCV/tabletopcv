@@ -32,11 +32,12 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
    - a top-right **Test on Toy Table** button for quick offline testing;
    - **Get Game Packs**:
      - **Browse Community Packs** (opens `https://tabletop.cv/packs/` for 1-click Consent Card
-       handoff via `externally_connectable`; all packs are `namesOnly` vector indexes with zero
-       card artwork);
+       handoff via `externally_connectable`; Mode A tooltips always render `namesOnly` with zero
+       remote image requests, even when a community pack manifest also declares art URLs for web
+       Studio);
      - **Build a Pack in Browser (No CLI)** (opens `https://tabletop.cv/studio/#build`, where a
-       user can drop card images locally in their browser, download a Pack v1 `.zip`, unzip it,
-       and load it via **Load Local Folder**);
+       user can drop card images locally in their browser, download a Hosted Pack `.zip` for
+       GitHub Pages / Hugging Face or unzip it, and load it via **Load Local Folder**);
    - **Custom & Offline Packs**:
      - **Add Pack by HTTPS URL** (fetches a user-supplied JSON manifest and binary embedding bank
        over HTTPS with CORS enforcement, streamed byte caps, SHA-256 verification, and an explicit
@@ -77,7 +78,7 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
 
 ## 3. Pre-Submission Checklist (Maintainer Sign-Off Required)
 
-- [ ] Build with pinned universal `v0.20.0` weights (`cd extension && npm run fetch-weights && npm run build:store && npm run verify:real && npm run package`).
+- [ ] Build with pinned universal `v0.24.0` weights (`cd extension && npm run fetch-weights && npm run build:store && npm run verify:real && npm run package`).
 - [ ] Run live unpacked Chrome QA on `extension/dist/` (Toy Table on WebGPU + Force CPU WASM, Manager Browse Community Packs / Browser Studio links + local folder + HTTPS Consent Card + Hugging Face redirect + Remove, YouTube manual picker, Twitch category match).
 - [ ] Record & publish a 30-second public YouTube video of the synthetic Toy Game cards (zero third-party publisher IP) and paste its URL into Step C above.
 - [ ] Capture 1-2 store listing screenshots (Toy Table hover + Pack Manager Consent Card).

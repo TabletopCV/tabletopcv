@@ -241,6 +241,7 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     });
     expect(pre.ok).toBe(true);
     if (!pre.ok) return;
+    expect(pre.consent.artMode).toBe("namesOnly");
     expect(pre.consent.origins).toEqual([
       "https://cdn.example.com",
       "https://huggingface.co",
@@ -286,7 +287,7 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     if (!res.ok) expect(res.issues.some((i) => i.code === "UNSUPPORTED_ART_MODE")).toBe(true);
   });
 
-  it("rejects template art mode in Mode A v0.1 remote preflight", async () => {
+  it("accepts valid template art mode in Mode A v0.1 remote preflight while excluding art host from consent origins", async () => {
     const catBytes = new TextEncoder().encode("{}");
     const bankBytes = new Uint8Array(8);
     const manifest = {
@@ -302,8 +303,61 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     const res = await preflightRemotePack("https://packs.example.com/demo/tabletopcv-pack.json", {
       fetchFn: async () => makeStreamingResponse([manifestBytes], { url: "https://packs.example.com/demo/tabletopcv-pack.json", acao: "*" }),
     });
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.issues.some((i) => i.code === "UNSUPPORTED_ART_MODE")).toBe(true);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.consent.artMode).toBe("template");
+    expect(res.consent.origins).toEqual([
+      "https://cdn.example.com",
+      "https://huggingface.co",
+      "https://packs.example.com",
+    ]);
+    expect(res.consent.origins).not.toContain("https://cards.scryfall.io");
+  });
+
+  it("still rejects hostile or malformed template art manifests in Mode A v0.1 remote preflight", async () => {
+    const catBytes = new TextEncoder().encode("{}");
+    const bankBytes = new Uint8Array(8);
+    const hostileCases = [
+      {
+        name: "XSS attribution",
+        art: {
+          mode: "template",
+          urlTemplate: "https://cards.scryfall.io/normal/front/{cardId}.jpg",
+          attribution: "<img src=x onerror=alert(1)>",
+        },
+        code: "XSS_MARKUP",
+      },
+      {
+        name: "non-HTTPS urlTemplate",
+        art: {
+          mode: "template",
+          urlTemplate: "http://cards.scryfall.io/normal/front/{cardId}.jpg",
+          attribution: "Card art via Scryfall",
+        },
+        code: "UNSAFE_URL",
+      },
+      {
+        name: "host placeholder",
+        art: {
+          mode: "template",
+          urlTemplate: "https://{ext.sub}.example.com/{cardId}.jpg",
+          attribution: "Bad Host",
+        },
+        code: "UNSAFE_URL",
+      },
+    ] as const;
+
+    for (const tc of hostileCases) {
+      const manifest = { ...makeValidRemoteManifest(catBytes, bankBytes), art: tc.art };
+      const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+      const res = await preflightRemotePack("https://packs.example.com/demo/tabletopcv-pack.json", {
+        fetchFn: async () => makeStreamingResponse([manifestBytes], { url: "https://packs.example.com/demo/tabletopcv-pack.json", acao: "*" }),
+      });
+      expect(res.ok, tc.name).toBe(false);
+      if (!res.ok) {
+        expect(res.issues.map((i) => i.code), tc.name).toContain(tc.code);
+      }
+    }
   });
 
   it("diffConsent flags any origin or Twitch matcher change for Consent Card re-prompt", () => {
