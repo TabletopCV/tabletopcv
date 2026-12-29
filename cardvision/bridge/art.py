@@ -29,6 +29,7 @@ _BLOCKED_HOST_SUFFIXES = (
     ".lan",
 )
 _MAX_URL_LENGTH = 2048
+_RESERVED_SEGMENTS = frozenset({"__proto__", "constructor", "prototype"})
 
 
 def _is_safe_https_url(url: str, *, forbid_onnx: bool = True) -> bool:
@@ -97,7 +98,7 @@ def _origin_of(url: str) -> str | None:
 
 
 def _clean_segment(value: str) -> str | None:
-    if not value or value in (".", ".."):
+    if not value or value in (".", "..") or value.lower() in _RESERVED_SEGMENTS:
         return None
     if not _SAFE_SEGMENT_RE.fullmatch(value):
         return None
@@ -117,17 +118,34 @@ def _clean_attribution(value: Any) -> str | None:
     return text
 
 
-def art_origin(art_cfg: Mapping[str, Any] | None) -> str | None:
-    """Return the exact ``https://host[:port]`` origin of a valid template art config, else ``None``."""
+def _validated_template_origin(art_cfg: Mapping[str, Any] | None) -> tuple[str, str] | None:
     if not isinstance(art_cfg, Mapping) or art_cfg.get("mode") != "template":
         return None
     template = art_cfg.get("urlTemplate")
-    if not isinstance(template, str):
+    if not isinstance(template, str) or not template:
+        return None
+    scheme_sep = template.find("://")
+    if scheme_sep < 0:
+        return None
+    slash_after_host = template.find("/", scheme_sep + 3)
+    if slash_after_host < 0:
+        return None
+    # Tokens are strictly forbidden inside the scheme or authority prefix.
+    if "{" in template[:slash_after_host] or "}" in template[:slash_after_host]:
         return None
     probe = _TOKEN_RE.sub("x", template)
     if not _is_safe_https_url(probe):
         return None
-    return _origin_of(probe)
+    origin = _origin_of(probe)
+    if origin is None:
+        return None
+    return template, origin
+
+
+def art_origin(art_cfg: Mapping[str, Any] | None) -> str | None:
+    """Return the exact ``https://host[:port]`` origin of a valid template art config, else ``None``."""
+    validated = _validated_template_origin(art_cfg)
+    return validated[1] if validated is not None else None
 
 
 def validate_art_url(url: Any, allowed_origin: str | None) -> str | None:
@@ -155,23 +173,10 @@ def _resolve_art_url(
     Supports ``{cardId}``, ``{ext.<key>}``, and ``{ext.<key>:start:end}``. Returns ``None`` for
     ``namesOnly`` packs, missing external keys, unsafe segments, or any origin mismatch.
     """
-    if not isinstance(art_cfg, Mapping) or art_cfg.get("mode") != "template":
+    validated = _validated_template_origin(art_cfg)
+    if validated is None:
         return None
-    template = art_cfg.get("urlTemplate")
-    if not isinstance(template, str) or not template:
-        return None
-    expected_origin = art_origin(art_cfg)
-    if expected_origin is None:
-        return None
-    # Tokens are only permitted outside the scheme/authority prefix.
-    scheme_sep = template.find("://")
-    if scheme_sep < 0:
-        return None
-    slash_after_host = template.find("/", scheme_sep + 3)
-    if slash_after_host < 0:
-        return None
-    if "{" in template[:slash_after_host] or "}" in template[:slash_after_host]:
-        return None
+    template, expected_origin = validated
 
     ext_map = external_ids or {}
     failed = False

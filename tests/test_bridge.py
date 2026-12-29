@@ -701,3 +701,226 @@ def test_bridge_cli_validation(capsys) -> None:
 
     assert cli.main(["bridge", "--release", "missing", "--camera", "-1"]) == 1
     assert "--camera" in capsys.readouterr().err
+
+
+def _raw_http_bytes(host: str, port: int, payload: bytes, *, timeout: float = 5.0) -> tuple[int, bytes]:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            chunks.append(piece)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii")
+    return int(status_line.split(" ", 2)[1]), body
+
+
+def test_dns_rebinding_host_and_origin_enforcement() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Allowed loopback hosts with matching port succeed.
+        for ok_host in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            code, _ = _raw_http_bytes(
+                host,
+                port,
+                f"GET /v1/health HTTP/1.1\r\nHost: {ok_host}\r\n\r\n".encode("ascii"),
+            )
+            assert code == 200, ok_host
+
+        # Foreign Host (DNS rebinding) rejected on GET, /desk, /events, and POST.
+        for bad_req in (
+            f"GET /v1/health HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\n\r\n",
+            f"GET /desk HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\n\r\n",
+            f"GET /events HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\n\r\n",
+            f"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+            f"POST /v1/operator/clear HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\nContent-Length: 2\r\n\r\n{{}}",
+        ):
+            code, _ = _raw_http_bytes(host, port, bad_req.encode("ascii"))
+            assert code == 403, (bad_req, code)
+
+        # Duplicate Host or Origin headers are rejected.
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            f"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"),
+        )
+        assert code in (400, 403)
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            (
+                f"POST /v1/operator/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n"
+                "Content-Length: 2\r\n\r\n{}"
+            ).encode("ascii"),
+        )
+        assert code in (400, 403)
+
+        # Origin scheme mismatch (https vs plaintext http) rejected; exact http match allowed.
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            (
+                f"POST /v1/operator/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Origin: https://127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ).encode("ascii"),
+        )
+        assert code == 403
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            (
+                f"POST /v1/operator/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ).encode("ascii"),
+        )
+        assert code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_art_origin_rejects_tokens_in_authority_and_proto_names() -> None:
+    assert art_origin({"mode": "template", "urlTemplate": "https://{ext.host}/card/{cardId}.jpg"}) is None
+    assert art_origin({"mode": "template", "urlTemplate": "https://{cardId}.example.com/a.jpg"}) is None
+    assert art_origin({"mode": "template", "urlTemplate": "https://cards.example.com?id={cardId}"}) is None
+
+    by_id = {"mode": "template", "urlTemplate": "https://cards.example.com/id/{cardId}.jpg"}
+    for reserved in ("__proto__", "constructor", "prototype"):
+        assert _resolve_art_url(by_id, reserved, None) is None
+
+
+def test_concurrent_sse_seq_strictly_monotonic() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(subscriber_queue_size=64))
+    sub_q = state.subscribe()
+
+    # Deterministic hook: pause the first caller right after it releases state._lock
+    # so a second caller runs to completion before an out-of-lock publish executes.
+    real_lock = state._lock
+    t1_id = threading.get_ident()
+    first_paused = threading.Event()
+    t2_done = threading.Event()
+    triggered = False
+
+    class _SpyLock:
+        def __enter__(self) -> None:
+            real_lock.acquire()
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            nonlocal triggered
+            real_lock.release()
+            if not triggered and threading.get_ident() == t1_id:
+                triggered = True
+                first_paused.set()
+                t2_done.wait(timeout=0.3)
+
+    state._lock = _SpyLock()  # type: ignore[assignment]
+
+    def _caller2() -> None:
+        assert first_paused.wait(timeout=0.5)
+        state.clear_spotlight()
+        t2_done.set()
+
+    t2 = threading.Thread(target=_caller2)
+    t2.start()
+    state.spotlight("C-001", name="Amber Kite")
+    t2.join(timeout=1.0)
+
+    seqs: list[int] = []
+    while not sub_q.empty():
+        ev = sub_q.get_nowait()
+        if ev is not None:
+            seqs.append(ev.seq)
+    assert len(seqs) == 4
+    assert seqs == sorted(seqs), f"out-of-order SSE seqs: {seqs}"
+    state.unsubscribe(sub_q)
+
+    assert "lastSeq" in OVERLAY_JS
+    assert "lastSeq" in DESK_JS
+
+
+def test_sse_handler_exits_promptly_on_shutdown() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    sse_sock = socket.create_connection((host, port), timeout=3)
+    sse_sock.settimeout(1.5)
+    # Explicit HTTP/1.1 connection without Connection: close (matches EventSource keep-alive).
+    sse_sock.sendall(
+        f"GET /events HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: keep-alive\r\n\r\n".encode("ascii")
+    )
+    sf = sse_sock.makefile("rb")
+    try:
+        assert b"200" in sf.readline()
+        while sf.readline().strip():
+            pass
+        ev_name, _, _ = _read_sse_event(sf)
+        assert ev_name == "table.snapshot"
+        assert state.subscriber_count == 1
+
+        server.shutdown()
+        # After shutdown, server must close the SSE socket promptly so the handler thread exits.
+        eof = sf.read(1)
+        assert eof == b"", f"expected EOF after shutdown, got {eof!r}"
+        assert state.subscriber_count == 0
+    finally:
+        sf.close()
+        sse_sock.close()
+        server.server_close()
+
+
+def test_update_config_rejects_string_and_non_list_types_and_huge_tsec() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(ValueError):
+            parse_decklist_lines("Amber Kite")
+        with pytest.raises(ValueError):
+            parse_decklist_lines(b"Amber Kite")  # type: ignore[arg-type]
+
+        for bad_payload in (
+            {"deckPrior": "Amber Kite"},
+            {"deckPrior": 123},
+            {"excludeRects": "0,0,0.5,0.5"},
+            {"excludeRects": 123},
+        ):
+            st, _hdrs, body = _http_request(
+                base_url,
+                "/v1/operator/config",
+                method="POST",
+                body=json.dumps(bad_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            assert st == 400 and json.loads(body)["error"]["code"] == "INVALID_REQUEST", (bad_payload, st, body)
+
+        png = _png_bytes(_sharp_frame())
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/frame?tSec=1e308",
+            method="POST",
+            body=png,
+            headers={"Content-Type": "image/png"},
+        )
+        assert st == 400 and json.loads(body)["error"]["code"] == "INVALID_REQUEST"
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -116,10 +116,6 @@ body {
   transform: translate3d(0, 0, 0) scale(1);
 }
 
-.card-shell.is-hidden {
-  display: none;
-}
-
 .corner-bracket {
   position: absolute;
   width: 16px;
@@ -281,6 +277,11 @@ OVERLAY_JS = """// SPDX-License-Identifier: Apache-2.0
   let activeKey = "";
   let gameLabel = "";
   let hideTimer = null;
+  let disconnectTimer = null;
+  let reconnectTimer = null;
+  let reconnectDelayMs = 1000;
+  let lastSeq = 0;
+  let closedByPage = false;
 
   function isSafeHttpsUrl(value) {
     if (typeof value !== "string" || !value.startsWith("https://")) return false;
@@ -397,6 +398,12 @@ OVERLAY_JS = """// SPDX-License-Identifier: Apache-2.0
       return;
     }
     if (!ev || ev.schemaVersion !== 1 || !ev.payload) return;
+    if (typeof ev.seq !== "number" || ev.seq <= lastSeq) return;
+    lastSeq = ev.seq;
+    if (disconnectTimer !== null) {
+      window.clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
     if (ev.kind === "table.snapshot") {
       if (typeof ev.payload.displayName === "string") gameLabel = ev.payload.displayName;
       renderSpotlight(ev.payload.spotlight || null);
@@ -405,17 +412,46 @@ OVERLAY_JS = """// SPDX-License-Identifier: Apache-2.0
     }
   }
 
+  function scheduleReconnect() {
+    if (closedByPage || reconnectTimer !== null) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(10000, reconnectDelayMs * 2);
+    reconnectTimer = window.setTimeout(function () {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  }
+
   function connect() {
+    if (closedByPage) return;
     const source = new EventSource("/events");
+    source.addEventListener("open", function () {
+      lastSeq = 0;
+      reconnectDelayMs = 1000;
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+    });
     source.addEventListener("table.snapshot", function (e) { handleEvent(e.data); });
     source.addEventListener("card.spotlight", function (e) { handleEvent(e.data); });
     source.addEventListener("error", function () {
-      // Keep broadcast output clean when the bridge restarts or disconnects.
+      if (disconnectTimer === null) {
+        disconnectTimer = window.setTimeout(function () {
+          disconnectTimer = null;
+          renderSpotlight(null);
+        }, 3000);
+      }
       if (source.readyState === EventSource.CLOSED) {
-        renderSpotlight(null);
+        scheduleReconnect();
       }
     });
-    window.addEventListener("pagehide", function () { source.close(); }, { once: true });
+    window.addEventListener("pagehide", function () {
+      closedByPage = true;
+      if (disconnectTimer !== null) window.clearTimeout(disconnectTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      source.close();
+    }, { once: true });
   }
 
   connect();
@@ -1158,6 +1194,12 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   let camStream = null;
   let camTimer = null;
   let camInFlight = false;
+  let camStarting = false;
+  let camSession = 0;
+  let lastSeq = 0;
+  let reconnectTimer = null;
+  let reconnectDelayMs = 1000;
+  let closedByPage = false;
   let deckDirty = false;
   let excludeDirty = false;
 
@@ -1231,7 +1273,10 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       throw new Error(msg);
     }
     if (data && data.schemaVersion === 1 && data.kind === "table.snapshot") {
-      applySnapshot(data.payload);
+      if (typeof data.seq === "number" && data.seq > lastSeq) {
+        lastSeq = data.seq;
+        applySnapshot(data.payload);
+      }
     }
     return data;
   }
@@ -1522,6 +1567,8 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   }
 
   function stopBrowserCamera() {
+    camSession += 1;
+    camStarting = false;
     if (camTimer !== null) {
       window.clearInterval(camTimer);
       camTimer = null;
@@ -1542,6 +1589,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   function pushCameraFrame() {
     if (!camStream || !camVideo || !camCanvas || camInFlight) return;
     if (camVideo.videoWidth === 0 || camVideo.videoHeight === 0) return;
+    const session = camSession;
     const maxW = 1280;
     const scale = camVideo.videoWidth > maxW ? (maxW / camVideo.videoWidth) : 1;
     const w = Math.max(2, Math.round(camVideo.videoWidth * scale));
@@ -1555,8 +1603,8 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     ctx.drawImage(camVideo, 0, 0, w, h);
     camInFlight = true;
     camCanvas.toBlob(function (blob) {
-      if (!blob || !camStream) {
-        camInFlight = false;
+      if (!blob || !camStream || session !== camSession) {
+        if (session === camSession) camInFlight = false;
         return;
       }
       fetch("/v1/frame", {
@@ -1569,21 +1617,27 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
           return res.json();
         })
         .then(function (ev) {
+          if (session !== camSession) return;
           if (ev && ev.schemaVersion === 1 && ev.kind === "table.snapshot") {
-            applySnapshot(ev.payload);
+            if (typeof ev.seq === "number" && ev.seq > lastSeq) {
+              lastSeq = ev.seq;
+              applySnapshot(ev.payload);
+            }
           }
         })
         .catch(function (err) {
-          showBanner("Camera frame push error: " + err.message, false);
+          if (session === camSession) {
+            showBanner("Camera frame push error: " + err.message, false);
+          }
         })
         .finally(function () {
-          camInFlight = false;
+          if (session === camSession) camInFlight = false;
         });
     }, "image/jpeg", 0.85);
   }
 
   async function toggleBrowserCamera() {
-    if (camStream) {
+    if (camStream || camStarting) {
       stopBrowserCamera();
       showBanner("Browser camera stopped.", false);
       return;
@@ -1592,13 +1646,25 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       showBanner("Browser camera API unavailable on this origin.", false);
       return;
     }
+    const session = ++camSession;
+    camStarting = true;
     try {
-      camStream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       });
+      if (session !== camSession) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        return;
+      }
+      camStream = stream;
       camVideo.srcObject = camStream;
       await camVideo.play();
+      if (session !== camSession) {
+        stopBrowserCamera();
+        return;
+      }
+      camStarting = false;
       const hz = Math.min(2.0, Math.max(0.5, Number.parseFloat(camRate ? camRate.value : "1.5") || 1.5));
       camTimer = window.setInterval(pushCameraFrame, Math.round(1000 / hz));
       pushCameraFrame();
@@ -1609,8 +1675,10 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       }
       showBanner("Streaming browser camera at " + hz.toFixed(1) + " Hz", true);
     } catch (err) {
-      stopBrowserCamera();
-      showBanner("Camera permission denied or unavailable: " + err.message, false);
+      if (session === camSession) {
+        stopBrowserCamera();
+        showBanner("Camera permission denied or unavailable: " + err.message, false);
+      }
     }
   }
 
@@ -1719,23 +1787,44 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     });
   }
 
+  function scheduleReconnect() {
+    if (closedByPage || reconnectTimer !== null) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(10000, reconnectDelayMs * 2);
+    reconnectTimer = window.setTimeout(function () {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  }
+
   function connect() {
+    if (closedByPage) return;
     const source = new EventSource("/events");
     source.addEventListener("open", function () {
+      lastSeq = 0;
+      reconnectDelayMs = 1000;
       if (connDot) connDot.classList.add("is-online");
       if (connLabel) connLabel.textContent = "Live SSE";
     });
     source.addEventListener("table.snapshot", function (e) {
       try {
         const ev = JSON.parse(e.data);
-        if (ev && ev.schemaVersion === 1 && ev.payload) applySnapshot(ev.payload);
+        if (ev && ev.schemaVersion === 1 && ev.payload && typeof ev.seq === "number" && ev.seq > lastSeq) {
+          lastSeq = ev.seq;
+          applySnapshot(ev.payload);
+        }
       } catch (_) {}
     });
     source.addEventListener("error", function () {
       if (connDot) connDot.classList.remove("is-online");
       if (connLabel) connLabel.textContent = "Reconnecting";
+      if (source.readyState === EventSource.CLOSED) {
+        scheduleReconnect();
+      }
     });
     window.addEventListener("pagehide", function () {
+      closedByPage = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       stopBrowserCamera();
       source.close();
     }, { once: true });

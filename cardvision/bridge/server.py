@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import cardvision
-from cardvision.bridge.state import BridgeState
+from cardvision.bridge.state import MAX_T_SEC, BridgeState
 from cardvision.bridge.ui import STATIC_ASSETS, render_desk_html, render_overlay_html
 from cardvision.serve.server import (
     IMAGE_CONTENT_TYPES,
@@ -58,17 +58,81 @@ def _format_sse(event_kind: str, seq: int, payload: Mapping[str, Any]) -> bytes:
     return f"event: {event_kind}\nid: {seq}\ndata: {data}\n\n".encode("utf-8")
 
 
-def _same_origin_check(headers_lower: Mapping[str, str]) -> None:
-    """Reject cross-origin browser POSTs targeting local operator or frame endpoints."""
-    origin = headers_lower.get("origin")
-    if not origin:
-        return
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _parse_host_header(raw_host: str, *, default_port: int) -> tuple[str, int] | None:
+    text = raw_host.strip()
+    if not text or any(ch.isspace() for ch in text) or "/" in text or "@" in text or "\\" in text:
+        return None
     try:
-        parsed_origin = urlsplit(origin.strip())
+        parsed = urlsplit(f"//{text}")
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
+        return None
+    hostname = parsed.hostname.lower().rstrip(".")
+    resolved_port = default_port if port is None else port
+    return hostname, resolved_port
+
+
+def _check_host_header(headers: Mapping[str, Any], *, enforce_loopback: bool, expected_port: int | None) -> _ApiError | None:
+    get_all = getattr(headers, "get_all", None)
+    host_headers = (get_all("Host") or []) if callable(get_all) else (
+        [headers["Host"]] if "Host" in headers else ([headers["host"]] if "host" in headers else [])
+    )
+    if len(host_headers) > 1:
+        return _ApiError(400, "INVALID_HOST", "multiple Host headers are not allowed")
+    if not enforce_loopback:
+        return None
+    if not host_headers:
+        return _ApiError(403, "FORBIDDEN_HOST", "missing Host header on loopback bridge")
+    parsed_host = _parse_host_header(str(host_headers[0]), default_port=80)
+    if parsed_host is None:
+        return _ApiError(403, "FORBIDDEN_HOST", "invalid Host header")
+    hostname, port = parsed_host
+    if hostname not in _LOOPBACK_HOSTS:
+        return _ApiError(403, "FORBIDDEN_HOST", "foreign Host header rejected (DNS rebinding guard)")
+    if expected_port is not None and port != expected_port:
+        return _ApiError(403, "FORBIDDEN_HOST", "Host port does not match bridge listen port")
+    return None
+
+
+def _same_origin_check(headers: Mapping[str, Any]) -> None:
+    """Reject duplicate or cross-origin browser POSTs targeting local operator or frame endpoints."""
+    get_all = getattr(headers, "get_all", None)
+    origin_headers = (get_all("Origin") or []) if callable(get_all) else (
+        [headers["Origin"]] if "Origin" in headers else ([headers["origin"]] if "origin" in headers else [])
+    )
+    if len(origin_headers) > 1:
+        raise _ApiError(403, "CROSS_ORIGIN_FORBIDDEN", "multiple Origin headers are not allowed")
+    if not origin_headers:
+        return
+    origin = str(origin_headers[0]).strip()
+    if not origin:
+        raise _ApiError(403, "CROSS_ORIGIN_FORBIDDEN", "empty Origin header")
+    try:
+        parsed_origin = urlsplit(origin)
+        origin_port = parsed_origin.port
     except ValueError:
         raise _ApiError(403, "CROSS_ORIGIN_FORBIDDEN", "invalid Origin header") from None
-    host = headers_lower.get("host", "").strip().lower()
-    if not host or parsed_origin.netloc.lower() != host:
+    if (
+        parsed_origin.scheme.lower() != "http"
+        or not parsed_origin.hostname
+        or parsed_origin.username is not None
+        or parsed_origin.password is not None
+        or parsed_origin.path != ""
+        or parsed_origin.query != ""
+        or parsed_origin.fragment != ""
+    ):
+        raise _ApiError(403, "CROSS_ORIGIN_FORBIDDEN", "cross-origin POST requests are forbidden")
+    raw_host = headers.get("Host") if "Host" in headers else headers.get("host", "")
+    parsed_host = _parse_host_header(str(raw_host), default_port=80)
+    if parsed_host is None:
+        raise _ApiError(403, "CROSS_ORIGIN_FORBIDDEN", "cross-origin POST requests are forbidden")
+    origin_resolved = (parsed_origin.hostname.lower().rstrip("."), 80 if origin_port is None else origin_port)
+    if origin_resolved != parsed_host:
         raise _ApiError(403, "CROSS_ORIGIN_FORBIDDEN", "cross-origin POST requests are forbidden")
 
 
@@ -80,9 +144,13 @@ class BridgeApp:
         state: BridgeState,
         *,
         max_image_bytes: int = MAX_IMAGE_BODY_BYTES,
+        enforce_loopback_host: bool = False,
+        expected_port: int | None = None,
     ) -> None:
         self.state = state
         self.max_image_bytes = max_image_bytes
+        self.enforce_loopback_host = enforce_loopback_host
+        self.expected_port = expected_port
         self._overlay_html = render_overlay_html(state.slot.display_name).encode("utf-8")
         self._desk_html = render_desk_html(state.slot.display_name).encode("utf-8")
 
@@ -155,6 +223,14 @@ class BridgeApp:
         api_headers = self._api_headers()
 
         try:
+            host_err = _check_host_header(
+                headers,
+                enforce_loopback=self.enforce_loopback_host,
+                expected_port=self.expected_port,
+            )
+            if host_err is not None:
+                raise host_err
+
             if path == "/":
                 if method_upper != "GET":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use GET /")
@@ -213,7 +289,7 @@ class BridgeApp:
             if path == "/v1/frame":
                 if method_upper != "POST":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use POST /v1/frame")
-                _same_origin_check(headers_lower)
+                _same_origin_check(headers)
                 if len(body) > self.max_image_bytes:
                     raise _ApiError(413, "PAYLOAD_TOO_LARGE", f"request body exceeds {self.max_image_bytes} bytes")
                 snap = self._handle_frame(headers_lower, query, body)
@@ -222,7 +298,7 @@ class BridgeApp:
             if path == "/v1/operator/spotlight":
                 if method_upper != "POST":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use POST /v1/operator/spotlight")
-                _same_origin_check(headers_lower)
+                _same_origin_check(headers)
                 doc = self._parse_json_object(body)
                 if "cardId" not in doc:
                     raise _ApiError(400, "INVALID_REQUEST", "cardId is required")
@@ -240,13 +316,13 @@ class BridgeApp:
             if path == "/v1/operator/clear":
                 if method_upper != "POST":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use POST /v1/operator/clear")
-                _same_origin_check(headers_lower)
+                _same_origin_check(headers)
                 return _json_response(200, self.state.clear_spotlight().to_json(), headers=api_headers)
 
             if path == "/v1/operator/suppress":
                 if method_upper != "POST":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use POST /v1/operator/suppress")
-                _same_origin_check(headers_lower)
+                _same_origin_check(headers)
                 doc = self._parse_json_object(body)
                 if "cardId" not in doc or "suppressed" not in doc:
                     raise _ApiError(400, "INVALID_REQUEST", "cardId and suppressed are required")
@@ -259,7 +335,7 @@ class BridgeApp:
             if path == "/v1/operator/config":
                 if method_upper != "POST":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use POST /v1/operator/config")
-                _same_origin_check(headers_lower)
+                _same_origin_check(headers)
                 doc = self._parse_json_object(body)
                 try:
                     snap_ev = self.state.update_config(
@@ -307,7 +383,7 @@ class BridgeApp:
 
         t_sec: float | None = None
         if raw_t is not None:
-            t_sec = _parse_float(raw_t, "tSec", default=0.0, min_val=0.0)
+            t_sec = _parse_float(raw_t, "tSec", default=0.0, min_val=0.0, max_val=MAX_T_SEC)
         rgb = _decode_image_rgb(img_bytes)
         return self.state.process_frame(rgb, t_sec=t_sec, source="http").to_json()
 
@@ -339,7 +415,13 @@ def create_bridge_server(
     quiet: bool = False,
 ) -> tuple[BridgeHTTPServer, BridgeApp]:
     """Create a configured ``BridgeHTTPServer`` bound to ``(host, port)``."""
-    app = BridgeApp(state, max_image_bytes=max_image_bytes)
+    enforce_loopback = host.strip().lower().strip("[]") in _LOOPBACK_HOSTS
+    app = BridgeApp(
+        state,
+        max_image_bytes=max_image_bytes,
+        enforce_loopback_host=enforce_loopback,
+        expected_port=port if port > 0 else None,
+    )
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -357,6 +439,15 @@ def create_bridge_server(
                 self.wfile.write(resp.body)
 
         def _stream_sse(self) -> None:
+            self.close_connection = True
+            host_err = _check_host_header(
+                self.headers,
+                enforce_loopback=app.enforce_loopback_host,
+                expected_port=app.expected_port,
+            )
+            if host_err is not None:
+                self._send(_error_response(host_err.status, host_err.code, host_err.message, headers=app._api_headers()))
+                return
             try:
                 sub_queue = state.subscribe()
             except RuntimeError as exc:
@@ -368,7 +459,7 @@ def create_bridge_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache, no-store")
-                self.send_header("Connection", "keep-alive")
+                self.send_header("Connection", "close")
                 self.send_header("X-Accel-Buffering", "no")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
@@ -446,4 +537,5 @@ def create_bridge_server(
                 super().log_message(format, *args)
 
     server = BridgeHTTPServer((host, port), _Handler, state)
+    app.expected_port = int(server.server_address[1])
     return server, app

@@ -32,6 +32,8 @@ MAX_ALLOWLIST_BOOST = 0.5
 MAX_DECK_PRIOR_ITEMS = 512
 MAX_DECK_PRIOR_ITEM_LENGTH = 128
 MAX_EXCLUDE_RECTS = 16
+MAX_SUPPRESSED_ITEMS = 500
+MAX_T_SEC = 1e8
 MAX_SSE_SUBSCRIBERS = 64
 DEFAULT_SUBSCRIBER_QUEUE_SIZE = 64
 DEFAULT_SPOTLIGHT_TTL_SEC = 8.0
@@ -127,6 +129,8 @@ def validate_exclude_rects(raw: Any) -> tuple[NormalizedRect, ...]:
 
 def parse_decklist_lines(lines: Sequence[str], catalog: Catalog | None = None) -> list[str]:
     """Parse decklist lines (card IDs or names, optional ``#`` comments and ``3x `` counts)."""
+    if isinstance(lines, (str, bytes)) or not isinstance(lines, Sequence):
+        raise ValueError("deckPrior must be a list of strings")
     name_to_ids: dict[str, list[str]] = {}
     if catalog is not None:
         for card in catalog:
@@ -373,13 +377,11 @@ class BridgeState:
             payload=payload,
         )
 
-    def _publish_events(self, events: Sequence[BridgeEventV1]) -> None:
+    def _publish_events_locked(self, events: Sequence[BridgeEventV1]) -> None:
         if not events:
             return
-        with self._lock:
-            subs = list(self._subscribers)
         for ev in events:
-            for sub in subs:
+            for sub in self._subscribers:
                 try:
                     sub.queue.put_nowait(ev)
                 except queue.Full:
@@ -455,21 +457,18 @@ class BridgeState:
             if ev is None:
                 return []
             snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
-        events = [ev, snap_ev]
-        self._publish_events(events)
+            events = [ev, snap_ev]
+            self._publish_events_locked(events)
         return events
 
     def snapshot_event(self) -> BridgeEventV1:
         """Return the current ``table.snapshot`` ``BridgeEventV1`` (expiring stale spotlight first)."""
         now_wall = time.time()
-        expired: list[BridgeEventV1] = []
         with self._lock:
             exp_ev = self._expire_spotlight_locked(now_wall)
-            if exp_ev is not None:
-                expired.append(exp_ev)
             snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
-        if expired:
-            self._publish_events([*expired, snap_ev])
+            if exp_ev is not None:
+                self._publish_events_locked([exp_ev, snap_ev])
         return snap_ev
 
     def health(self) -> dict[str, Any]:
@@ -553,17 +552,23 @@ class BridgeState:
         source: str | None = None,
     ) -> BridgeEventV1:
         """Analyze one RGB frame, update tabletop tracks, broadcast SSE events, and return snapshot."""
+        if t_sec is not None:
+            if isinstance(t_sec, bool) or not isinstance(t_sec, (int, float)) or not math.isfinite(float(t_sec)):
+                raise ValueError("tSec must be a finite number")
+            if float(t_sec) < 0.0 or float(t_sec) > MAX_T_SEC:
+                raise ValueError(f"tSec must be between 0 and {MAX_T_SEC:g}")
         with self._frame_lock:
             with self._lock:
                 deck_prior = tuple(self._deck_prior) if self._deck_prior else None
                 allowlist_boost = self._allowlist_boost
                 exclude_rects = self._exclude_rects or None
+                frame_source = source or self._capture_source
 
             with self.slot.lock:
                 result = self.slot.pipeline.analyze(
                     rgb,
                     name="bridge-frame",
-                    source=source or self._capture_source,
+                    source=frame_source,
                     allowlist=deck_prior,
                     allowlist_mode="boost",
                     allowlist_boost=allowlist_boost,
@@ -749,8 +754,8 @@ class BridgeState:
 
                 snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
                 events.append(snap_ev)
+                self._publish_events_locked(events)
 
-            self._publish_events(events)
             return snap_ev
 
     def spotlight(
@@ -807,7 +812,7 @@ class BridgeState:
             )
             spot_ev = self._next_event_locked("card.spotlight", {"spotlight": self._spotlight.to_json()}, now_wall)
             snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
-        self._publish_events([spot_ev, snap_ev])
+            self._publish_events_locked([spot_ev, snap_ev])
         return snap_ev
 
     def clear_spotlight(self) -> BridgeEventV1:
@@ -817,7 +822,7 @@ class BridgeState:
             self._spotlight = None
             spot_ev = self._next_event_locked("card.spotlight", {"spotlight": None}, now_wall)
             snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
-        self._publish_events([spot_ev, snap_ev])
+            self._publish_events_locked([spot_ev, snap_ev])
         return snap_ev
 
     def set_suppressed(self, card_id: str, suppressed: bool) -> BridgeEventV1:
@@ -828,6 +833,8 @@ class BridgeState:
         now_wall = time.time()
         with self._lock:
             if suppressed:
+                if clean_id not in self._suppressed and len(self._suppressed) >= MAX_SUPPRESSED_ITEMS:
+                    raise ValueError(f"suppressed list exceeds maximum of {MAX_SUPPRESSED_ITEMS} cards")
                 self._suppressed.add(clean_id)
             else:
                 self._suppressed.discard(clean_id)
@@ -840,7 +847,7 @@ class BridgeState:
                 now_wall,
             )
             snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
-        self._publish_events([op_ev, snap_ev])
+            self._publish_events_locked([op_ev, snap_ev])
         return snap_ev
 
     def suppress(self, card_id: str) -> BridgeEventV1:
@@ -881,10 +888,14 @@ class BridgeState:
         """Atomically validate and apply operator configuration updates."""
         parsed_deck: list[str] | None = None
         if deck_prior is not None:
-            parsed_deck = parse_decklist_lines(list(deck_prior), self.slot.catalog)
+            if not isinstance(deck_prior, (list, tuple)):
+                raise ValueError("deckPrior must be a list of strings")
+            parsed_deck = parse_decklist_lines(deck_prior, self.slot.catalog)
         parsed_rects: tuple[NormalizedRect, ...] | None = None
         if exclude_rects is not None:
-            parsed_rects = validate_exclude_rects(list(exclude_rects))
+            if not isinstance(exclude_rects, (list, tuple)):
+                raise ValueError("excludeRects must be a list of [x, y, w, h] rectangles")
+            parsed_rects = validate_exclude_rects(exclude_rects)
         if auto_spotlight is not None and not isinstance(auto_spotlight, bool):
             raise ValueError("autoSpotlight must be a boolean")
         if allowlist_boost is not None:
@@ -939,5 +950,5 @@ class BridgeState:
 
             op_ev = self._next_event_locked("operator.updated", changed, now_wall)
             snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
-        self._publish_events([op_ev, snap_ev])
+            self._publish_events_locked([op_ev, snap_ev])
         return snap_ev
