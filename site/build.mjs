@@ -693,7 +693,10 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
   });
   await build({
     ...shared,
-    entryPoints: { studio: join(siteRoot, "studio", "studio.ts") },
+    entryPoints: {
+      studio: join(siteRoot, "studio", "studio.ts"),
+      "studio-worker": join(siteRoot, "studio", "studio-worker.ts"),
+    },
     outdir: join(out, "studio"),
   });
   for (const name of ["theme.css", "demo.css", "inspect.css"]) {

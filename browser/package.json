@@ -31,6 +31,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "typecheck:site": "tsc --ignoreConfig --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --lib ES2022,DOM,DOM.Iterable,WebWorker --types node,@webgpu/types --strict --noUncheckedIndexedAccess --noImplicitOverride --noFallthroughCasesInSwitch --isolatedModules --verbatimModuleSyntax --skipLibCheck ../site/studio/studio.ts ../site/studio/studio-worker.ts ../site/studio/studio-helpers.ts ../site/studio/studio-protocol.ts ../site/worker/handler.ts",
     "lint": "oxlint --type-aware --deny-warnings",
     "test": "tsc --noEmit && vitest run",
     "build": "node scripts/build.mjs",
@@ -42,6 +43,7 @@
     "preview:pages": "node scripts/pages-preview.mjs",
     "agreement": "node scripts/agreement.mjs",
     "test:webgpu": "node scripts/webgpu-test.mjs",
+    "test:studio-e2e": "node scripts/studio-e2e.mjs",
     "user-wait": "node scripts/build.mjs && node scripts/user-wait.mjs",
     "hover-speed": "node scripts/build.mjs && node scripts/hover-speed.mjs",
     "slow-clock": "node scripts/slow-clock.mjs"

@@ -103,11 +103,14 @@ function isStudioPath(pathname: string): boolean {
   return pathname === "/studio" || pathname.startsWith("/studio/");
 }
 
-function withSecurityHeaders(response: Response, pathname: string): Response {
+function withSecurityHeaders(response: Response, pathname: string, hostname: string): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Frame-Options", "DENY");
+  if (hostname.toLowerCase() !== CANONICAL_HOST) {
+    headers.set("X-Robots-Tag", "noindex, nofollow");
+  }
   headers.set(
     "Permissions-Policy",
     isStudioPath(pathname)
@@ -284,5 +287,5 @@ export async function handleRequest(
 
   // 4. Serve static assets with route-scoped security headers.
   const assetResponse = await env.ASSETS.fetch(request);
-  return withSecurityHeaders(assetResponse, url.pathname);
+  return withSecurityHeaders(assetResponse, url.pathname, url.hostname);
 }
