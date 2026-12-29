@@ -361,12 +361,23 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(suffixRes.headers.get("Content-Range")).toBe("bytes 12-15/16");
     expect(await suffixRes.text()).toBe("cdef");
 
+    // Simulate real Cloudflare Workers Assets returning an empty body for HEAD requests.
+    const emptyHeadAssets = {
+      async fetch(input: Request | URL | string) {
+        const req = input instanceof Request ? input : new Request(String(input));
+        const res = await assets.fetch(req);
+        if (req.method === "HEAD") {
+          return new Response(null, { status: res.status, headers: res.headers });
+        }
+        return res;
+      },
+    };
     const headRes = await handleRequest(
       new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
         method: "HEAD",
         headers: { Range: "bytes=0-3" },
       }),
-      { ASSETS: assets },
+      { ASSETS: emptyHeadAssets },
       ctx,
     );
     expect(headRes.status).toBe(206);

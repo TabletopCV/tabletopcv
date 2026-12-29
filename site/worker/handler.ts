@@ -145,6 +145,7 @@ function parseSingleByteRange(header: string, totalBytes: number): ByteRange | "
 
 async function applyVideoRangeSupport(
   request: Request,
+  assets: AssetsBinding,
   assetResponse: Response,
   pathname: string,
 ): Promise<Response> {
@@ -158,6 +159,7 @@ async function applyVideoRangeSupport(
   if (!rangeHeader) {
     const headers = new Headers(assetResponse.headers);
     headers.set("Accept-Ranges", "bytes");
+    headers.set("Vary", "Range");
     return new Response(assetResponse.body, {
       status: assetResponse.status,
       statusText: assetResponse.statusText,
@@ -165,13 +167,22 @@ async function applyVideoRangeSupport(
     });
   }
 
-  // Workers Static Assets can return 200 without Range slicing on cached video files; slice
-  // single byte ranges explicitly so browser <video> scrubbing works on every preview & prod URL.
-  const fullBytes = new Uint8Array(await assetResponse.arrayBuffer());
+  // Workers Static Assets can return 200 without Range slicing on cached video files, and returns
+  // an empty body for HEAD requests. Fetch the full GET representation when needed so both GET
+  // and HEAD Range requests compute the exact byte length and 206 slice cleanly.
+  const sourceRes =
+    request.method === "HEAD"
+      ? await assets.fetch(new Request(request.url, { method: "GET" }))
+      : assetResponse;
+  if (!sourceRes.ok) {
+    return assetResponse;
+  }
+  const fullBytes = new Uint8Array(await sourceRes.arrayBuffer());
   const parsed = parseSingleByteRange(rangeHeader, fullBytes.byteLength);
   if (parsed === null) {
-    const headers = new Headers(assetResponse.headers);
+    const headers = new Headers(sourceRes.headers);
     headers.set("Accept-Ranges", "bytes");
+    headers.set("Vary", "Range");
     headers.set("Content-Length", String(fullBytes.byteLength));
     return new Response(request.method === "HEAD" ? null : fullBytes, {
       status: 200,
@@ -180,9 +191,10 @@ async function applyVideoRangeSupport(
     });
   }
   if (parsed === "unsatisfiable") {
-    const headers = new Headers(assetResponse.headers);
+    const headers = new Headers(sourceRes.headers);
     headers.delete("Content-Length");
     headers.set("Accept-Ranges", "bytes");
+    headers.set("Vary", "Range");
     headers.set("Content-Range", `bytes */${fullBytes.byteLength}`);
     return new Response(null, {
       status: 416,
@@ -192,8 +204,9 @@ async function applyVideoRangeSupport(
   }
 
   const slice = fullBytes.subarray(parsed.start, parsed.end + 1);
-  const headers = new Headers(assetResponse.headers);
+  const headers = new Headers(sourceRes.headers);
   headers.set("Accept-Ranges", "bytes");
+  headers.set("Vary", "Range");
   headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${fullBytes.byteLength}`);
   headers.set("Content-Length", String(slice.byteLength));
   return new Response(request.method === "HEAD" ? null : slice, {
@@ -387,6 +400,6 @@ export async function handleRequest(
 
   // 4. Serve static assets with route-scoped security headers and byte-range video seeking.
   const rawAssetResponse = await env.ASSETS.fetch(request);
-  const assetResponse = await applyVideoRangeSupport(request, rawAssetResponse, url.pathname);
+  const assetResponse = await applyVideoRangeSupport(request, env.ASSETS, rawAssetResponse, url.pathname);
   return withSecurityHeaders(assetResponse, url.pathname, url.hostname);
 }
