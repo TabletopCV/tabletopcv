@@ -413,9 +413,14 @@ def create_bridge_server(
     max_image_bytes: int = MAX_IMAGE_BODY_BYTES,
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SEC,
     quiet: bool = False,
+    enforce_loopback_host: bool | None = None,
 ) -> tuple[BridgeHTTPServer, BridgeApp]:
     """Create a configured ``BridgeHTTPServer`` bound to ``(host, port)``."""
-    enforce_loopback = host.strip().lower().strip("[]") in _LOOPBACK_HOSTS
+    enforce_loopback = (
+        host.strip().lower().strip("[]") in _LOOPBACK_HOSTS
+        if enforce_loopback_host is None
+        else bool(enforce_loopback_host)
+    )
     app = BridgeApp(
         state,
         max_image_bytes=max_image_bytes,

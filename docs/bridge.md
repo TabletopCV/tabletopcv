@@ -29,6 +29,22 @@ tabletopcv bridge \
 Load a release folder instead of a pack with `--release ./release`. Omit `--camera` and `--video`
 to drive the bridge via `POST /v1/frame` or the **Start Browser Camera** button in `/desk`.
 
+## Docker
+
+The repository `Dockerfile` and `docker-compose.yml` support `tabletopcv bridge` with the same
+image (no local Python setup required). Start the optional `bridge` profile with host port
+`127.0.0.1:8788` (passes `--enforce-loopback-host` to keep the DNS rebinding guard active inside
+the container):
+
+```sh
+TABLETOPCV_WEIGHTS=~/Downloads/tabletopcv-weights \
+TABLETOPCV_PACK=~/Downloads/my-game-pack \
+docker compose --profile bridge up --build bridge
+```
+
+Then open `http://127.0.0.1:8788/desk` and drive frames using **Start Browser Camera** or
+`POST /v1/frame`, and add `http://127.0.0.1:8788/overlay` as an OBS Browser Source.
+
 ## CLI flags
 
 | Flag | Default | Purpose |
@@ -44,6 +60,7 @@ to drive the bridge via `POST /v1/frame` or the **Start Browser Camera** button 
 | `--allowlist-boost FLOAT` | `0.06` | Soft cosine boost applied to cards in the decklist prior (`0.0..0.5`). |
 | `--host HOST` | `127.0.0.1` | Bind address (`0.0.0.0` opt-in only on a trusted LAN). |
 | `--port PORT` | `8788` | TCP listen port. |
+| `--enforce-loopback-host` | off | Enforce the loopback `Host` allowlist even when bound to `0.0.0.0` (recommended inside Docker). |
 
 OpenCV is optional when pushing frames over HTTP (`POST /v1/frame`) or using the browser webcam in
 `/desk`.

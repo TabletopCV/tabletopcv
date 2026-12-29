@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+# Local Docker Compose setup for `tabletopcv serve` (default) and `tabletopcv bridge`.
+# Host ports bind strictly to 127.0.0.1 (loopback only).
+#
+# Start `serve` (http://127.0.0.1:8787):
+#   TABLETOPCV_WEIGHTS=~/Downloads/tabletopcv-weights \
+#   TABLETOPCV_PACK=~/Downloads/my-game-pack \
+#   docker compose up --build
+#
+# Start `bridge` (http://127.0.0.1:8788/desk and /overlay):
+#   TABLETOPCV_WEIGHTS=~/Downloads/tabletopcv-weights \
+#   TABLETOPCV_PACK=~/Downloads/my-game-pack \
+#   docker compose --profile bridge up --build bridge
+
+services:
+  serve:
+    build: .
+    image: tabletopcv-serve:local
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - "${TABLETOPCV_WEIGHTS:-${HOME}/Downloads/tabletopcv-weights}:/data/weights:ro"
+      - "${TABLETOPCV_PACK:-${HOME}/Downloads/my-game-pack}:/data/pack:ro"
+    command:
+      - serve
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8787"
+      - --weights
+      - /data/weights
+      - --pack
+      - /data/pack
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  bridge:
+    build: .
+    image: tabletopcv-serve:local
+    profiles:
+      - bridge
+    ports:
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - "${TABLETOPCV_WEIGHTS:-${HOME}/Downloads/tabletopcv-weights}:/data/weights:ro"
+      - "${TABLETOPCV_PACK:-${HOME}/Downloads/my-game-pack}:/data/pack:ro"
+    command:
+      - bridge
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8788"
+      - --enforce-loopback-host
+      - --weights
+      - /data/weights
+      - --pack
+      - /data/pack
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8788/v1/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped

@@ -924,3 +924,70 @@ def test_update_config_rejects_string_and_non_list_types_and_huge_tsec() -> None
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_enforce_loopback_host_on_wildcard_bind() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(
+        state,
+        host="0.0.0.0",
+        port=0,
+        quiet=True,
+        enforce_loopback_host=True,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        st_get_evil, body_get_evil = _raw_http(
+            "127.0.0.1",
+            port,
+            f"GET /v1/state HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert st_get_evil == 403 and body_get_evil["error"]["code"] == "FORBIDDEN_HOST"
+
+        payload = b'{"cardId":"C-001"}'
+        st_post_evil, body_post_evil = _raw_http(
+            "127.0.0.1",
+            port,
+            (
+                f"POST /v1/operator/spotlight HTTP/1.1\r\n"
+                f"Host: evil.example:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            + payload,
+        )
+        assert st_post_evil == 403 and body_post_evil["error"]["code"] == "FORBIDDEN_HOST"
+
+        st_get_ok, body_get_ok = _raw_http(
+            "127.0.0.1",
+            port,
+            f"GET /v1/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert st_get_ok == 200 and body_get_ok["kind"] == "table.snapshot"
+
+        st_post_ok, body_post_ok = _raw_http(
+            "127.0.0.1",
+            port,
+            (
+                f"POST /v1/operator/spotlight HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            + payload,
+        )
+        assert st_post_ok == 200 and body_post_ok["payload"]["spotlight"]["cardId"] == "C-001"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    parser = cli.build_parser()
+    parsed = parser.parse_args(
+        ["bridge", "--pack", "/data/pack", "--weights", "/data/weights", "--host", "0.0.0.0", "--enforce-loopback-host"]
+    )
+    assert parsed.enforce_loopback_host is True

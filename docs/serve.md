@@ -123,18 +123,31 @@ console.log(data.cards, data.hands, data.rejectedCount);
 
 ## Docker
 
-Build from this repository root and mount your weights and pack folders read-only:
+Build from this repository root and start `tabletopcv serve` with weights and a Game Pack v1
+folder mounted read-only (host port stays on loopback `127.0.0.1:8787`):
+
+```sh
+TABLETOPCV_WEIGHTS=~/Downloads/tabletopcv-weights \
+TABLETOPCV_PACK=~/Downloads/my-game-pack \
+docker compose up --build
+```
+
+Or build and run directly:
 
 ```sh
 docker build -t tabletopcv-serve .
 
-docker run --rm -p 8787:8787 \
-  -v "$(pwd)/weights:/weights:ro" \
-  -v "$(pwd)/packs/riftbound:/packs/riftbound:ro" \
-  tabletopcv-serve \
-  --weights /weights \
-  --pack riftbound=/packs/riftbound
+docker run --rm -p 127.0.0.1:8787:8787 \
+  -v "$HOME/Downloads/tabletopcv-weights:/data/weights:ro" \
+  -v "$HOME/Downloads/my-game-pack:/data/pack:ro" \
+  tabletopcv-serve
 ```
+
+The container uses `ENTRYPOINT ["tabletopcv"]`, so you can override `CMD` to pass multiple
+`--pack` arguments or launch `tabletopcv bridge` from the same image. Upgrading from `0.23.0`:
+custom `docker run` commands must now include the `serve` subcommand (for example `tabletopcv-serve serve --weights ...`) because `serve` moved from `ENTRYPOINT` into default `CMD`. See
+[examples/api-integrations/README.md](../examples/api-integrations/README.md) for zero-dependency
+Python (`recognize-frame.py`) and Node.js 20+ (`timeline-to-chapters.mjs`) integration scripts.
 
 ## Security defaults
 
