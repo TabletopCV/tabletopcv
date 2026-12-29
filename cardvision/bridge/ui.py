@@ -422,9 +422,13 @@ OVERLAY_JS = """// SPDX-License-Identifier: Apache-2.0
     }, delay);
   }
 
+  let activeSource = null;
+
   function connect() {
     if (closedByPage) return;
+    if (activeSource) activeSource.close();
     const source = new EventSource("/events");
+    activeSource = source;
     source.addEventListener("open", function () {
       lastSeq = 0;
       reconnectDelayMs = 1000;
@@ -446,13 +450,17 @@ OVERLAY_JS = """// SPDX-License-Identifier: Apache-2.0
         scheduleReconnect();
       }
     });
-    window.addEventListener("pagehide", function () {
-      closedByPage = true;
-      if (disconnectTimer !== null) window.clearTimeout(disconnectTimer);
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      source.close();
-    }, { once: true });
   }
+
+  window.addEventListener("pagehide", function () {
+    closedByPage = true;
+    if (disconnectTimer !== null) window.clearTimeout(disconnectTimer);
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    if (activeSource) {
+      activeSource.close();
+      activeSource = null;
+    }
+  });
 
   connect();
 })();
@@ -1797,9 +1805,13 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     }, delay);
   }
 
+  let activeSource = null;
+
   function connect() {
     if (closedByPage) return;
+    if (activeSource) activeSource.close();
     const source = new EventSource("/events");
+    activeSource = source;
     source.addEventListener("open", function () {
       lastSeq = 0;
       reconnectDelayMs = 1000;
@@ -1822,13 +1834,17 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
         scheduleReconnect();
       }
     });
-    window.addEventListener("pagehide", function () {
-      closedByPage = true;
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      stopBrowserCamera();
-      source.close();
-    }, { once: true });
   }
+
+  window.addEventListener("pagehide", function () {
+    closedByPage = true;
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    stopBrowserCamera();
+    if (activeSource) {
+      activeSource.close();
+      activeSource = null;
+    }
+  });
 
   // Tick TTL countdown cleanly once per second.
   window.setInterval(function () {

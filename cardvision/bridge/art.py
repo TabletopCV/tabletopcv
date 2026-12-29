@@ -195,6 +195,9 @@ def _resolve_art_url(
             failed = True
             return ""
         key, start_raw, end_raw = ext_match.groups()
+        if key.lower() in _RESERVED_SEGMENTS:
+            failed = True
+            return ""
         raw_val = ext_map.get(key)
         if not isinstance(raw_val, str) or not raw_val:
             failed = True
