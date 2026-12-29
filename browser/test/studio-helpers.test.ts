@@ -334,6 +334,11 @@ describe("studio-helpers", () => {
           durationSec: 10,
           artTemplate: { mode: "template", urlTemplate: credUrl.href, attribution: "Bad" },
           externalIds: { "VEN-068": { __proto__: "polluted", constructor: "bad", tcgdexPath: "en/sv1" } },
+          thumbs: {
+            "VEN-068": "/media/games/riftbound/thumbs/VEN-068.webp",
+            "BAD-URL": "https://evil.example/x.webp",
+            "TRAV": "/media/../secret.webp",
+          },
           appearances: [
             { cardId: "../evil", name: "Bad", tFirstSec: 0, tLastSec: 1, sightings: 1, bestScore: 0.9 },
             { cardId: "VEN-068", name: "Jayce", tFirstSec: 0, tLastSec: 1, sightings: 1, bestScore: 0.9 },
@@ -360,6 +365,9 @@ describe("studio-helpers", () => {
       expect(Object.getPrototypeOf(ext)).toBeNull();
       expect(ext?.tcgdexPath).toBe("en/sv1");
       expect("constructor" in ext!).toBe(false);
+      expect(hardened?.thumbs.get("VEN-068")).toBe("/media/games/riftbound/thumbs/VEN-068.webp");
+      expect(hardened?.thumbs.has("BAD-URL")).toBe(false);
+      expect(hardened?.thumbs.has("TRAV")).toBe(false);
     });
   });
 });

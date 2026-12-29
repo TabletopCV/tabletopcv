@@ -1159,6 +1159,54 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     // @ts-expect-error: plain .mjs build script without declarations
     const { bundleDeployMedia } = await import("../../site/build.mjs");
     expect(() => bundleDeployMedia(badMediaDir, badOut)).toThrow(/escapes --media directory/);
+
+    // Verify bundleDeployMedia copies safe sample-replay thumbs and rejects thumb traversal.
+    const thumbMediaDir = join(work, "media-replay-thumbs");
+    const thumbOut = join(work, "dist-replay-thumbs");
+    mkdirSync(join(thumbMediaDir, "games", "yugioh", "thumbs"), { recursive: true });
+    writeFileSync(join(thumbMediaDir, "games", "yugioh", "still.webp"), Buffer.from("ok"));
+    writeFileSync(join(thumbMediaDir, "games", "yugioh", "thumbs", "81196066.webp"), Buffer.from("webp"));
+    writeFileSync(
+      join(thumbMediaDir, "games", "yugioh", "sample-replay.json"),
+      JSON.stringify({
+        version: 1,
+        game: "yugioh",
+        thumbs: { "81196066": "/media/games/yugioh/thumbs/81196066.webp" },
+        appearances: [],
+        frames: [],
+      }),
+    );
+    writeFileSync(
+      join(thumbMediaDir, "manifest.json"),
+      JSON.stringify({
+        defaultGame: "yugioh",
+        games: [
+          {
+            id: "yugioh",
+            label: "Yu-Gi-Oh!",
+            still: "games/yugioh/still.webp",
+            sampleReplay: "games/yugioh/sample-replay.json",
+            cards: [],
+          },
+        ],
+      }),
+    );
+    bundleDeployMedia(thumbMediaDir, thumbOut);
+    expect(existsSync(join(thumbOut, "media", "games", "yugioh", "thumbs", "81196066.webp"))).toBe(true);
+
+    writeFileSync(
+      join(thumbMediaDir, "games", "yugioh", "sample-replay.json"),
+      JSON.stringify({
+        version: 1,
+        game: "yugioh",
+        thumbs: { BAD: "../../escape.mp4" },
+        appearances: [],
+        frames: [],
+      }),
+    );
+    expect(() => bundleDeployMedia(thumbMediaDir, join(work, "dist-replay-thumbs-bad"))).toThrow(
+      /escapes --media directory/,
+    );
   }, 30_000);
 
   it("strips nested tags and style elements to a fixed point in docs helpers", async () => {

@@ -279,6 +279,17 @@ export function bundleDeployMedia(mediaDir, out) {
       const still = copySafeMediaFile(mediaDir, game.still, outMediaDir);
       const sampleClip = game.sampleClip ? copySafeMediaFile(mediaDir, game.sampleClip, outMediaDir) : null;
       const sampleReplay = game.sampleReplay ? copySafeMediaFile(mediaDir, game.sampleReplay, outMediaDir) : null;
+      if (sampleReplay) {
+        const replaySrc = resolve(outMediaDir, sampleReplay.replace(/^\/media\//, ""));
+        const replayJson = JSON.parse(readFileSync(replaySrc, "utf-8"));
+        if (replayJson && typeof replayJson.thumbs === "object" && replayJson.thumbs !== null) {
+          for (const relThumb of Object.values(replayJson.thumbs)) {
+            if (typeof relThumb === "string" && relThumb.trim()) {
+              copySafeMediaFile(mediaDir, relThumb.replace(/^\/media\//, ""), outMediaDir);
+            }
+          }
+        }
+      }
       const cards = (Array.isArray(game.cards) ? game.cards : []).map((card) => ({
         ...card,
         ...(card.thumb ? { thumb: copySafeMediaFile(mediaDir, card.thumb, outMediaDir) } : {}),

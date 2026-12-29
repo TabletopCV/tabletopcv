@@ -623,6 +623,18 @@ function resolveCardArt(
     }
   }
 
+  if (activeRecordedReplay && activeRecordedReplay.game === choice) {
+    const replayThumb = activeRecordedReplay.thumbs.get(cardId);
+    if (replayThumb) {
+      return {
+        url: replayThumb,
+        attribution: null,
+        attributionUrl: null,
+        landscape: Boolean(sampleHint?.landscape),
+      };
+    }
+  }
+
   if (sampleHint?.thumb) {
     const safeLocal = safeMediaUrl(sampleHint.thumb);
     if (safeLocal) {

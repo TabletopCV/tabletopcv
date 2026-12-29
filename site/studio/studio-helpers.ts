@@ -475,6 +475,7 @@ export interface SampleReplayData {
   readonly frameHeight: number;
   readonly artTemplate: PackArtTemplate | null;
   readonly externalIds: ReadonlyMap<string, Record<string, string>>;
+  readonly thumbs: ReadonlyMap<string, string>;
   readonly appearances: readonly CardAppearance[];
   readonly frames: readonly SampleReplayFrame[];
 }
@@ -566,6 +567,15 @@ export function parseSampleReplay(
     }
   }
 
+  const thumbs = new Map<string, string>();
+  if (obj.thumbs && typeof obj.thumbs === "object" && !Array.isArray(obj.thumbs)) {
+    for (const [cardId, rawThumb] of Object.entries(obj.thumbs as Record<string, unknown>)) {
+      if (!SAFE_CARD_ID_RE.test(cardId)) continue;
+      const safe = safeMediaUrl(rawThumb);
+      if (safe) thumbs.set(cardId, safe);
+    }
+  }
+
   const appearances: CardAppearance[] = [];
   if (Array.isArray(obj.appearances)) {
     for (const item of obj.appearances) {
@@ -643,6 +653,7 @@ export function parseSampleReplay(
     frameHeight,
     artTemplate,
     externalIds,
+    thumbs,
     appearances,
     frames,
   };
