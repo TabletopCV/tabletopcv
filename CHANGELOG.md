@@ -9,6 +9,58 @@ break the public surface; this file names each break and how to migrate.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-29
+
+Upgrades the default universal recognizer weights to `v0.24.0` (`v4b_soup50`, `universal-v0.24`,
+preserving `--release v0.20.0`), introduces the `tabletopcv bridge` OBS broadcast kit and `/desk`
+producer UI (with V2 SSE, `Last-Event-ID` replay, 2-click layout, and 1-box `tableRoi`), adds the
+Level 2 `TableStateV2` causal reducer and deterministic `tabletopcv events` JSONL CLI, wires
+`BoardGraph` into `CardAppearanceScanner` and `/v1/timeline`, adds Pack v1 attributed art URL
+templates and TCGdex/Lorcast importers, ships hardened Docker Compose and zero-dependency API
+recipes, exports 7 additive Studio helpers from `@tabletopcv/core`, and redesigns
+<https://tabletop.cv/studio/> with instant recorded sample replays, Web Worker WebGPU inference,
+and HTTP `Range` seeking.
+
+**Changes that may need action:** Default `tabletopcv fetch-weights` now downloads the `v0.24.0`
+universal recognizer (`universal_dinov2_s_spatial.onnx`, `universal-v0.24`), and
+`UNIVERSAL_MODEL_PROFILE` moves from `"universal-v0.20"` to `"universal-v0.24"` (with
+`UNIVERSAL_MODEL_PROFILE_V020 = "universal-v0.20"` exported alongside it). Banks built with
+`v0.20.0` are not embedding-compatible with `v0.24.0` weights: pass
+`tabletopcv fetch-weights --release v0.20.0` to keep using existing `v0.20.0` packs, or rebuild
+your bank on `v0.24.0`. `tabletopcv serve` and `tabletopcv bridge` now fail loudly with
+`ServeLoadError` instead of silently mixing `v0.24` and `v0.20` embedding spaces.
+
+### Added
+
+- **Universal `v0.24.0` recognizer weights (`cardvision/release_assets.py`, `cardvision/fetch_weights.py`, `docs/release-files.md`):**
+  - Upgraded the default universal recognizer (`universal_dinov2_s_spatial.onnx`, `22.3 MB` `int8w`, `universal-v0.24.0`) while preserving `--release v0.20.0` and `--release v0.1.0`, cutting wrong-lock rate by 2.5x on the 14,639-card Yu-Gi-Oh! benchmark (`0.90%` vs `2.25%`) and roughly halving Riftbound card-back false positives (`21/120` vs `41/120`), with measured numbers beside `v0.20.0` in `docs/release-files.md`.
+- **Live broadcast bridge (`tabletopcv bridge`, `cardvision/bridge/`, `docs/bridge.md`):**
+  - Added a zero-extra-dependency local OBS broadcast daemon serving `/overlay` (transparent OBS Browser Source), `/desk` (Obsidian producer UI with live 16:9 digital table, 2-click `TableLayout` presets, 1-box drag-to-draw `tableRoi`, quiet layout suggestion banner, rose `SUSPECT HUD` badges, per-instance `Hide instance` suppression, decklist prior, and browser camera push), `GET /events` (`BridgeEventV1`), `GET /v2/state`, `GET /v2/events` SSE with a 512-event ring buffer and `Last-Event-ID` replay, `--layout` / `--table-roi` / `--exclude-rect` flags, and `--enforce-loopback-host` DNS-rebinding guard.
+- **Level 2 `TableStateV2` causal reducer and `tabletopcv events` JSONL CLI (`cardvision/infer/table_state.py`, `cardvision/infer/events_cli.py`, `cardvision/cli.py`, `docs/commands.md`):**
+  - Added pure deterministic `TableStateV2` with operator-confirmed `TableLayout` (`2p_lr`, `2p_tb`, `solo`, `unset`), normalized `table_roi` and `exclude_rects` admission, settle-gated pose freeze across `MOVING`/`OCCLUDED_BY`/`MISSING`, folded 2-player `[55°, 35°]` tap deadband hysteresis, non-destructive `suspect_overlay` flagging, monotonic `epoch:counter` `instanceId`s, and canonical sorted-key `TableEventV2` JSONL export via `tabletopcv events <video>`.
+- **Pack v1 attributed art URL templates and open-API importers (`cardvision/pack/`, `browser/src/pack.ts`, `cardvision/import_catalog/`):**
+  - Added `art.mode = "template"` with strict path-segment escaping and HTTPS origin invariance (Scryfall, TCGdex, Lorcast, RiftSight CDN), plus TCGdex and Lorcast catalog importers.
+- **Opt-in `BoardGraph` across scanner, `/v1/timeline`, CLI, and Studio (`cardvision/infer/scanner.py`, `browser/src/scanner.ts`, `cardvision/serve/`, `site/studio/`):**
+  - Wired opt-in `BoardGraph` into Python and TypeScript `CardAppearanceScanner`, `POST /v1/timeline` (`boardGraph: true`), `tabletopcv infer --scan --board-graph`, and Studio video/webcam scanning while keeping `@tabletopcv/core` under `400 KB`.
+- **Hardened Docker Compose and zero-dependency API integration recipes (`Dockerfile`, `docker-compose.yml`, `examples/api-integrations/`):**
+  - Added non-root `Dockerfile`, `docker-compose.yml` (`serve` + optional `bridge` profile with `read_only`, `cap_drop: ALL`, `127.0.0.1` bindings), and zero-dependency `recognize-frame.py` and `timeline-to-chapters.mjs` recipes.
+- **Additive `@tabletopcv/core` Studio helper exports (`browser/src/index.ts`, `browser/src/core-entry.ts`):**
+  - Exported `parseBankBinary`, `groupsByKey`, `createModelSessionCache`, `configureOrt`, `parseCatalog`, `sha256HexWebCrypto`, `externalIdsError`, and `UNIVERSAL_MODEL_PROFILE_V020` so external web applications can depend directly on `@tabletopcv/core` from npm.
+- **TabletopCV Studio redesign and 4-game instant sample playback (`site/`):**
+  - Unified `/demo` -> `/studio/` (`301`), upgraded Studio and `/packs/` to `v0.24` 6-game Pack v1 manifests (`98,895` cards), added instant 0 MB recorded sample playback across Riftbound, One Piece, Yu-Gi-Oh!, and Pokémon with deploy-time card art thumbnails, collapsed Decklist Boost drawer, platform-agnostic CSV/JSON Game Pack builder, RFC 9110 `Range` (`206 Partial Content`) MP4 seeking in `site/worker/handler.ts`, and `noindex` Cloudflare Preview URL support.
+
+### Changed
+
+- **Universal model profile alignment (`cardvision/pack/`, `cardvision/serve/loader.py`, `browser/src/`, `site/build.mjs`, `extension/`):**
+  - Updated `UNIVERSAL_MODEL_PROFILE` to `"universal-v0.24"`, updated `browser/src/bank-writer.ts` `DEFAULT_RECOGNIZER_ID` to `"univ-occ-v4b-soup50-dinov2-s"`, synced `extension/` and `/packs/toy/` to `universal-v0.24`, and updated `cardvision/serve/loader.py` to hash the loaded recognizer and raise `ServeLoadError` on cross-profile `v0.24`/`v0.20` mismatches on single-bank packs.
+
+### Fixed
+
+- **Physical quad orientation and `BoardObservation.orientation` (`cardvision/detect/quad.py`, `cardvision/infer/board_graph.py`, `cardvision/bridge/state.py`, `cardvision/serve/server.py`):**
+  - Computed physical card angle from canonical quad corners plus `rec.look` (`card_up_angle_deg`, `fold_angle_deg`, `quad_axis_angle_deg`) and populated `BoardObservation.orientation` from `rec.look`, fixing 90-degree tapped portrait cards previously reporting 0 degrees and replacing the frame-absolute AABB tap heuristic.
+- **Studio Web Worker offloading, WebGPU session race, portrait framing, and covered outlines (`site/studio/`, `site/public/studio/`):**
+  - Offloaded Studio inference to a dedicated Web Worker, serialized ONNX Runtime Web WebGPU session initialization to prevent JSEP `Session mismatch` fallback to single-threaded CPU WASM (`32.7 s -> 4.8 s` cold on a 41-card photo), added browser Cache API weight caching, fixed permanent crosshair cursor and uncropped portrait photo display, and limited Studio covered-card outlines to active hand occlusions.
+
 ## [0.23.0] - 2026-12-28
 
 Adds the zero-extra-dependency local HTTP & OpenAPI 3.1 server (`tabletopcv serve` + `Dockerfile`),
@@ -2674,7 +2726,8 @@ Initial public release.
 - The browser runtime, the labeling tool and a hosted demo.
 - Apache-2.0 code and weights, CC BY 4.0 labels.
 
-[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/ryangswe/tabletopcv/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/ryangswe/tabletopcv/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/ryangswe/tabletopcv/compare/v0.20.0...v0.21.0
