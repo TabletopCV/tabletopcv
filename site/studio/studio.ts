@@ -1053,7 +1053,7 @@ function canonicalStateLabel(state: "lock" | "rot" | "hold" | "hand"): string {
 
 function normalizeSampleMetaLine(cardId: string, rawStateLabel: string, state: "lock" | "rot" | "hold"): string {
   const base = canonicalStateLabel(state);
-  const scoreMatch = /(?:^|[^0-9])(0\.[0-9]+|1(?:\.0+)?)(?!\s*°)/.exec(rawStateLabel);
+  const scoreMatch = /(?:^|[^0-9])(0\.[0-9]+|1(?:\.0+)?)(?![0-9]|\.[0-9]|\s*°)/.exec(rawStateLabel);
   if (scoreMatch) {
     const val = Number(scoreMatch[1]);
     if (Number.isFinite(val) && val > 0 && val <= 1) {
