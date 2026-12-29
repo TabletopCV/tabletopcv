@@ -84,6 +84,23 @@ def quad_tilt_deg(quad: Sequence[Sequence[float]]) -> float:
     return 45.0 if folded <= -45.0 else folded
 
 
+def quad_axis_angle_deg(quad: Sequence[Sequence[float]]) -> float:
+    """Unsigned long-edge axis angle in ``[0, 180)`` degrees for modulo-180 rotation checks."""
+    q = canonicalize_quad(quad, is_card=True)
+    # Average both long edges oriented consistently to dampen minor perspective taper.
+    dx = (q[2][0] - q[1][0]) + (q[3][0] - q[0][0])
+    dy = (q[2][1] - q[1][1]) + (q[3][1] - q[0][1])
+    if math.hypot(dx, dy) < 1e-9:
+        dx = q[2][0] - q[1][0]
+        dy = q[2][1] - q[1][1]
+        if math.hypot(dx, dy) < 1e-9:
+            return 0.0
+    deg = math.degrees(math.atan2(dy, dx)) % 180.0
+    if deg >= 180.0 or deg == 0.0:
+        return 0.0
+    return float(deg)
+
+
 def card_up_angle_deg(quad: Sequence[Sequence[float]], look: int = 0) -> float:
     """Signed clockwise angle in ``(-180, 180]`` degrees of a card's printed top edge from frame-up.
 
@@ -118,6 +135,20 @@ def card_up_angle_deg(quad: Sequence[Sequence[float]], look: int = 0) -> float:
     elif deg > 180.0:
         deg -= 360.0
     return 0.0 if deg == 0.0 else float(deg)
+
+
+def fold_angle_deg(quad: Sequence[Sequence[float]] | None, look: int = 0) -> float:
+    """Rounded card-up angle in ``(-180, 180]`` with quarter-turn fallback when ``quad`` is None."""
+    if quad is not None:
+        total = round(card_up_angle_deg(quad, look), 2)
+    else:
+        total = (int(look) * 90.0) % 360.0
+        if total > 180.0:
+            total -= 360.0
+        total = round(total, 2)
+    if total <= -180.0:
+        return 180.0
+    return 0.0 if total == 0.0 else float(total)
 
 
 def _clip_edge(

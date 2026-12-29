@@ -18,9 +18,26 @@ import numpy as np
 from cardvision.bridge.art import art_origin, resolve_card_art, validate_art_url
 from cardvision.core.catalog import Catalog
 from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS
-from cardvision.detect.quad import card_up_angle_deg, quad_tilt_deg
+from cardvision.detect.quad import fold_angle_deg, quad_tilt_deg
 from cardvision.infer.board_graph import BoardCandidate, BoardGraph, BoardGraphConfig, BoardObservation
 from cardvision.infer.pipeline import Card
+from cardvision.infer.table_state import (
+    DEFAULT_ANGLE_AGREE_DEG,
+    DEFAULT_SETTLE_FRAMES,
+    DEFAULT_TAP_FOLD_DEG,
+    DEFAULT_UNTAP_FOLD_DEG,
+    PoseKind,
+    TableLayout,
+    axis_pose_fold_deg,
+    circular_diff_deg,
+    circular_mean_deg,
+    classify_folded_pose,
+    fold_relative_deg,
+    point_in_rect,
+    validate_normalized_rect,
+    validate_table_layout,
+    wrap_deg_180,
+)
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
 from cardvision.serve.loader import GameSlot
 
@@ -93,17 +110,19 @@ def _clean_label(value: Any, *, field_name: str, max_len: int) -> str:
     return text
 
 
+_UNSET: Any = object()
+
+
 def _fold_angle_deg(quad: Any, look: int) -> float:
-    if quad is not None:
-        total = round(card_up_angle_deg(quad, look), 2)
-    else:
-        total = (int(look) * 90.0) % 360.0
-        if total > 180.0:
-            total -= 360.0
-        total = round(total, 2)
-    if total <= -180.0:
-        return 180.0
-    return 0.0 if total == 0.0 else total
+    return fold_angle_deg(quad, look)
+
+
+def _build_bridge_layout(layout: str, table_roi: NormalizedRect | None) -> TableLayout:
+    validated_layout = validate_table_layout(layout)
+    if validated_layout == "4p_quadrants":
+        raise ValueError("BridgeState layout must be one of ['2p_lr', '2p_tb', 'solo', 'unset']")
+    roi = validate_normalized_rect(table_roi, field_name="tableRoi") if table_roi is not None else None
+    return TableLayout.preset(validated_layout, table_roi=roi)
 
 
 def _normalize_quad(
@@ -217,6 +236,8 @@ class BridgeConfig:
     min_consensus_obs: int = 3
     max_subscribers: int = MAX_SSE_SUBSCRIBERS
     subscriber_queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE
+    layout: str = "2p_tb"
+    table_roi: NormalizedRect | None = None
 
 
 @dataclass(frozen=True)
@@ -243,7 +264,12 @@ class BridgeEventV1:
 class _TrackMeta:
     card_id: str | None = None
     angle_deg: float = 0.0
+    pose: PoseKind = "unknown"
     tapped: bool = False
+    pose_initialized: bool = False
+    pending_angles: list[float] = field(default_factory=list)
+    pending_pose: PoseKind | None = None
+    pending_pose_streak: int = 0
     first_seen_sec: float = 0.0
     last_seen_sec: float = 0.0
     score: float = 0.0
@@ -300,7 +326,7 @@ class BridgeState:
         self.allowed_art_origin: str | None = art_origin(self.art_cfg)
         self._fps = clamp_fps(self.config.fps)
         self._rule = slot.pipeline.recognizer.rule
-        self._landscape_kinds = frozenset(slot.catalog.kinds.get("landscape", ()))
+        self._table_layout: TableLayout = _build_bridge_layout(self.config.layout, self.config.table_roi)
         self._capture_source = capture_source
         self._capture_running = False
 
@@ -422,12 +448,6 @@ class BridgeState:
         ext = self.slot.catalog.card(card_id).external_ids
         return dict(ext) if ext else None
 
-    def _is_landscape_card(self, card_id: str | None) -> bool:
-        if not card_id or not self._landscape_kinds or card_id not in self.slot.catalog:
-            return False
-        kind = self.slot.catalog.card(card_id).kind
-        return kind is not None and kind in self._landscape_kinds
-
     def _art_fields(
         self,
         card_id: str,
@@ -469,6 +489,8 @@ class BridgeState:
             "allowlistBoost": self._allowlist_boost,
             "suppressed": sorted(self._suppressed),
             "excludeRects": [[round(v, 4) for v in r] for r in self._exclude_rects],
+            "layout": self._table_layout.layout,
+            "tableRoi": [round(v, 4) for v in self._table_layout.table_roi] if self._table_layout.table_roi is not None else None,
         }
 
     def check_expirations(self) -> list[BridgeEventV1]:
@@ -521,12 +543,18 @@ class BridgeState:
         top1_sim = 0.0
         margin = 0.0
         raw_accepted = False
+        used_spatial = False
+        embedding: np.ndarray | None = None
         look = 0
         if rec is not None:
             look = int(rec.look)
             top1_sim = float(rec.similarity)
             margin = float(rec.margin)
             raw_accepted = bool(rec.accepted)
+            used_spatial = rec.geometric is not None
+            raw_emb = getattr(rec, "embedding", None)
+            if raw_emb is not None:
+                embedding = np.asarray(raw_emb, dtype=np.float32)
             source_cands = rec.top_k if rec.top_k else (rec.names or rec.rows)
             for cand in source_cands:
                 ident = (
@@ -556,15 +584,9 @@ class BridgeState:
             top1_sim=top1_sim,
             margin=margin,
             raw_accepted=raw_accepted,
+            embedding=embedding,
+            used_spatial_escalation=used_spatial,
         )
-
-    def _is_tapped(self, card_id: str | None, angle_deg: float, box: tuple[float, float, float, float]) -> bool:
-        bx_w = max(1e-6, float(box[2]))
-        bx_h = max(1e-6, float(box[3]))
-        rotated_angle = 45.0 <= abs(angle_deg) <= 135.0
-        if self._is_landscape_card(card_id):
-            return rotated_angle or (bx_h > bx_w * 1.15)
-        return rotated_angle or (bx_w > bx_h * 1.15)
 
     def process_frame(
         self,
@@ -654,8 +676,25 @@ class BridgeState:
                 if len(self._recent_frame_ts) > 20:
                     self._recent_frame_ts = self._recent_frame_ts[-20:]
 
-                active_track_ids = {s.track_id for s in step.tracks}
-                # Emit card.left for previously entered tracks that were removed.
+                table_layout = self._table_layout
+                admitted_tracks = []
+                for s in step.tracks:
+                    if table_layout.table_roi is not None:
+                        use_settled = s.state in ("OCCLUDED_BY", "MISSING", "MOVING")
+                        ref_quad = s.settled_quad if (use_settled and s.settled_quad is not None) else s.quad
+                        if ref_quad is not None:
+                            nx = 0.25 * sum(float(p[0]) for p in ref_quad) / fw
+                            ny = 0.25 * sum(float(p[1]) for p in ref_quad) / fh
+                        else:
+                            ref_box = s.settled_box if (use_settled and s.settled_box[2] > 0.0 and s.settled_box[3] > 0.0) else s.box
+                            nx = (ref_box[0] + 0.5 * ref_box[2]) / fw
+                            ny = (ref_box[1] + 0.5 * ref_box[3]) / fh
+                        if not point_in_rect(nx, ny, table_layout.table_roi):
+                            continue
+                    admitted_tracks.append(s)
+
+                active_track_ids = {s.track_id for s in admitted_tracks}
+                # Emit card.left for previously entered tracks that were removed or left table_roi.
                 for tid in list(self._track_meta):
                     if tid in active_track_ids:
                         continue
@@ -672,7 +711,7 @@ class BridgeState:
                 cards_out: list[dict[str, Any]] = []
                 newly_entered_for_spotlight: list[dict[str, Any]] = []
 
-                for snap in step.tracks:
+                for snap in admitted_tracks:
                     meta = self._track_meta.get(snap.track_id)
                     if meta is None:
                         meta = _TrackMeta(first_seen_sec=resolved_t, last_seen_sec=resolved_t)
@@ -680,11 +719,10 @@ class BridgeState:
 
                     obs_card = card_by_idx.get(snap.det_index) if snap.det_index is not None else None
                     if obs_card is not None:
-                        look = int(obs_card.recognition.look) if obs_card.recognition is not None else 0
-                        meta.angle_deg = _fold_angle_deg(snap.quad, look)
                         meta.last_seen_sec = resolved_t
                         if obs_card.recognition is not None:
                             meta.score = float(obs_card.recognition.similarity)
+
                     if snap.locked_card_id is not None:
                         if meta.entered_emitted and meta.card_id is not None and meta.card_id != snap.locked_card_id:
                             events.append(
@@ -695,10 +733,88 @@ class BridgeState:
                                 )
                             )
                             meta.entered_emitted = False
+                            meta.first_seen_sec = resolved_t
+                            meta.score = (
+                                float(obs_card.recognition.similarity)
+                                if (obs_card is not None and obs_card.recognition is not None)
+                                else 0.0
+                            )
+                            meta.pose_initialized = False
+                            meta.angle_deg = 0.0
+                            meta.pose = "unknown"
+                            meta.tapped = False
+                            meta.pending_angles.clear()
+                            meta.pending_pose = None
+                            meta.pending_pose_streak = 0
                         meta.card_id = snap.locked_card_id
-                        meta.tapped = self._is_tapped(snap.locked_card_id, meta.angle_deg, snap.box)
+
+                    # Freeze committed angle/pose/tapped during motion, occlusion, missing frames,
+                    # or mismatched recognition observations.
+                    clean_settled = (
+                        snap.state == "VISIBLE"
+                        and snap.confirmed
+                        and snap.locked_card_id is not None
+                        and snap.observed_look is not None
+                        and snap.observed_matches_lock
+                    )
+                    if not clean_settled:
+                        meta.pending_angles.clear()
+                        meta.pending_pose = None
+                        meta.pending_pose_streak = 0
                     else:
-                        meta.tapped = self._is_tapped(None, meta.angle_deg, snap.box)
+                        assert snap.observed_look is not None
+                        raw_angle = _fold_angle_deg(snap.settled_quad, snap.observed_look)
+                        sbox = snap.settled_box if (snap.settled_box[2] > 0.0 and snap.settled_box[3] > 0.0) else snap.box
+                        scx_norm = _clamp01((sbox[0] + 0.5 * sbox[2]) / fw)
+                        scy_norm = _clamp01((sbox[1] + 0.5 * sbox[3]) / fh)
+                        seat_spec = table_layout.seat_for(scx_norm, scy_norm)
+                        if table_layout.layout == "unset":
+                            cand_pose: PoseKind = "unknown"
+                        elif seat_spec is not None:
+                            raw_rel = wrap_deg_180(raw_angle - seat_spec.upright_deg)
+                            cand_pose = classify_folded_pose(
+                                fold_relative_deg(raw_rel),
+                                meta.pose,
+                                tap_thresh=DEFAULT_TAP_FOLD_DEG,
+                                untap_thresh=DEFAULT_UNTAP_FOLD_DEG,
+                            )
+                        else:
+                            axis = "horizontal" if table_layout.layout == "2p_lr" else "vertical"
+                            cand_pose = classify_folded_pose(
+                                axis_pose_fold_deg(raw_angle, axis),
+                                meta.pose,
+                                tap_thresh=DEFAULT_TAP_FOLD_DEG,
+                                untap_thresh=DEFAULT_UNTAP_FOLD_DEG,
+                            )
+
+                        if not meta.pose_initialized:
+                            meta.angle_deg = raw_angle
+                            meta.pose = cand_pose
+                            meta.tapped = cand_pose == "sideways" and seat_spec is not None
+                            meta.pose_initialized = True
+                            meta.pending_angles = [raw_angle]
+                            meta.pending_pose = cand_pose
+                            meta.pending_pose_streak = 1
+                        else:
+                            if meta.pending_angles and circular_diff_deg(raw_angle, circular_mean_deg(meta.pending_angles)) <= DEFAULT_ANGLE_AGREE_DEG:
+                                meta.pending_angles.append(raw_angle)
+                            else:
+                                meta.pending_angles = [raw_angle]
+                            if len(meta.pending_angles) > DEFAULT_SETTLE_FRAMES:
+                                meta.pending_angles = meta.pending_angles[-DEFAULT_SETTLE_FRAMES:]
+                            if cand_pose == meta.pending_pose:
+                                meta.pending_pose_streak += 1
+                            else:
+                                meta.pending_pose = cand_pose
+                                meta.pending_pose_streak = 1
+                            if len(meta.pending_angles) >= DEFAULT_SETTLE_FRAMES:
+                                mean_deg = round(wrap_deg_180(circular_mean_deg(meta.pending_angles)), 2)
+                                if mean_deg <= -180.0:
+                                    mean_deg = 180.0
+                                meta.angle_deg = 0.0 if mean_deg == 0.0 else mean_deg
+                                if meta.pending_pose_streak >= DEFAULT_SETTLE_FRAMES and meta.pending_pose is not None:
+                                    meta.pose = meta.pending_pose
+                                    meta.tapped = meta.pose == "sideways" and seat_spec is not None
 
                     if snap.locked_card_id is None:
                         continue
@@ -906,6 +1022,8 @@ class BridgeState:
         deck_prior: Sequence[str] | None = None,
         allowlist_boost: float | None = None,
         exclude_rects: Sequence[NormalizedRect] | None = None,
+        layout: str | None = None,
+        table_roi: Any = _UNSET,
     ) -> BridgeEventV1:
         """Atomically validate and apply operator configuration updates."""
         parsed_deck: list[str] | None = None
@@ -918,6 +1036,16 @@ class BridgeState:
             if not isinstance(exclude_rects, (list, tuple)):
                 raise ValueError("excludeRects must be a list of [x, y, w, h] rectangles")
             parsed_rects = validate_exclude_rects(exclude_rects)
+        parsed_layout_name: str | None = None
+        if layout is not None:
+            parsed_layout_name = validate_table_layout(layout)
+            if parsed_layout_name == "4p_quadrants":
+                raise ValueError("BridgeState layout must be one of ['2p_lr', '2p_tb', 'solo', 'unset']")
+        parsed_table_roi: NormalizedRect | None | object = _UNSET
+        if table_roi is not _UNSET:
+            parsed_table_roi = (
+                None if table_roi is None else validate_normalized_rect(table_roi, field_name="tableRoi")
+            )
         if auto_spotlight is not None and not isinstance(auto_spotlight, bool):
             raise ValueError("autoSpotlight must be a boolean")
         if allowlist_boost is not None:
@@ -969,8 +1097,103 @@ class BridgeState:
             if parsed_rects is not None:
                 self._exclude_rects = parsed_rects
                 changed["excludeRects"] = [[round(v, 4) for v in r] for r in self._exclude_rects]
+            extra_events: list[BridgeEventV1] = []
+            if parsed_layout_name is not None or parsed_table_roi is not _UNSET:
+                next_layout = parsed_layout_name if parsed_layout_name is not None else self._table_layout.layout
+                next_roi = self._table_layout.table_roi if parsed_table_roi is _UNSET else parsed_table_roi
+                self._table_layout = _build_bridge_layout(next_layout, next_roi)  # type: ignore[arg-type]
+                if parsed_layout_name is not None:
+                    changed["layout"] = self._table_layout.layout
+                if parsed_table_roi is not _UNSET:
+                    changed["tableRoi"] = (
+                        [round(v, 4) for v in self._table_layout.table_roi]
+                        if self._table_layout.table_roi is not None
+                        else None
+                    )
+                retained_cards: list[dict[str, Any]] = []
+                for card in self._cards:
+                    tid = str(card["trackId"])
+                    nquad = card.get("quad")
+                    if nquad:
+                        nx = 0.25 * sum(float(p[0]) for p in nquad)
+                        ny = 0.25 * sum(float(p[1]) for p in nquad)
+                    else:
+                        nbox = card["box"]
+                        nx = float(nbox[0]) + 0.5 * float(nbox[2])
+                        ny = float(nbox[1]) + 0.5 * float(nbox[3])
+                    if self._table_layout.table_roi is not None and not point_in_rect(nx, ny, self._table_layout.table_roi):
+                        meta = self._track_meta.pop(tid, None)
+                        if meta is not None and meta.entered_emitted and meta.card_id is not None:
+                            extra_events.append(
+                                self._next_event_locked(
+                                    "card.left",
+                                    {
+                                        "trackId": tid,
+                                        "cardId": meta.card_id,
+                                        "tSec": round(self._last_t_sec or 0.0, 3),
+                                    },
+                                    now_wall,
+                                )
+                            )
+                        continue
+                    ang = float(card.get("angleDeg", 0.0))
+                    seat_spec = self._table_layout.seat_for(nx, ny)
+                    if self._table_layout.layout == "unset":
+                        new_pose: PoseKind = "unknown"
+                        new_tapped = False
+                    elif seat_spec is not None:
+                        raw_rel = wrap_deg_180(ang - seat_spec.upright_deg)
+                        new_pose = classify_folded_pose(
+                            fold_relative_deg(raw_rel),
+                            "unknown",
+                            tap_thresh=DEFAULT_TAP_FOLD_DEG,
+                            untap_thresh=DEFAULT_UNTAP_FOLD_DEG,
+                        )
+                        new_tapped = new_pose == "sideways"
+                    else:
+                        axis = "horizontal" if self._table_layout.layout == "2p_lr" else "vertical"
+                        new_pose = classify_folded_pose(
+                            axis_pose_fold_deg(ang, axis),
+                            "unknown",
+                            tap_thresh=DEFAULT_TAP_FOLD_DEG,
+                            untap_thresh=DEFAULT_UNTAP_FOLD_DEG,
+                        )
+                        new_tapped = False
+                    card["tapped"] = new_tapped
+                    retained_cards.append(card)
+                    meta = self._track_meta.get(tid)
+                    if meta is not None:
+                        meta.angle_deg = ang
+                        meta.pose = new_pose
+                        meta.tapped = new_tapped
+                        meta.pose_initialized = True
+                        meta.pending_angles = [ang]
+                        meta.pending_pose = new_pose
+                        meta.pending_pose_streak = 1
+                self._cards = retained_cards
+                if self._table_layout.table_roi is not None:
+                    active_retained = {str(c["trackId"]) for c in retained_cards}
+                    for tid in list(self._track_meta):
+                        if tid in active_retained:
+                            continue
+                        meta = self._track_meta[tid]
+                        if not meta.entered_emitted:
+                            continue
+                        self._track_meta.pop(tid, None)
+                        if meta.card_id is not None:
+                            extra_events.append(
+                                self._next_event_locked(
+                                    "card.left",
+                                    {
+                                        "trackId": tid,
+                                        "cardId": meta.card_id,
+                                        "tSec": round(self._last_t_sec or 0.0, 3),
+                                    },
+                                    now_wall,
+                                )
+                            )
 
             op_ev = self._next_event_locked("operator.updated", changed, now_wall)
             snap_ev = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
-            self._publish_events_locked([op_ev, snap_ev])
+            self._publish_events_locked([op_ev, *extra_events, snap_ev])
         return snap_ev

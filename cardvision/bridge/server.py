@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import cardvision
-from cardvision.bridge.state import MAX_T_SEC, BridgeState
+from cardvision.bridge.state import _UNSET, MAX_T_SEC, BridgeState
 from cardvision.bridge.ui import STATIC_ASSETS, render_desk_html, render_overlay_html
 from cardvision.serve.server import (
     IMAGE_CONTENT_TYPES,
@@ -345,6 +345,8 @@ class BridgeApp:
                         deck_prior=doc.get("deckPrior"),
                         allowlist_boost=doc.get("allowlistBoost"),
                         exclude_rects=doc.get("excludeRects"),
+                        layout=doc.get("layout"),
+                        table_roi=doc["tableRoi"] if "tableRoi" in doc else _UNSET,
                     )
                 except ValueError as exc:
                     raise _ApiError(400, "INVALID_REQUEST", str(exc)) from None
