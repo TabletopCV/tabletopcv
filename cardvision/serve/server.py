@@ -255,8 +255,17 @@ def _parse_float(
     return val
 
 
-def _parse_bool(raw: Any, name: str, *, default: bool = False, allow_string: bool = False) -> bool:
+def _parse_bool(
+    raw: Any,
+    name: str,
+    *,
+    default: bool = False,
+    allow_string: bool = False,
+    allow_none: bool = True,
+) -> bool:
     if raw is None:
+        if not allow_none:
+            raise _ApiError(400, "INVALID_REQUEST", f"{name} must be a boolean")
         return default
     if isinstance(raw, bool):
         return raw
@@ -606,7 +615,9 @@ class ServeApp:
                 max_val=MAX_ALLOWLIST_BOOST,
             )
             if "boardGraph" in doc:
-                board_graph = _parse_bool(doc["boardGraph"], "boardGraph", default=False, allow_string=False)
+                board_graph = _parse_bool(
+                    doc["boardGraph"], "boardGraph", default=False, allow_string=False, allow_none=False
+                )
             else:
                 board_graph = _parse_bool(query.get("boardGraph"), "boardGraph", default=False, allow_string=True)
             confirm_frames = _parse_int(

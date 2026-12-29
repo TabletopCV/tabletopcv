@@ -261,10 +261,10 @@ class CardAppearanceScanner:
         self._board_identity_map = _pipeline_identity_map(pipeline) if self._use_board_graph else None
         self._board_graph: BoardGraph | None = None
         self._board_has_unlocked = False
+        self._scanner_owns_board_prior = False
+        self._saved_board_prior: tuple[frozenset[str], float, float] | None = None
         if opts.board_graph is not None:
             self._board_graph = opts.board_graph
-            if self._allowlist is not None:
-                self._sync_board_decklist_prior()
         elif opts.use_board_graph:
             base_cfg = opts.board_graph_config if opts.board_graph_config is not None else BoardGraphConfig()
             # Scanner owns discontinuity detection (including backward seek -0.25s) and resets
@@ -272,8 +272,8 @@ class CardAppearanceScanner:
             # avoid false resets after long static-skipped spans.
             cfg = dataclasses.replace(base_cfg, discontinuity_forward_sec=math.inf)
             self._board_graph = BoardGraph(cfg)
-            if self._allowlist is not None:
-                self._sync_board_decklist_prior()
+        if self._board_graph is not None and self._delegates_boost_to_board():
+            self._sync_board_decklist_prior()
 
         self._last_sig: np.ndarray | None = None
         self._last_shape: tuple[int, int] | None = None
@@ -285,19 +285,37 @@ class CardAppearanceScanner:
         self._suppressed_until: dict[str, float] = {}
         self._all: list[CardAppearance] = []
 
+    def _delegates_boost_to_board(self) -> bool:
+        return (
+            self._board_graph is not None
+            and self._allowlist is not None
+            and self._allowlist_mode == "boost"
+            and self._expand_identity_groups
+        )
+
     def _sync_board_decklist_prior(self) -> None:
         if self._board_graph is None:
             return
-        if self._allowlist is not None and self._allowlist_mode == "boost" and self._expand_identity_groups:
+        if self._delegates_boost_to_board():
+            assert self._allowlist is not None
+            if not self._scanner_owns_board_prior:
+                self._saved_board_prior = self._board_graph.decklist_prior()
+                self._scanner_owns_board_prior = True
             ident_map = self._board_identity_map
             mapped = (
                 frozenset(ident_map.get(cid, cid) for cid in self._allowlist)
                 if ident_map
                 else frozenset(self._allowlist)
             )
-            self._board_graph.set_decklist_prior(mapped, boost=self._allowlist_boost)
-        else:
-            self._board_graph.set_decklist_prior(None)
+            self._board_graph.set_decklist_prior(mapped, boost=self._allowlist_boost, offlist_penalty=0.0)
+        elif self._scanner_owns_board_prior:
+            if self._saved_board_prior is not None:
+                ids, boost, penalty = self._saved_board_prior
+                self._board_graph.set_decklist_prior(ids or None, boost=boost, offlist_penalty=penalty)
+            else:
+                self._board_graph.set_decklist_prior(None)
+            self._saved_board_prior = None
+            self._scanner_owns_board_prior = False
 
     def set_allowlist(
         self,
@@ -417,8 +435,8 @@ class CardAppearanceScanner:
                     for cid, (app, _, _) in list(self._active.items()):
                         app.t_last_sec = t_sec
                         self._active[cid] = (app, t_sec, True)
-                    if self._board_graph is not None and self._board_graph._last_t is not None and t_sec > self._board_graph._last_t:
-                        self._board_graph._last_t = t_sec
+                    if self._board_graph is not None:
+                        self._board_graph.advance_clock(t_sec)
                     return ScanStep(
                         result=None,
                         static_skipped=True,
@@ -464,7 +482,7 @@ class CardAppearanceScanner:
         seen: dict[str, tuple[str | None, float, NormalizedRect]] = {}
         if self._board_graph is not None:
             obs = observations_from_frame_result(result, identities=self._board_identity_map)
-            board_step = self._board_graph.step(t_sec, obs, frame_rgb=rgb)
+            board_step = self._board_graph.step(t_sec, obs, frame_rgb=rgb, check_discontinuity=False)
             if discontinuity and not board_step.discontinuity:
                 board_step = dataclasses.replace(board_step, discontinuity=True)
             self._board_has_unlocked = any(

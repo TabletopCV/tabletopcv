@@ -79,6 +79,8 @@ export interface ZonePrior {
 export interface BoardStepOptions {
   readonly handBoxes?: readonly PixelBox[];
   readonly frameSize?: readonly [number, number];
+  /** Set `false` when an outer caller (such as `CardAppearanceScanner`) owns discontinuity detection and resets. */
+  readonly checkDiscontinuity?: boolean;
 }
 
 export interface BoardGraphConfig {
@@ -740,6 +742,15 @@ export class BoardGraph {
     this.zonePriors = normalizeZonePriors(this.config.zonePriors);
   }
 
+  /** Return a read-only snapshot of the current Layer-3 decklist soft prior. */
+  decklistPrior(): { readonly identities: ReadonlySet<string>; readonly boost: number; readonly offlistPenalty: number } {
+    return {
+      identities: new Set(this.decklistIdentities),
+      boost: this.decklistBoost,
+      offlistPenalty: this.decklistOfflistPenalty,
+    };
+  }
+
   /** Hot-swap the Layer-3 decklist soft prior (e.g. when a streamer shares or changes deck). */
   setDecklistPrior(
     identities: readonly string[] | ReadonlySet<string> | null,
@@ -1284,8 +1295,9 @@ export class BoardGraph {
     analysis: FrameAnalysis,
     frame?: Frame | null,
     identityOf?: (cardId: string) => string,
+    opts?: BoardStepOptions,
   ): BoardStepResult {
-    return this.step(tSec, observationsFromAnalysis(analysis, identityOf), frame);
+    return this.step(tSec, observationsFromAnalysis(analysis, identityOf), frame, opts);
   }
 
   /** Process one frame causally and return live track states. */
@@ -1304,7 +1316,10 @@ export class BoardGraph {
     }
     const frameSize: readonly [number, number] | null =
       opts?.frameSize ?? (curLuma ? [curLuma.srcWidth, curLuma.srcHeight] : null);
-    const discontinuity = this.lastT !== null && isDiscontinuity(this.lastT, tSec, this.config.discontinuityForwardSec);
+    const discontinuity =
+      opts?.checkDiscontinuity !== false &&
+      this.lastT !== null &&
+      isDiscontinuity(this.lastT, tSec, this.config.discontinuityForwardSec);
     if (discontinuity) {
       for (const tr of this.tracks.values()) {
         if (tr.state !== "REMOVED") this.markRemoved(tr);

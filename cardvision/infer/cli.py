@@ -250,6 +250,11 @@ def _run(args: argparse.Namespace) -> int:
         raise ValueError("--bidirectional cannot be combined with --scan")
     if (args.board_decklist or args.board_zone_priors) and not args.board_graph:
         raise ValueError("--board-decklist and --board-zone-priors require --board-graph")
+    if args.board_decklist and args.allowlist and args.allowlist_mode == "boost":
+        raise ValueError(
+            "--board-decklist cannot be combined with --allowlist --allowlist-mode boost "
+            "(conflicting boost priors)"
+        )
     if not args.release:
         for label, value in (("detector", args.detector), ("recognizer", args.recognizer),
                              ("bank", args.bank), ("catalog", args.catalog), ("accept rule", args.accept)):

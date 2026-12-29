@@ -210,6 +210,92 @@ describe("CardAppearanceScanner with opt-in BoardGraph", () => {
     expect(sBack.events.some((e) => e.kind === "disappear" && e.appearance.cardId === "CARD-A")).toBe(true);
   });
 
+  it("defers forward-gap discontinuity and PTS jitter to scanner on injected BoardGraph", async () => {
+    const frame = texturedCardFrame();
+    const injected = new BoardGraph(); // default discontinuityForwardSec: 5.0
+    const { pipeline } = makeScheduledPipeline([[DET_CARD]], [STRONG_A]);
+    const scanner = new CardAppearanceScanner(pipeline, {
+      confirmFrames: 1,
+      tileMadThreshold: 0,
+      discontinuityForwardSec: 10.0,
+      boardGraph: injected,
+    });
+
+    const s0 = await scanner.push(frame, 0.0);
+    expect(s0.boardStep?.tracks[0]?.trackId).toBe("T1");
+
+    // Forward gap 6.0s > BoardGraph default 5.0s, but <= scanner 10.0s.
+    const s6 = await scanner.push(frame, 6.0);
+    expect(s6.boardStep?.discontinuity).toBe(false);
+    expect(s6.boardStep?.tracks[0]?.trackId).toBe("T1");
+    expect(s6.active.map((a) => a.cardId)).toEqual(["CARD-A"]);
+
+    // Small backward jitter (-0.1s) is inside scanner -0.25s threshold.
+    const s7 = await scanner.push(frame, 7.0);
+    expect(s7.boardStep?.tracks[0]?.trackId).toBe("T1");
+    const sJit = await scanner.push(frame, 6.9);
+    expect(sJit.boardStep?.discontinuity).toBe(false);
+    expect(sJit.boardStep?.tracks[0]?.trackId).toBe("T1");
+    expect(sJit.active.map((a) => a.cardId)).toEqual(["CARD-A"]);
+  });
+
+  it("preserves hot-swapped decklist prior and offlistPenalty across overrides and filter mode", async () => {
+    const frame = texturedCardFrame();
+    const ambigASingle = unitVec(0.59, 0.0, 0.54, Math.sqrt(1 - 0.59 ** 2 - 0.54 ** 2));
+
+    // 1. Hot-swapped prior with offlistPenalty is NOT clobbered by per-call boost override,
+    //    and offlistPenalty does NOT leak into the override step itself.
+    const graph = new BoardGraph();
+    const { pipeline } = makeScheduledPipeline([[DET_CARD]], [
+      AMBIG_B_SINGLE,
+      AMBIG_B_SINGLE,
+      AMBIG_B_SINGLE,
+      ambigASingle,
+      ambigASingle,
+      ambigASingle,
+    ]);
+    const scanner = new CardAppearanceScanner(pipeline, {
+      confirmFrames: 1,
+      tileMadThreshold: 0,
+      boardGraph: graph,
+    });
+    graph.setDecklistPrior(["CARD-A"], { boost: 0.04, offlistPenalty: 0.02 });
+
+    const ov = { allowlist: ["CARD-B"], allowlistMode: "boost" as const, allowlistBoost: 0.03 };
+    await scanner.push(frame, 0.0, ov);
+    await scanner.push(frame, 1.0, ov);
+    const sOv = await scanner.push(frame, 2.0, ov);
+    // If offlistPenalty (0.02) leaked, Beta would be 0.59 + 0.03 - 0.02 = 0.60 instead of 0.62!
+    expect(sOv.boardStep?.tracks[0]?.lockedCardId).toBe("CARD-B");
+    expect(sOv.boardStep?.tracks[0]?.lockConfidence).toBeCloseTo(0.62, 4);
+    const afterOv = graph.decklistPrior();
+    expect([...afterOv.identities]).toEqual(["CARD-A"]);
+    expect(afterOv.boost).toBeCloseTo(0.04, 6);
+    expect(afterOv.offlistPenalty).toBeCloseTo(0.02, 6);
+
+    // Seek forward to clear T1 so we can test the restored prior on a fresh track.
+    // On t=10.0 (matchSeen empty after discontinuity): CARD-A +0.04 -> 0.59 + 0.04 = 0.63 (single-locks cleanly!).
+    const sRestored = await scanner.push(frame, 10.0);
+    expect(sRestored.boardStep?.tracks[0]?.lockedCardId).toBe("CARD-A");
+    expect(sRestored.boardStep?.tracks[0]?.lockConfidence).toBeCloseTo(0.63, 4);
+
+    // 2. allowlistMode: "filter" does NOT clobber a pre-existing BoardGraph decklist prior.
+    const graphFilter = new BoardGraph({ decklistIdentities: ["CARD-B"], decklistBoost: 0.06 });
+    const { pipeline: pipeFilter } = makeScheduledPipeline([[DET_CARD]], [AMBIG_B_FLIP_C]);
+    const scannerFilter = new CardAppearanceScanner(pipeFilter, {
+      allowlist: ["CARD-A", "CARD-B", "CARD-C"],
+      allowlistMode: "filter",
+      confirmFrames: 1,
+      tileMadThreshold: 0,
+      boardGraph: graphFilter,
+    });
+    await scannerFilter.push(frame, 0.0);
+    await scannerFilter.push(frame, 1.0);
+    const sFilter = await scannerFilter.push(frame, 2.0);
+    expect(sFilter.boardStep?.tracks[0]?.lockedCardId).toBe("CARD-B");
+    expect(sFilter.boardStep?.tracks[0]?.lockConfidence).toBeCloseTo(0.62, 4);
+  });
+
   it("carries locked cards across hand occlusion and expires on PENDING_CLEAR removal", async () => {
     const cardFrame = texturedCardFrame({ showCard: true });
     const handFrame = texturedCardFrame({ showCard: true, handBox: [15, 15, 50, 70] });
@@ -374,6 +460,12 @@ describe("CardAppearanceScanner with opt-in BoardGraph", () => {
       accept: { tau: 0.62, delta: 0.05, rotationRetry: false },
       minCropPx: 20,
     });
+    const observedTopKs: Array<number | undefined> = [];
+    const origAnalyze = pipeline.analyze.bind(pipeline);
+    pipeline.analyze = (f, t, opts) => {
+      observedTopKs.push(opts?.topK);
+      return origAnalyze(f, t, opts);
+    };
     const scanner = new CardAppearanceScanner(pipeline, {
       topK: 2,
       confirmFrames: 1,
@@ -381,6 +473,7 @@ describe("CardAppearanceScanner with opt-in BoardGraph", () => {
       boardGraph: new BoardGraph({ poolTopK: 12 }),
     });
     const step = await scanner.push(twoCards, 0.0);
+    expect(observedTopKs).toEqual([12]);
     expect(embBatch).toBe(1);
     expect(step.analysis?.boxes[0]?.face?.topK?.length).toBeGreaterThanOrEqual(3);
     expect(step.active).toHaveLength(1);

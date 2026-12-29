@@ -196,6 +196,38 @@ def test_board_graph_consensus_locks_borderline_and_blocks_static_skip_until_loc
     assert s_after.board_step.tracks[0].track_id == "T1"
 
 
+def test_injected_board_graph_defers_discontinuity_and_jitter_to_scanner() -> None:
+    frame = _textured_card_frame()
+    injected = BoardGraph()  # default discontinuity_forward_sec=5.0
+    pipe, _ = _make_pipeline([[_DET_CARD]], [_STRONG_A])
+    scanner = CardAppearanceScanner(
+        pipe,
+        ScannerOptions(
+            confirm_frames=1,
+            tile_mad_threshold=0.0,
+            discontinuity_forward_sec=10.0,
+            board_graph=injected,
+        ),
+    )
+
+    s0 = scanner.push(frame, 0.0)
+    assert s0.board_step is not None and s0.board_step.tracks[0].track_id == "T1"
+
+    # Forward gap 6.0s exceeds BoardGraph's 5.0s default but is within scanner's 10.0s threshold.
+    s6 = scanner.push(frame, 6.0)
+    assert s6.board_step is not None and s6.board_step.discontinuity is False
+    assert s6.board_step.tracks[0].track_id == "T1"
+    assert [a.card_id for a in s6.active] == ["CARD-A"]
+
+    # Negative PTS jitter (-0.1s) is inside scanner's -0.25s threshold and must not reset tracks.
+    s7 = scanner.push(frame, 7.0)
+    assert s7.board_step is not None and s7.board_step.tracks[0].track_id == "T1"
+    s_jit = scanner.push(frame, 6.9)
+    assert s_jit.board_step is not None and s_jit.board_step.discontinuity is False
+    assert s_jit.board_step.tracks[0].track_id == "T1"
+    assert [a.card_id for a in s_jit.active] == ["CARD-A"]
+
+
 def test_board_graph_hand_occlusion_carry_and_pending_clear_removal() -> None:
     card_frame = _textured_card_frame(show_card=True)
     hand_frame = _textured_card_frame(show_card=True, hand_box=(15, 15, 50, 70))
@@ -333,10 +365,56 @@ def test_board_graph_boost_allowlist_syncs_decklist_prior_and_is_ambiguity_gated
     assert sc.board_step is not None
     assert sc.board_step.tracks[0].locked_card_id == "CARD-C"
 
-    # set_allowlist(mode="filter") clears BoardGraph decklist prior and hard-filters in Pipeline.
+    # set_allowlist(mode="filter") clears scanner-owned boost prior (not a pre-existing BoardGraph prior).
     scanner_clean.set_allowlist(["CARD-B"], allowlist_mode="filter")
     assert scanner_clean._board_graph is not None
     assert scanner_clean._board_graph._decklist_identities == frozenset()
+
+    # 3. Alt-printing ID CARD-A-P expands to identity CARD-A when syncing to BoardGraph.
+    pipe_alt, _ = _make_pipeline(
+        [[_DET_CARD]],
+        [_unit(0.56, 0.0, 0.562, float(np.sqrt(1.0 - 0.56**2 - 0.562**2)))],
+    )
+    scanner_alt = CardAppearanceScanner(
+        pipe_alt,
+        ScannerOptions(
+            allowlist=("CARD-A-P",),
+            allowlist_mode="boost",
+            allowlist_boost=0.06,
+            confirm_frames=1,
+            tile_mad_threshold=0.0,
+            use_board_graph=True,
+        ),
+    )
+    scanner_alt.push(frame, 0.0)
+    scanner_alt.push(frame, 1.0)
+    s_alt = scanner_alt.push(frame, 2.0)
+    assert s_alt.board_step is not None
+    assert s_alt.board_step.tracks[0].locked_card_id == "CARD-A"
+    assert s_alt.board_step.tracks[0].lock_confidence == pytest.approx(0.62, abs=1e-4)
+
+    # 4. allowlist_mode="filter" must NOT clobber a pre-existing BoardGraph decklist prior.
+    pipe_keep, _ = _make_pipeline([[_DET_CARD]], [_AMBIG_B_FLIP_C])
+    scanner_keep = CardAppearanceScanner(
+        pipe_keep,
+        ScannerOptions(
+            allowlist=("CARD-A", "CARD-B", "CARD-C"),
+            allowlist_mode="filter",
+            confirm_frames=1,
+            tile_mad_threshold=0.0,
+            use_board_graph=True,
+            board_graph_config=BoardGraphConfig(
+                decklist_identities=frozenset({"CARD-B"}),
+                decklist_boost=0.06,
+            ),
+        ),
+    )
+    scanner_keep.push(frame, 0.0)
+    scanner_keep.push(frame, 1.0)
+    s_keep = scanner_keep.push(frame, 2.0)
+    assert s_keep.board_step is not None
+    assert s_keep.board_step.tracks[0].locked_card_id == "CARD-B"
+    assert s_keep.board_step.tracks[0].lock_confidence == pytest.approx(0.62, abs=1e-4)
 
 
 def test_board_graph_passes_pool_top_k_and_deduplicates_duplicate_tracks() -> None:
@@ -474,11 +552,15 @@ def test_serve_timeline_board_graph_param_and_validation(tmp_path: Path) -> None
     # 4 sampled frames (0.0, 0.5, 1.0, 1.5): locks on frame 2 -> only 2 confirmed sightings (< 3)!
     assert json.loads(resp_explicit.body)["appearances"] == []
 
-    # Non-boolean boardGraph values return 400.
-    for bad_qs in ("boardGraph=1", "boardGraph=yes", "boardGraph=maybe"):
+    # Non-boolean boardGraph values return 400; query boardGraph=false is accepted cleanly.
+    resp_false_qs = app.dispatch("POST", "/v1/timeline?every=0.5&boardGraph=false", {"Content-Type": "video/mp4"}, video_bytes)
+    assert resp_false_qs.status == 200
+    assert json.loads(resp_false_qs.body)["appearances"] == []
+
+    for bad_qs in ("boardGraph=0", "boardGraph=1", "boardGraph=yes", "boardGraph=maybe"):
         r = app.dispatch("POST", f"/v1/timeline?{bad_qs}", {"Content-Type": "video/mp4"}, video_bytes)
         assert r.status == 400 and json.loads(r.body)["error"]["code"] == "INVALID_REQUEST", bad_qs
-    for bad_val in ("true", 1, []):
+    for bad_val in ("true", 0, 1, None, []):
         r = app.dispatch(
             "POST",
             "/v1/timeline",
@@ -530,3 +612,23 @@ def test_cli_infer_scan_with_board_graph_end_to_end(tmp_path: Path, capsys) -> N
     bad_code = cli.main(["infer", str(img_path), "--release", str(release_json), "--scan", "--board-graph", "--bidirectional"])
     assert bad_code == 2
     assert "--bidirectional cannot be combined with --scan" in capsys.readouterr().err
+
+    # --board-decklist combined with --allowlist --allowlist-mode boost is rejected with exit code 2.
+    conflict_code = cli.main(
+        [
+            "infer",
+            str(img_path),
+            "--release",
+            str(release_json),
+            "--scan",
+            "--board-graph",
+            "--board-decklist",
+            str(deck_path),
+            "--allowlist",
+            str(deck_path),
+            "--allowlist-mode",
+            "boost",
+        ]
+    )
+    assert conflict_code == 2
+    assert "--board-decklist" in capsys.readouterr().err

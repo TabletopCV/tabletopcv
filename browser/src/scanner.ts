@@ -9,7 +9,7 @@
 import type { BoardGraph, BoardStepResult, TrackSnapshot } from "./board-graph.js";
 import type { Frame } from "./detector/detector.js";
 import { DISCONTINUITY_FORWARD_SEC, type FrameAnalysis, isDiscontinuity, type Pipeline } from "./pipeline.js";
-import type { AllowlistOptions } from "./recognizer.js";
+import { type AllowlistOptions, DEFAULT_ALLOWLIST_BOOST } from "./recognizer.js";
 import { DEFAULT_TILE_MAD_THRESHOLD, TileMadGate } from "./tile-mad.js";
 
 /** Normalized `[0..1]` rectangle on the video frame. */
@@ -180,8 +180,8 @@ export class CardAppearanceScanner {
 
   private readonly tileGate: TileMadGate | null;
   private readonly boardGraph: BoardGraph | null;
-  private readonly initialDecklistIdentities: readonly string[] | ReadonlySet<string> | null;
-  private readonly initialDecklistBoost: number | undefined;
+  private scannerOwnsBoardPrior = false;
+  private savedBoardPrior: { readonly identities: ReadonlySet<string>; readonly boost: number; readonly offlistPenalty: number } | null = null;
   private boardHasUnlocked = false;
   private readonly activeMap = new Map<string, ActiveRecord>();
   private readonly pendingMap = new Map<string, PendingSighting[]>();
@@ -215,21 +215,48 @@ export class CardAppearanceScanner {
     this.discontinuityForwardSec = options.discontinuityForwardSec ?? DISCONTINUITY_FORWARD_SEC;
     if (options.onEvent) this.onEvent = options.onEvent;
     this.tileGate = this.tileMadThreshold > 0 ? new TileMadGate(this.tileMadThreshold) : null;
-    this.initialDecklistIdentities = this.boardGraph?.config.decklistIdentities ?? null;
-    this.initialDecklistBoost = this.boardGraph?.config.decklistBoost;
-    if (this.boardGraph !== null && this.allowlistOpts.allowlist !== undefined) {
+    if (this.boardGraph !== null && this.delegatesBoostToBoard(this.allowlistOpts)) {
       this.syncBoardDecklistPrior(this.allowlistOpts);
     }
   }
 
+  private delegatesBoostToBoard(opts: AllowlistOptions): boolean {
+    return (
+      this.boardGraph !== null &&
+      opts.allowlist !== undefined &&
+      (opts.allowlistMode ?? "filter") === "boost" &&
+      opts.expandIdentityGroups !== false
+    );
+  }
+
+  private mapPriorIdentities(allowlist: ReadonlySet<string> | readonly string[]): Set<string> {
+    const mapped = new Set<string>();
+    for (const cid of allowlist) mapped.add(this.pipeline.identityOf(cid));
+    return mapped;
+  }
+
   private syncBoardDecklistPrior(opts: AllowlistOptions): void {
     if (this.boardGraph === null) return;
-    if (opts.allowlist !== undefined && (opts.allowlistMode ?? "filter") === "boost" && opts.expandIdentityGroups !== false) {
-      const mapped = new Set<string>();
-      for (const cid of opts.allowlist) mapped.add(this.pipeline.identityOf(cid));
-      this.boardGraph.setDecklistPrior(mapped, opts.allowlistBoost !== undefined ? { boost: opts.allowlistBoost } : undefined);
-    } else {
-      this.boardGraph.setDecklistPrior(null);
+    if (this.delegatesBoostToBoard(opts)) {
+      if (!this.scannerOwnsBoardPrior) {
+        this.savedBoardPrior = this.boardGraph.decklistPrior();
+        this.scannerOwnsBoardPrior = true;
+      }
+      this.boardGraph.setDecklistPrior(this.mapPriorIdentities(opts.allowlist!), {
+        boost: opts.allowlistBoost ?? DEFAULT_ALLOWLIST_BOOST,
+        offlistPenalty: 0,
+      });
+    } else if (this.scannerOwnsBoardPrior) {
+      if (this.savedBoardPrior !== null) {
+        this.boardGraph.setDecklistPrior(this.savedBoardPrior.identities, {
+          boost: this.savedBoardPrior.boost,
+          offlistPenalty: this.savedBoardPrior.offlistPenalty,
+        });
+      } else {
+        this.boardGraph.setDecklistPrior(null);
+      }
+      this.savedBoardPrior = null;
+      this.scannerOwnsBoardPrior = false;
     }
   }
 
@@ -414,27 +441,40 @@ export class CardAppearanceScanner {
     const seen = new Map<string, { name: string | null; score: number; box: NormalizedRect }>();
     const { width, height } = analysis.frame;
     if (this.boardGraph !== null) {
+      let prevPrior: { readonly identities: ReadonlySet<string>; readonly boost: number; readonly offlistPenalty: number } | null = null;
       if (hasAllowlistOverride) {
-        this.syncBoardDecklistPrior({
-          ...(effAllowlist !== undefined ? { allowlist: effAllowlist } : {}),
-          ...(effExpand !== undefined ? { expandIdentityGroups: effExpand } : {}),
-          ...(effMode !== undefined ? { allowlistMode: effMode } : {}),
-          ...(effBoost !== undefined ? { allowlistBoost: effBoost } : {}),
-        });
+        prevPrior = this.boardGraph.decklistPrior();
+        if (delegateBoostToBoard && effAllowlist !== undefined) {
+          this.boardGraph.setDecklistPrior(this.mapPriorIdentities(effAllowlist), {
+            boost: effBoost ?? DEFAULT_ALLOWLIST_BOOST,
+            offlistPenalty: 0,
+          });
+        } else if (this.scannerOwnsBoardPrior) {
+          if (this.savedBoardPrior !== null) {
+            this.boardGraph.setDecklistPrior(this.savedBoardPrior.identities, {
+              boost: this.savedBoardPrior.boost,
+              offlistPenalty: this.savedBoardPrior.offlistPenalty,
+            });
+          } else {
+            this.boardGraph.setDecklistPrior(null);
+          }
+        }
       }
       try {
-        const rawStep = this.boardGraph.stepAnalysis(tSec, analysis, frame, (id) => this.pipeline.identityOf(id));
+        const rawStep = this.boardGraph.stepAnalysis(
+          tSec,
+          analysis,
+          frame,
+          (id) => this.pipeline.identityOf(id),
+          { checkDiscontinuity: false },
+        );
         boardStep = discontinuity && !rawStep.discontinuity ? { ...rawStep, discontinuity: true } : rawStep;
       } finally {
-        if (hasAllowlistOverride) {
-          if (this.allowlistOpts.allowlist !== undefined) {
-            this.syncBoardDecklistPrior(this.allowlistOpts);
-          } else {
-            this.boardGraph.setDecklistPrior(
-              this.initialDecklistIdentities,
-              this.initialDecklistBoost !== undefined ? { boost: this.initialDecklistBoost } : undefined,
-            );
-          }
+        if (prevPrior !== null) {
+          this.boardGraph.setDecklistPrior(prevPrior.identities, {
+            boost: prevPrior.boost,
+            offlistPenalty: prevPrior.offlistPenalty,
+          });
         }
       }
       this.boardHasUnlocked = boardStep.tracks.some((s) => s.cls === 0 && s.lockedIdentity === null);
