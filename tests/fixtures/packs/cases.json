@@ -481,6 +481,225 @@
       "expectedErrorCode": "MIXED_URL_PATH",
       "base": "valid-toy-local-pack",
       "bankPatch": { "switchToUrl": "https://cdn.example.com/bank.bin" }
+    },
+    {
+      "id": "valid-art-template-riftsight",
+      "expect": "valid",
+      "expectedMode": "remote",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://assets.riftsight.gg/cards/{cardId}.webp",
+          "attribution": "Card art via RiftSight",
+          "attributionUrl": "https://riftsight.gg"
+        }
+      }
+    },
+    {
+      "id": "valid-art-template-scryfall",
+      "expect": "valid",
+      "expectedMode": "remote",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.scryfall.io/normal/front/{ext.scryfallId:0:1}/{ext.scryfallId:1:2}/{ext.scryfallId}.jpg",
+          "attribution": "Card art via Scryfall",
+          "attributionUrl": "https://scryfall.com"
+        }
+      }
+    },
+    {
+      "id": "valid-art-template-tcgdex",
+      "expect": "valid",
+      "expectedMode": "remote",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://assets.tcgdex.net/en/{ext.tcgdexPath}/high.webp",
+          "attribution": "Card art via TCGdex",
+          "attributionUrl": "https://tcgdex.dev"
+        }
+      }
+    },
+    {
+      "id": "valid-art-template-lorcast-no-url",
+      "expect": "valid",
+      "expectedMode": "remote",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.lorcast.io/card/digital/normal/{ext.lorcastId}.avif",
+          "attribution": "Card art via Lorcast",
+          "attributionUrl": null
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-host-placeholder",
+      "expect": "invalid",
+      "expectedErrorCode": "UNSAFE_URL",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://{ext.sub}.example.com/{cardId}.jpg",
+          "attribution": "Bad Host"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-query-injection",
+      "expect": "invalid",
+      "expectedErrorCode": "UNSAFE_URL",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{cardId}.jpg?token=1",
+          "attribution": "Bad Query"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-fragment-injection",
+      "expect": "invalid",
+      "expectedErrorCode": "UNSAFE_URL",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{cardId}.jpg#frag",
+          "attribution": "Bad Fragment"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-unmatched-brace",
+      "expect": "invalid",
+      "expectedErrorCode": "INVALID_SCHEMA",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{cardId.jpg",
+          "attribution": "Bad Brace"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-proto-key",
+      "expect": "invalid",
+      "expectedErrorCode": "INVALID_SCHEMA",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{ext.__proto__}.jpg",
+          "attribution": "Proto Key"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-bad-slice-bounds",
+      "expect": "invalid",
+      "expectedErrorCode": "INVALID_SCHEMA",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{ext.scryfallId:0:9}.jpg",
+          "attribution": "Bad Slice"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-no-placeholder",
+      "expect": "invalid",
+      "expectedErrorCode": "INVALID_SCHEMA",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/static/card.jpg",
+          "attribution": "Static"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-onnx",
+      "expect": "invalid",
+      "expectedErrorCode": "FORBIDDEN_ONNX_ASSET",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{cardId}.onnx",
+          "attribution": "Bad Onnx"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-traversal",
+      "expect": "invalid",
+      "expectedErrorCode": "PATH_TRAVERSAL",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{cardId}/../secret.jpg",
+          "attribution": "Bad Traversal"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-xss-attribution",
+      "expect": "invalid",
+      "expectedErrorCode": "XSS_MARKUP",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{cardId}.jpg",
+          "attribution": "<img src=x onerror=alert(1)>"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-unsafe-attribution-url",
+      "expect": "invalid",
+      "expectedErrorCode": "UNSAFE_URL",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com/{cardId}.jpg",
+          "attribution": "Card art via Example",
+          "attributionUrl": "http://example.com"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-optin-still-rejected",
+      "expect": "invalid",
+      "expectedErrorCode": "UNSUPPORTED_ART_MODE",
+      "base": "valid-toy-local-pack",
+      "patch": { "art": { "mode": "optIn" } }
+    },
+    {
+      "id": "hostile-art-namesonly-extra-template-field",
+      "expect": "invalid",
+      "expectedErrorCode": "FORBIDDEN_FIELD",
+      "base": "valid-toy-local-pack",
+      "patch": {
+        "art": {
+          "mode": "namesOnly",
+          "urlTemplate": "https://cards.example.com/{cardId}.jpg"
+        }
+      }
     }
   ]
 }

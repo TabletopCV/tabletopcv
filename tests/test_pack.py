@@ -19,7 +19,7 @@ import pytest
 from cardvision import cli
 from cardvision.core import bank_binary
 from cardvision.core.json_schema import schema_errors
-from cardvision.pack.build import build_pack
+from cardvision.pack.build import PACK_ART_PROVIDERS, build_pack, infer_model_profile
 from cardvision.pack.schema import (
     PACK_ACCEPT_DELTA_MAX,
     PACK_ACCEPT_DELTA_MIN,
@@ -28,7 +28,9 @@ from cardvision.pack.schema import (
     clamp_pack_accept,
     load_pack_schema,
     match_stream_title,
+    pack_art_origin,
     pack_origins,
+    resolve_pack_card_art_url,
     validate_pack_bank_bytes,
     validate_pack_catalog,
     validate_pack_manifest,
@@ -552,4 +554,144 @@ def test_fetch_https_verified_sends_cors_probe_origin_and_checks_echo(monkeypatc
 
     # 8. CLI rejects --fetch-remote combined with --manifest-only.
     assert cli.main(["pack", "verify", str(staged_file), "--fetch-remote", "--manifest-only"]) == 2
+
+
+def test_pack_art_templates_resolution_origins_and_cli_providers(tmp_path: Path, capsys) -> None:
+    # 1. All 4 real-world presets validate and resolve identically.
+    assert (
+        resolve_pack_card_art_url(PACK_ART_PROVIDERS["riftsight"], "OGN-001")
+        == "https://assets.riftsight.gg/cards/OGN-001.webp"
+    )
+    assert (
+        resolve_pack_card_art_url(
+            PACK_ART_PROVIDERS["scryfall"],
+            "ignored",
+            {"scryfallId": "e8d3e4f1-1234-5678-9abc-def012345678"},
+        )
+        == "https://cards.scryfall.io/normal/front/e/8/e8d3e4f1-1234-5678-9abc-def012345678.jpg"
+    )
+    assert (
+        resolve_pack_card_art_url(
+            PACK_ART_PROVIDERS["tcgdex"],
+            "swsh3-136",
+            {"tcgdexPath": "swsh/swsh3/136"},
+        )
+        == "https://assets.tcgdex.net/en/swsh/swsh3/136/high.webp"
+    )
+    assert (
+        resolve_pack_card_art_url(
+            PACK_ART_PROVIDERS["lorcast"],
+            "crd_abc123",
+            {"lorcastId": "crd_abc123"},
+        )
+        == "https://cards.lorcast.io/card/digital/normal/crd_abc123.avif"
+    )
+
+    # 2. Missing IDs, short slices, non-template modes, traversal, and segment injection return None.
+    assert resolve_pack_card_art_url({"mode": "namesOnly"}, "OGN-001") is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["scryfall"], "x", {}) is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["scryfall"], "x", {"scryfallId": "e"}) is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["scryfall"], "x", {"scryfallId": "..abcdef"}) is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["riftsight"], "../secret") is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["riftsight"], "..") is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["riftsight"], "a/b") is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["tcgdex"], "x", {"tcgdexPath": "swsh/../136"}) is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["tcgdex"], "x", {"tcgdexPath": "a/b/c/d/e/f/g"}) is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["lorcast"], "x", {"lorcastId": "crd_a?x=1"}) is None
+
+    # 3. pack_art_origin & sorted deduplicated pack_origins (even on local packs with template art).
+    remote_scry = next(c for c in ALL_CASES if c["id"] == "valid-art-template-scryfall")
+    assert pack_art_origin(remote_scry["manifest"]) == "https://cards.scryfall.io"
+    assert pack_origins(remote_scry["manifest"]) == (
+        "https://cards.scryfall.io",
+        "https://cdn.example.com",
+        "https://huggingface.co",
+    )
+    local_with_art = copy.deepcopy(next(c for c in ALL_CASES if c["id"] == "valid-toy-local-pack")["manifest"])
+    local_with_art["art"] = dict(PACK_ART_PROVIDERS["riftsight"])
+    assert pack_origins(local_with_art) == ("https://assets.riftsight.gg",)
+
+    # 4. infer_model_profile recognizes both 256-dim and 384-dim dinov2_224 universal recognizers.
+    assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 256}}) == "universal-v0.20"
+    assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 384}}) == "universal-v0.20"
+    assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 512, "version": "custom-512"}}) == "custom-512"
+
+    # 5. CLI pack build --art-provider and --art-template + pack verify (local and remote mock).
+    pytest.importorskip("cv2")
+    pytest.importorskip("onnx")
+    import test_browser_fixtures
+
+    demo_dir = tmp_path / "demo"
+    test_browser_fixtures.write_demo(demo_dir)
+    capsys.readouterr()
+
+    provider_out = tmp_path / "pack-scryfall"
+    code = cli.main(
+        [
+            "pack",
+            "build",
+            "--release",
+            str(demo_dir),
+            "--out",
+            str(provider_out),
+            "--art-provider",
+            "scryfall",
+            "--json",
+        ]
+    )
+    assert code == 0, capsys.readouterr()
+    built_info = json.loads(capsys.readouterr().out)
+    assert built_info["origins"] == ["https://cards.scryfall.io"]
+    manifest = json.loads((provider_out / "tabletopcv-pack.json").read_text(encoding="utf-8"))
+    assert manifest["art"] == PACK_ART_PROVIDERS["scryfall"]
+    assert cli.main(["pack", "verify", str(provider_out)]) == 0
+    assert "OK:" in capsys.readouterr().out
+
+    # Custom template works; combining --art-provider and --art-template or missing attribution fails cleanly.
+    custom_out = tmp_path / "pack-custom"
+    built_custom = build_pack(
+        demo_dir / "release",
+        custom_out,
+        art_template="https://images.example.org/cards/{cardId}.webp",
+        art_attribution="Card art via Example",
+        art_attribution_url="https://example.org",
+    )
+    assert built_custom.manifest["art"]["urlTemplate"] == "https://images.example.org/cards/{cardId}.webp"
+    assert verify_local_pack(custom_out).ok is True
+
+    with pytest.raises(Exception, match="cannot combine"):
+        build_pack(
+            demo_dir / "release",
+            tmp_path / "bad-combo",
+            art_provider="scryfall",
+            art_template="https://images.example.org/{cardId}.webp",
+        )
+    with pytest.raises(Exception, match="attribution"):
+        build_pack(
+            demo_dir / "release",
+            tmp_path / "missing-attr",
+            art_template="https://images.example.org/{cardId}.webp",
+        )
+
+    # Remote pack verify succeeds cleanly when art.mode == "template" (never attempts to fetch urlTemplate).
+    table = {
+        "https://huggingface.co/example/scry/resolve/main/tabletopcv-pack.json": json.dumps(remote_scry["manifest"]).encode("utf-8"),
+        remote_scry["manifest"]["catalog"]["url"]: remote_scry["catalogBytes"],
+        remote_scry["manifest"]["banks"][0]["url"]: remote_scry["bankBytes"],
+        remote_scry["manifest"]["banks"][0]["spatialUrl"]: remote_scry["spatialBytes"],
+    }
+
+    def _fetcher(u: str, _max: int, _path: str) -> FetchedResource:
+        return FetchedResource(u, u, 200, {"Access-Control-Allow-Origin": "*"}, table[u])
+
+    rep_remote = verify_remote_pack(
+        "https://huggingface.co/example/scry/resolve/main/tabletopcv-pack.json",
+        fetcher=_fetcher,
+    )
+    assert rep_remote.ok is True, rep_remote.issues
+    assert rep_remote.origins == (
+        "https://cards.scryfall.io",
+        "https://cdn.example.com",
+        "https://huggingface.co",
+    )
 

@@ -192,15 +192,44 @@
       }
     },
     "art": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["mode"],
-      "properties": {
-        "mode": {
-          "type": "string",
-          "enum": ["namesOnly"]
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "const": "namesOnly"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "urlTemplate", "attribution"],
+          "properties": {
+            "mode": {
+              "const": "template"
+            },
+            "urlTemplate": {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 512,
+              "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s{}]+/[^?#\\s]*$"
+            },
+            "attribution": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "attributionUrl": {
+              "type": ["string", "null"],
+              "minLength": 10,
+              "maxLength": 512
+            }
+          }
         }
-      }
+      ]
     },
     "streamMatchers": {
       "type": "object",

@@ -41,6 +41,11 @@ const PACK_MIN_MATCHER_LENGTH = 4;
 const PACK_MAX_MATCHER_LENGTH = 80;
 const PACK_MAX_URL_LENGTH = 2048;
 const PACK_MAX_HOMEPAGE_LENGTH = 512;
+const PACK_MIN_ART_TEMPLATE_LENGTH = 10;
+const PACK_MAX_ART_TEMPLATE_LENGTH = 512;
+const PACK_MAX_ART_ATTRIBUTION_LENGTH = 80;
+const PACK_MAX_ART_ATTRIBUTION_URL_LENGTH = 512;
+const PACK_MAX_ART_SLICE_END = 8;
 
 export type PackErrorCode =
   | "UNKNOWN_SCHEMA_VERSION"
@@ -104,6 +109,28 @@ export interface PackStreamMatchers {
   readonly youtubeTitlePatterns: readonly string[];
 }
 
+export interface PackArtNamesOnly {
+  readonly mode: "namesOnly";
+}
+
+export interface PackArtOptIn {
+  readonly mode: "optIn";
+}
+
+export interface PackArtTemplate {
+  readonly mode: "template";
+  readonly urlTemplate: string;
+  readonly attribution: string;
+  readonly attributionUrl?: string | null;
+}
+
+export type PackArt = PackArtNamesOnly | PackArtOptIn | PackArtTemplate;
+
+export interface PackCardArtRef {
+  readonly id: string;
+  readonly externalIds?: Readonly<Record<string, string>>;
+}
+
 export interface PackManifestV1 {
   readonly schemaVersion: typeof PACK_SCHEMA_VERSION;
   readonly packId: string;
@@ -114,7 +141,7 @@ export interface PackManifestV1 {
   readonly languages: readonly string[];
   readonly catalog: PackCatalogRef;
   readonly banks: readonly PackBankEntry[];
-  readonly art: { readonly mode: "namesOnly" | "optIn" };
+  readonly art: PackArt;
   readonly streamMatchers: PackStreamMatchers;
   readonly homepage: string | null;
   readonly license: string;
@@ -148,6 +175,12 @@ const REGEX_WRAPPER_RE = /^\/.+\/[gimsuyd]*$/;
 const CONTROL_OR_BIDI_RE = /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
 const HTML_ANGLE_RE = /[<>]/;
 const INT_LABEL_RE = /^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[0-9]+)$/;
+const WHITESPACE_RE = /\s/;
+const ART_RESERVED_EXT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ART_EXT_PLAIN_RE = /^ext\.([a-zA-Z][a-zA-Z0-9_]{0,39})$/;
+const ART_EXT_SLICE_RE = /^ext\.([a-zA-Z][a-zA-Z0-9_]{0,39}):(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/;
+const ART_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const ART_PATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){0,5}$/;
 
 const RESERVED_PACK_IDS = new Set([
   "tabletopcv",
@@ -201,7 +234,8 @@ const BANK_KEYS = new Set([
   "acceptDelta",
   "rotationRetry",
 ]);
-const ART_KEYS = new Set(["mode"]);
+const ART_KEYS_MINIMAL = new Set(["mode"]);
+const ART_KEYS_TEMPLATE = new Set(["mode", "urlTemplate", "attribution", "attributionUrl"]);
 const MATCHER_KEYS = new Set(["twitchCategories", "youtubeTitlePatterns"]);
 
 type Obj = Record<string, unknown>;
@@ -352,6 +386,294 @@ export function validatePackLocalPath(
     return { code: "FORBIDDEN_ONNX_ASSET", path, message: "Mode A packs may not reference .onnx model files" };
   }
   return null;
+}
+
+function normalizedHttpsOrigin(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host.startsWith("[") || host.includes(":")) return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+type ArtTemplatePart =
+  | { readonly kind: "lit"; readonly text: string }
+  | { readonly kind: "cardId" }
+  | { readonly kind: "ext"; readonly key: string; readonly start: number | null; readonly end: number | null };
+
+function parseArtTemplateParts(
+  urlTemplate: string,
+  path: string,
+): { parts: ArtTemplatePart[]; issue: null } | { parts: null; issue: PackIssue } {
+  const parts: ArtTemplatePart[] = [];
+  let pos = 0;
+  let placeholderCount = 0;
+  while (pos < urlTemplate.length) {
+    const nxtOpen = urlTemplate.indexOf("{", pos);
+    const nxtClose = urlTemplate.indexOf("}", pos);
+    if (nxtClose >= 0 && (nxtOpen < 0 || nxtClose < nxtOpen)) {
+      return { parts: null, issue: { code: "INVALID_SCHEMA", path, message: "urlTemplate contains unmatched '}'" } };
+    }
+    if (nxtOpen < 0) {
+      parts.push({ kind: "lit", text: urlTemplate.slice(pos) });
+      break;
+    }
+    if (nxtOpen > pos) {
+      parts.push({ kind: "lit", text: urlTemplate.slice(pos, nxtOpen) });
+    }
+    const endBrace = urlTemplate.indexOf("}", nxtOpen + 1);
+    if (endBrace < 0) {
+      return { parts: null, issue: { code: "INVALID_SCHEMA", path, message: "urlTemplate contains unmatched '{'" } };
+    }
+    const token = urlTemplate.slice(nxtOpen + 1, endBrace);
+    if (token.includes("{")) {
+      return { parts: null, issue: { code: "INVALID_SCHEMA", path, message: "urlTemplate contains nested '{'" } };
+    }
+    if (token === "cardId") {
+      parts.push({ kind: "cardId" });
+      placeholderCount += 1;
+    } else {
+      const mPlain = ART_EXT_PLAIN_RE.exec(token);
+      const mSlice = mPlain ? null : ART_EXT_SLICE_RE.exec(token);
+      if (mPlain) {
+        const key = mPlain[1]!;
+        if (ART_RESERVED_EXT_KEYS.has(key)) {
+          return {
+            parts: null,
+            issue: { code: "INVALID_SCHEMA", path, message: `urlTemplate placeholder key ${JSON.stringify(key)} is forbidden` },
+          };
+        }
+        parts.push({ kind: "ext", key, start: null, end: null });
+        placeholderCount += 1;
+      } else if (mSlice) {
+        const key = mSlice[1]!;
+        if (ART_RESERVED_EXT_KEYS.has(key)) {
+          return {
+            parts: null,
+            issue: { code: "INVALID_SCHEMA", path, message: `urlTemplate placeholder key ${JSON.stringify(key)} is forbidden` },
+          };
+        }
+        const start = Number.parseInt(mSlice[2]!, 10);
+        const end = Number.parseInt(mSlice[3]!, 10);
+        if (!(start >= 0 && start < end && end <= PACK_MAX_ART_SLICE_END)) {
+          return {
+            parts: null,
+            issue: {
+              code: "INVALID_SCHEMA",
+              path,
+              message: `urlTemplate slice ${start}:${end} must satisfy 0 <= start < end <= ${PACK_MAX_ART_SLICE_END}`,
+            },
+          };
+        }
+        parts.push({ kind: "ext", key, start, end });
+        placeholderCount += 1;
+      } else {
+        return {
+          parts: null,
+          issue: { code: "INVALID_SCHEMA", path, message: `urlTemplate contains unsupported placeholder {${token}}` },
+        };
+      }
+    }
+    pos = endBrace + 1;
+  }
+  if (placeholderCount === 0) {
+    return { parts: null, issue: { code: "INVALID_SCHEMA", path, message: "urlTemplate must contain at least one placeholder" } };
+  }
+  return { parts, issue: null };
+}
+
+function validateArtTemplateWithParts(
+  urlTemplate: unknown,
+  path = "art.urlTemplate",
+): { parts: ArtTemplatePart[]; origin: string; issue: null } | { parts: null; origin: null; issue: PackIssue } {
+  if (typeof urlTemplate !== "string" || urlTemplate.length === 0) {
+    return { parts: null, origin: null, issue: { code: "INVALID_SCHEMA", path, message: "must be a non-empty string" } };
+  }
+  if (CONTROL_OR_BIDI_RE.test(urlTemplate) || HTML_ANGLE_RE.test(urlTemplate)) {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "XSS_MARKUP", path, message: "urlTemplate contains forbidden control or HTML characters" },
+    };
+  }
+  if (DANGEROUS_SCHEME_RE.test(urlTemplate)) {
+    return { parts: null, origin: null, issue: { code: "XSS_MARKUP", path, message: "forbidden script/data URI scheme" } };
+  }
+  if (urlTemplate.includes("\\") || WHITESPACE_RE.test(urlTemplate)) {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "UNSAFE_URL", path, message: "urlTemplate contains whitespace or backslashes" },
+    };
+  }
+  if (urlTemplate.length < PACK_MIN_ART_TEMPLATE_LENGTH || urlTemplate.length > PACK_MAX_ART_TEMPLATE_LENGTH) {
+    return {
+      parts: null,
+      origin: null,
+      issue: {
+        code: "INVALID_SCHEMA",
+        path,
+        message: `urlTemplate length must be between ${PACK_MIN_ART_TEMPLATE_LENGTH} and ${PACK_MAX_ART_TEMPLATE_LENGTH}`,
+      },
+    };
+  }
+  if (urlTemplate.includes("?") || urlTemplate.includes("#")) {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "UNSAFE_URL", path, message: "urlTemplate must not contain query or fragment components" },
+    };
+  }
+  const schemeEnd = urlTemplate.indexOf("://");
+  if (schemeEnd < 0) {
+    return { parts: null, origin: null, issue: { code: "UNSAFE_URL", path, message: "urlTemplate must use https://" } };
+  }
+  const rawScheme = urlTemplate.slice(0, schemeEnd);
+  if (rawScheme.includes("{") || rawScheme.includes("}")) {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "UNSAFE_URL", path, message: "placeholders are only allowed in the URL path" },
+    };
+  }
+  if (rawScheme.toLowerCase() !== "https") {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "UNSAFE_URL", path, message: `urlTemplate must use https: (got ${JSON.stringify(rawScheme)})` },
+    };
+  }
+  const afterScheme = urlTemplate.slice(schemeEnd + 3);
+  const slash = afterScheme.indexOf("/");
+  if (slash < 0) {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "UNSAFE_URL", path, message: "urlTemplate must include a URL path with placeholders" },
+    };
+  }
+  const rawAuthority = afterScheme.slice(0, slash);
+  if (rawAuthority.includes("{") || rawAuthority.includes("}")) {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "UNSAFE_URL", path, message: "placeholders are only allowed in the URL path" },
+    };
+  }
+  const parsedParts = parseArtTemplateParts(urlTemplate, path);
+  if (parsedParts.issue !== null) {
+    return { parts: null, origin: null, issue: parsedParts.issue };
+  }
+  const substituted = parsedParts.parts.map((p) => (p.kind === "lit" ? p.text : "a")).join("");
+  const urlErr = validatePackHttpsUrl(substituted, path, {
+    maxLength: PACK_MAX_ART_TEMPLATE_LENGTH,
+    forbidOnnx: true,
+  });
+  if (urlErr !== null) {
+    return { parts: null, origin: null, issue: urlErr };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(substituted);
+  } catch {
+    return { parts: null, origin: null, issue: { code: "UNSAFE_URL", path, message: "malformed urlTemplate" } };
+  }
+  if (
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    parsed.host.includes("{") ||
+    parsed.host.includes("}") ||
+    parsed.protocol.includes("{") ||
+    parsed.protocol.includes("}")
+  ) {
+    return {
+      parts: null,
+      origin: null,
+      issue: { code: "UNSAFE_URL", path, message: "placeholders are only allowed in the URL path" },
+    };
+  }
+  const origin = normalizedHttpsOrigin(substituted);
+  if (origin === null) {
+    return { parts: null, origin: null, issue: { code: "UNSAFE_URL", path, message: "malformed urlTemplate origin" } };
+  }
+  return { parts: parsedParts.parts, origin, issue: null };
+}
+
+/** Validate an `art.urlTemplate` string for path-only placeholders, public HTTPS, and safety rules. */
+export function validatePackArtTemplate(urlTemplate: unknown, path = "art.urlTemplate"): PackIssue | null {
+  return validateArtTemplateWithParts(urlTemplate, path).issue;
+}
+
+function isSafeArtSegment(value: unknown): value is string {
+  return typeof value === "string" && ART_SEGMENT_RE.test(value) && value !== "." && value !== "..";
+}
+
+function isSafeArtPath(value: unknown): value is string {
+  if (typeof value !== "string" || !ART_PATH_RE.test(value)) return false;
+  return value.split("/").every((seg) => seg !== "." && seg !== "..");
+}
+
+/** Resolve a card's external art HTTPS URL from `art.mode === "template"`, or return `null`. */
+export function resolvePackCardArtUrl(
+  art: PackArt | null | undefined,
+  card: PackCardArtRef,
+): string | null {
+  if (!art || typeof art !== "object" || art.mode !== "template") return null;
+  const parsedTemplate = validateArtTemplateWithParts(art.urlTemplate);
+  if (parsedTemplate.issue !== null) return null;
+  const { parts, origin: templateOrigin } = parsedTemplate;
+  const ext = card.externalIds;
+  const chunks: string[] = [];
+  for (const part of parts) {
+    if (part.kind === "lit") {
+      chunks.push(part.text);
+    } else if (part.kind === "cardId") {
+      if (!isSafeArtSegment(card.id)) return null;
+      chunks.push(card.id);
+    } else {
+      const { key, start, end } = part;
+      if (ART_RESERVED_EXT_KEYS.has(key) || !ext || typeof ext !== "object" || !Object.hasOwn(ext, key)) {
+        return null;
+      }
+      const rawVal = ext[key];
+      if (typeof rawVal !== "string" || rawVal.length === 0) return null;
+      if (start !== null && end !== null) {
+        if (rawVal.length < end) return null;
+        if (key.endsWith("Path")) {
+          if (!isSafeArtPath(rawVal)) return null;
+        } else if (!isSafeArtSegment(rawVal)) {
+          return null;
+        }
+        const sliced = rawVal.slice(start, end);
+        if (!isSafeArtSegment(sliced)) return null;
+        chunks.push(sliced);
+      } else if (key.endsWith("Path")) {
+        if (!isSafeArtPath(rawVal)) return null;
+        chunks.push(rawVal);
+      } else {
+        if (!isSafeArtSegment(rawVal)) return null;
+        chunks.push(rawVal);
+      }
+    }
+  }
+  const resolved = chunks.join("");
+  if (validatePackHttpsUrl(resolved, "art.urlTemplate", { maxLength: PACK_MAX_URL_LENGTH, forbidOnnx: true }) !== null) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(resolved);
+  } catch {
+    return null;
+  }
+  if (parsed.search !== "" || parsed.hash !== "") return null;
+  if (normalizedHttpsOrigin(resolved) !== templateOrigin) return null;
+  if (rawUrlHasPathTraversal(resolved)) return null;
+  return resolved;
 }
 
 function checkSafeText(value: unknown, path: string, minLen: number, maxLen: number): PackIssue | null {
@@ -619,17 +941,45 @@ export function validatePackManifest(raw: unknown, opts: PackValidateOptions = {
   if (!isObj(raw.art)) {
     issues.push({ code: "INVALID_SCHEMA", path: "art", message: "must be an object" });
   } else {
-    checkUnknownKeys(raw.art, ART_KEYS, "art", issues);
-    if (typeof raw.art.mode !== "string") {
+    const artMode = raw.art.mode;
+    if (typeof artMode !== "string") {
+      checkUnknownKeys(raw.art, ART_KEYS_MINIMAL, "art", issues);
       issues.push({ code: "INVALID_SCHEMA", path: "art.mode", message: "must be a string" });
-    } else if (raw.art.mode !== "namesOnly") {
-      if (!(opts.allowOptInArt && raw.art.mode === "optIn")) {
+    } else if (artMode === "namesOnly") {
+      checkUnknownKeys(raw.art, ART_KEYS_MINIMAL, "art", issues);
+    } else if (artMode === "optIn") {
+      checkUnknownKeys(raw.art, ART_KEYS_MINIMAL, "art", issues);
+      if (!opts.allowOptInArt) {
         issues.push({
           code: "UNSUPPORTED_ART_MODE",
           path: "art.mode",
-          message: `art.mode ${JSON.stringify(raw.art.mode)} is not allowed in v1 (expected "namesOnly")`,
+          message: `art.mode ${JSON.stringify(artMode)} is not allowed in v1 (expected "namesOnly" or "template")`,
         });
       }
+    } else if (artMode === "template") {
+      checkUnknownKeys(raw.art, ART_KEYS_TEMPLATE, "art", issues);
+      const tplErr = validatePackArtTemplate(raw.art.urlTemplate, "art.urlTemplate");
+      if (tplErr !== null) issues.push(tplErr);
+      if (!Object.hasOwn(raw.art, "attribution")) {
+        issues.push({ code: "INVALID_SCHEMA", path: "art.attribution", message: 'missing required field "attribution"' });
+      } else {
+        const attrErr = checkSafeText(raw.art.attribution, "art.attribution", 1, PACK_MAX_ART_ATTRIBUTION_LENGTH);
+        if (attrErr !== null) issues.push(attrErr);
+      }
+      if (Object.hasOwn(raw.art, "attributionUrl") && raw.art.attributionUrl !== null) {
+        const attrUrlErr = validatePackHttpsUrl(raw.art.attributionUrl, "art.attributionUrl", {
+          maxLength: PACK_MAX_ART_ATTRIBUTION_URL_LENGTH,
+          forbidOnnx: false,
+        });
+        if (attrUrlErr !== null) issues.push(attrUrlErr);
+      }
+    } else {
+      checkUnknownKeys(raw.art, ART_KEYS_MINIMAL, "art", issues);
+      issues.push({
+        code: "UNSUPPORTED_ART_MODE",
+        path: "art.mode",
+        message: `art.mode ${JSON.stringify(artMode)} is not allowed in v1 (expected "namesOnly" or "template")`,
+      });
     }
   }
 
@@ -738,31 +1088,32 @@ export function selectPackBank(
   };
 }
 
-/** Return every distinct `https://host[:port]` asset origin referenced by a Pack v1 manifest
- *  before any binary is fetched (excludes informational `homepage`). Local packs return `[]`. */
+/** Return the normalized HTTPS origin for `art.urlTemplate` when `art.mode === "template"`, else `null`. */
+export function packArtOrigin(manifest: PackManifestV1): string | null {
+  const art = manifest.art as unknown;
+  if (!isObj(art) || art.mode !== "template") return null;
+  const res = validateArtTemplateWithParts(art.urlTemplate);
+  return res.issue === null ? res.origin : null;
+}
+
+/** Return every distinct sorted `https://host[:port]` origin referenced by a Pack v1 manifest
+ *  before any binary is fetched. Includes `art.urlTemplate` when `art.mode === "template"`.
+ *  Excludes informational `homepage` and `art.attributionUrl`. */
 export function packOrigins(manifest: PackManifestV1): string[] {
-  const origins: string[] = [];
   const seen = new Set<string>();
   const add = (url: string | undefined): void => {
     if (!url) return;
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== "https:") return;
-      const origin = parsed.origin.toLowerCase();
-      if (!seen.has(origin)) {
-        seen.add(origin);
-        origins.push(origin);
-      }
-    } catch {
-      // Ignore malformed URLs (validatePackManifest catches them).
-    }
+    const origin = normalizedHttpsOrigin(url);
+    if (origin !== null) seen.add(origin);
   };
   add(manifest.catalog.url);
   for (const bank of manifest.banks) {
     add(bank.url);
     add(bank.spatialUrl);
   }
-  return origins;
+  const artOrigin = packArtOrigin(manifest);
+  if (artOrigin !== null) seen.add(artOrigin);
+  return [...seen].sort();
 }
 
 /** Deterministic NFKC + case-fold plain substring match (zero RegEx). */

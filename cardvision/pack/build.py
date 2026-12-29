@@ -31,6 +31,33 @@ from cardvision.pack.schema import (
 
 PACK_MANIFEST_NAME = "tabletopcv-pack.json"
 
+PACK_ART_PROVIDERS: dict[str, dict[str, str]] = {
+    "riftsight": {
+        "mode": "template",
+        "urlTemplate": "https://assets.riftsight.gg/cards/{cardId}.webp",
+        "attribution": "Card art via RiftSight",
+        "attributionUrl": "https://riftsight.gg",
+    },
+    "scryfall": {
+        "mode": "template",
+        "urlTemplate": "https://cards.scryfall.io/normal/front/{ext.scryfallId:0:1}/{ext.scryfallId:1:2}/{ext.scryfallId}.jpg",
+        "attribution": "Card art via Scryfall",
+        "attributionUrl": "https://scryfall.com",
+    },
+    "tcgdex": {
+        "mode": "template",
+        "urlTemplate": "https://assets.tcgdex.net/en/{ext.tcgdexPath}/high.webp",
+        "attribution": "Card art via TCGdex",
+        "attributionUrl": "https://tcgdex.dev",
+    },
+    "lorcast": {
+        "mode": "template",
+        "urlTemplate": "https://cards.lorcast.io/card/digital/normal/{ext.lorcastId}.avif",
+        "attribution": "Card art via Lorcast",
+        "attributionUrl": "https://lorcast.com",
+    },
+}
+
 
 @dataclass(frozen=True)
 class BuiltPack:
@@ -101,7 +128,7 @@ def infer_model_profile(release_doc: Mapping[str, Any]) -> str:
     dim = rec.get("dim")
     rec_sha = rec.get("sha256")
     uni_rec_sha = next((a.sha256 for a in release_assets.ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME), None)
-    if rec_sha == uni_rec_sha or (prep_id == "dinov2_224" and dim == 384):
+    if rec_sha == uni_rec_sha or (prep_id == "dinov2_224" and dim in (256, 384)):
         return UNIVERSAL_MODEL_PROFILE
     version = str(rec.get("version") or "custom").strip().lower()
     slug = re.sub(r"[^a-z0-9._-]+", "-", version).strip("._-")
@@ -164,6 +191,10 @@ def build_pack(
     homepage: str | None = None,
     license_id: str = "Apache-2.0",
     spatial_path: Path | None = None,
+    art_provider: str | None = None,
+    art_template: str | None = None,
+    art_attribution: str | None = None,
+    art_attribution_url: str | None = None,
     overwrite: bool = False,
 ) -> BuiltPack:
     """Build a portable Pack v1 folder (``tabletopcv-pack.json`` + catalog + bank + optional spatial)."""
@@ -277,6 +308,37 @@ def build_pack(
         bank_entry["spatialSha256"] = spatial_sha
         bank_entry["spatialBytes"] = spatial_size
 
+    if art_provider is not None and art_template is not None:
+        raise PackError(PackIssue("INVALID_SCHEMA", "art", "cannot combine --art-provider with --art-template"))
+    if art_provider is not None:
+        preset = PACK_ART_PROVIDERS.get(art_provider)
+        if preset is None:
+            avail = ", ".join(sorted(PACK_ART_PROVIDERS))
+            raise PackError(
+                PackIssue("INVALID_SCHEMA", "art", f"unknown art provider {art_provider!r} (expected one of: {avail})")
+            )
+        art_block: dict[str, Any] = dict(preset)
+        if art_attribution is not None:
+            art_block["attribution"] = art_attribution
+        if art_attribution_url is not None:
+            art_block["attributionUrl"] = art_attribution_url
+    elif art_template is not None:
+        art_block = {"mode": "template", "urlTemplate": art_template}
+        if art_attribution is not None:
+            art_block["attribution"] = art_attribution
+        if art_attribution_url is not None:
+            art_block["attributionUrl"] = art_attribution_url
+    elif art_attribution is not None or art_attribution_url is not None:
+        raise PackError(
+            PackIssue(
+                "INVALID_SCHEMA",
+                "art",
+                "--art-attribution and --art-attribution-url require --art-template or --art-provider",
+            )
+        )
+    else:
+        art_block = {"mode": "namesOnly"}
+
     manifest: dict[str, Any] = {
         "schemaVersion": PACK_SCHEMA_VERSION,
         "packId": eff_pack_id,
@@ -287,7 +349,7 @@ def build_pack(
         "languages": eff_langs,
         "catalog": catalog_entry,
         "banks": [bank_entry],
-        "art": {"mode": "namesOnly"},
+        "art": art_block,
         "streamMatchers": {
             "twitchCategories": list(twitch_categories),
             "youtubeTitlePatterns": list(youtube_title_patterns),

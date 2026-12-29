@@ -20,11 +20,14 @@ import {
   matchStreamTitle,
   PACK_ACCEPT_BOUNDS,
   PACK_LIMITS,
+  packArtOrigin,
   packOrigins,
+  resolvePackCardArtUrl,
   validatePackBankBytes,
   validatePackCatalog,
   validatePackManifest,
   validatePackSpatialBytes,
+  type PackArtTemplate,
   type PackIssue,
   type PackManifestV1,
 } from "../src/pack.js";
@@ -331,6 +334,82 @@ describe("Pack v1 shared valid + hostile parity fixture suite", () => {
     const dotLocalVal = validatePackManifest(dotLocalManifest);
     expect(dotLocalVal.ok).toBe(false);
     expect(dotLocalVal.issues.map((i) => i.code)).toContain("UNSAFE_URL");
+  });
+
+  it("resolves all 4 real-world art templates, discloses template origins, and rejects hostile values", () => {
+    const riftsight: PackArtTemplate = {
+      mode: "template",
+      urlTemplate: "https://assets.riftsight.gg/cards/{cardId}.webp",
+      attribution: "Card art via RiftSight",
+      attributionUrl: "https://riftsight.gg",
+    };
+    const scryfall: PackArtTemplate = {
+      mode: "template",
+      urlTemplate: "https://cards.scryfall.io/normal/front/{ext.scryfallId:0:1}/{ext.scryfallId:1:2}/{ext.scryfallId}.jpg",
+      attribution: "Card art via Scryfall",
+      attributionUrl: "https://scryfall.com",
+    };
+    const tcgdex: PackArtTemplate = {
+      mode: "template",
+      urlTemplate: "https://assets.tcgdex.net/en/{ext.tcgdexPath}/high.webp",
+      attribution: "Card art via TCGdex",
+      attributionUrl: "https://tcgdex.dev",
+    };
+    const lorcast: PackArtTemplate = {
+      mode: "template",
+      urlTemplate: "https://cards.lorcast.io/card/digital/normal/{ext.lorcastId}.avif",
+      attribution: "Card art via Lorcast",
+      attributionUrl: "https://lorcast.com",
+    };
+
+    expect(resolvePackCardArtUrl(riftsight, { id: "OGN-001" })).toBe("https://assets.riftsight.gg/cards/OGN-001.webp");
+    expect(
+      resolvePackCardArtUrl(scryfall, {
+        id: "ignored",
+        externalIds: { scryfallId: "e8d3e4f1-1234-5678-9abc-def012345678" },
+      }),
+    ).toBe("https://cards.scryfall.io/normal/front/e/8/e8d3e4f1-1234-5678-9abc-def012345678.jpg");
+    expect(
+      resolvePackCardArtUrl(tcgdex, {
+        id: "swsh3-136",
+        externalIds: { tcgdexPath: "swsh/swsh3/136" },
+      }),
+    ).toBe("https://assets.tcgdex.net/en/swsh/swsh3/136/high.webp");
+    expect(
+      resolvePackCardArtUrl(lorcast, {
+        id: "crd_abc123",
+        externalIds: { lorcastId: "crd_abc123" },
+      }),
+    ).toBe("https://cards.lorcast.io/card/digital/normal/crd_abc123.avif");
+
+    expect(resolvePackCardArtUrl({ mode: "namesOnly" }, { id: "OGN-001" })).toBeNull();
+    expect(resolvePackCardArtUrl(scryfall, { id: "x", externalIds: {} })).toBeNull();
+    expect(resolvePackCardArtUrl(scryfall, { id: "x", externalIds: { scryfallId: "e" } })).toBeNull();
+    expect(resolvePackCardArtUrl(scryfall, { id: "x", externalIds: { scryfallId: "..abcdef" } })).toBeNull();
+    expect(resolvePackCardArtUrl(riftsight, { id: "../secret" })).toBeNull();
+    expect(resolvePackCardArtUrl(riftsight, { id: ".." })).toBeNull();
+    expect(resolvePackCardArtUrl(riftsight, { id: "a/b" })).toBeNull();
+    expect(resolvePackCardArtUrl(tcgdex, { id: "x", externalIds: { tcgdexPath: "swsh/../136" } })).toBeNull();
+    expect(resolvePackCardArtUrl(tcgdex, { id: "x", externalIds: { tcgdexPath: "a/b/c/d/e/f/g" } })).toBeNull();
+    expect(resolvePackCardArtUrl(lorcast, { id: "x", externalIds: { lorcastId: "crd_a?x=1" } })).toBeNull();
+    expect(
+      resolvePackCardArtUrl(scryfall, {
+        id: "x",
+        externalIds: Object.create({ scryfallId: "e8d3e4f1-1234-5678-9abc-def012345678" }) as Record<string, string>,
+      }),
+    ).toBeNull();
+
+    const remoteScry = cases.find((c) => c.id === "valid-art-template-scryfall")!;
+    expect(packArtOrigin(remoteScry.manifest as unknown as PackManifestV1)).toBe("https://cards.scryfall.io");
+    expect(packOrigins(remoteScry.manifest as unknown as PackManifestV1)).toEqual([
+      "https://cards.scryfall.io",
+      "https://cdn.example.com",
+      "https://huggingface.co",
+    ]);
+
+    const localWithArt = structuredClone(cases.find((c) => c.id === "valid-toy-local-pack")!.manifest);
+    localWithArt.art = riftsight;
+    expect(packOrigins(localWithArt as unknown as PackManifestV1)).toEqual(["https://assets.riftsight.gg"]);
   });
 });
 

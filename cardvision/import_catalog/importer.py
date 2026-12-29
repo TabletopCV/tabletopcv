@@ -135,9 +135,20 @@ EXTERNAL_ID_HEADERS: dict[str, str] = {
     "pokemontcg id": "pokemontcgId",
     "pokemon tcg id": "pokemontcgId",
     "pokemontcgid": "pokemontcgId",
+    "tcgdex id": "tcgdexId",
+    "tcgdexid": "tcgdexId",
+    "tcgdex path": "tcgdexPath",
+    "tcgdexpath": "tcgdexPath",
+    "lorcast id": "lorcastId",
+    "lorcastid": "lorcastId",
     "limitless id": "limitlessId",
     "limitlessid": "limitlessId",
 }
+
+_TCGDEX_IMAGE_RE = re.compile(
+    r"^https://assets\.tcgdex\.net/[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,5})$"
+)
+_TCGDEX_QUALITY_TAIL_RE = re.compile(r"/(?:high|low)\.(?:webp|png|jpg)$")
 
 
 class CatalogImportError(ValueError):
@@ -354,12 +365,19 @@ def read_rows(path: str | Path, input_format: str | None = None,
         except json.JSONDecodeError as error:
             raise CatalogImportError(f"{path.name}: not valid JSON: {error}") from None
         if isinstance(doc, dict):
-            rows = doc["cards"] if "cards" in doc else (doc["data"] if "data" in doc else None)
+            if "cards" in doc:
+                rows = doc["cards"]
+            elif "data" in doc:
+                rows = doc["data"]
+            elif "results" in doc:
+                rows = doc["results"]
+            else:
+                rows = None
         else:
             rows = doc
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise CatalogImportError(
-                f'{path.name}: expected a list of objects, or an object whose "cards" or "data" is one'
+                f'{path.name}: expected a list of objects, or an object whose "cards", "data" or "results" is one'
             )
         headers: list[str] = []
         for row in rows:
@@ -475,6 +493,36 @@ def _external_id_key(header: str) -> str | None:
     return key if _EXTERNAL_ID_KEY.fullmatch(key) else None
 
 
+def _is_lorcast_row(row: Mapping[str, Any]) -> bool:
+    raw_id = row.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip().startswith("crd_"):
+        return False
+    uris = row.get("image_uris")
+    if not isinstance(uris, Mapping):
+        return False
+    digital = uris.get("digital")
+    return isinstance(digital, Mapping) and isinstance(digital.get("normal"), str) and bool(digital["normal"].strip())
+
+
+def _extract_tcgdex_path(row: Mapping[str, Any]) -> str | None:
+    raw_img = row.get("image")
+    if not isinstance(raw_img, str):
+        return None
+    img = raw_img.strip()
+    if not img:
+        return None
+    match = _TCGDEX_IMAGE_RE.match(img)
+    if match is None:
+        return None
+    rel = _TCGDEX_QUALITY_TAIL_RE.sub("", match.group(1))
+    if not rel:
+        return None
+    parts = rel.split("/")
+    if len(parts) > 6 or any(part in ("", ".", "..") for part in parts):
+        return None
+    return rel
+
+
 def _is_scryfall_row(row: Mapping[str, Any]) -> bool:
     if row.get("object") == "card":
         return True
@@ -504,13 +552,19 @@ def _upstream_id_value(row: Mapping[str, Any], columns: Mapping[str, str], field
 
 
 def _extract_nested_image(row: Mapping[str, Any]) -> str | None:
-    """Extract an image URL from Scryfall (``image_uris`` / ``card_faces``) or YGOProDeck (``card_images``)."""
+    """Extract an image URL from Scryfall/Lorcast (``image_uris`` / ``card_faces``) or YGOProDeck (``card_images``)."""
     uris = row.get("image_uris")
     if not isinstance(uris, Mapping):
         faces = row.get("card_faces")
         if isinstance(faces, list) and faces and isinstance(faces[0], Mapping):
             uris = faces[0].get("image_uris")
     if isinstance(uris, Mapping):
+        digital = uris.get("digital")
+        if isinstance(digital, Mapping):
+            for key in ("normal", "large", "small"):
+                val = digital.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
         for key in ("normal", "large", "png", "border_crop", "small"):
             val = uris.get(key)
             if isinstance(val, str) and val.strip():
@@ -859,8 +913,19 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
                 bad = True
         if not bad and fields.get("id"):
             upstream_id = _upstream_id_value(row, columns, fields)
-            if upstream_id is not None:
-                id_header = columns["id"] if _norm(columns["id"]) == "id" else "id"
+            id_header = columns["id"] if _norm(columns["id"]) == "id" else "id"
+            tcgdex_path = _extract_tcgdex_path(row)
+            if _is_lorcast_row(row):
+                if upstream_id is not None:
+                    external_ids.setdefault("lorcastId", upstream_id)
+                    report.external_ids.setdefault("lorcastId", id_header)
+            elif tcgdex_path is not None:
+                external_ids.setdefault("tcgdexPath", tcgdex_path)
+                report.external_ids.setdefault("tcgdexPath", "image")
+                if upstream_id is not None:
+                    external_ids.setdefault("tcgdexId", upstream_id)
+                    report.external_ids.setdefault("tcgdexId", id_header)
+            elif upstream_id is not None:
                 if _is_scryfall_row(row):
                     external_ids.setdefault("scryfallId", upstream_id)
                     report.external_ids.setdefault("scryfallId", id_header)

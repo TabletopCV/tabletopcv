@@ -9,7 +9,10 @@
                           [--language CODE] [--model-profile PROFILE]
                           [--twitch-category NAME] [--youtube-pattern TEXT]
                           [--homepage https://...] [--license SPDX]
-                          [--spatial FILE] [--overwrite] [--json]
+                          [--spatial FILE]
+                          [--art-provider scryfall|tcgdex|lorcast|riftsight]
+                          [--art-template URL_TEMPLATE --art-attribution TEXT [--art-attribution-url URL]]
+                          [--overwrite] [--json]
     tabletopcv pack verify TARGET [--model-profile PROFILE] [--expected-pack-id SLUG]
                            [--allow-opt-in-art] [--manifest-only] [--no-cors-check] [--json]
 """
@@ -93,6 +96,27 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     build_p.add_argument("--homepage", metavar="HTTPS_URL", help="optional HTTPS project homepage URL")
     build_p.add_argument("--license", dest="license_id", default="Apache-2.0", metavar="SPDX", help="pack data license (default: Apache-2.0)")
     build_p.add_argument("--spatial", type=Path, metavar="FILE", help="optional explicit spatial.bin file")
+    build_p.add_argument(
+        "--art-provider",
+        choices=("scryfall", "tcgdex", "lorcast", "riftsight"),
+        metavar="PROVIDER",
+        help="emit attributed art.mode=template using a built-in provider preset (scryfall, tcgdex, lorcast, riftsight)",
+    )
+    build_p.add_argument(
+        "--art-template",
+        metavar="URL_TEMPLATE",
+        help="emit attributed art.mode=template using a custom HTTPS URL template with path-only placeholders",
+    )
+    build_p.add_argument(
+        "--art-attribution",
+        metavar="TEXT",
+        help="required attribution text for --art-template (or override for --art-provider)",
+    )
+    build_p.add_argument(
+        "--art-attribution-url",
+        metavar="HTTPS_URL",
+        help="optional HTTPS attribution link for --art-template (or override for --art-provider)",
+    )
     build_p.add_argument("--overwrite", action="store_true", help="replace an existing tabletopcv-pack.json in --out")
     build_p.add_argument("--json", action="store_true", help="print machine-readable JSON output")
 
@@ -167,6 +191,10 @@ def run(args: argparse.Namespace) -> int:
                 homepage=args.homepage,
                 license_id=args.license_id,
                 spatial_path=args.spatial,
+                art_provider=args.art_provider,
+                art_template=args.art_template,
+                art_attribution=args.art_attribution,
+                art_attribution_url=args.art_attribution_url,
                 overwrite=args.overwrite,
             )
         except PackError as err:

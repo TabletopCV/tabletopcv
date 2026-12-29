@@ -272,3 +272,106 @@ def test_import_catalog_avoids_false_positive_scryfall_and_ygoprodeck_tagging(tm
         "scryfallId": "e8d3e4f1-1234-5678-9abc-def012345678"
     }
 
+
+def test_import_catalog_tcgdex_and_lorcast_json_and_csv(tmp_path: Path) -> None:
+    # 1. TCGdex JSON array with /en/ and /fr/ image URLs and optional /high.webp tail.
+    tcgdex_src = tmp_path / "tcgdex.json"
+    tcgdex_src.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "swsh3-136",
+                    "localId": "136",
+                    "name": "Furret",
+                    "category": "Pokemon",
+                    "image": "https://assets.tcgdex.net/en/swsh/swsh3/136",
+                },
+                {
+                    "id": "sv01-001",
+                    "localId": "001",
+                    "name": "Sprigatito",
+                    "category": "Pokemon",
+                    "image": "https://assets.tcgdex.net/fr/sv/sv01/001/high.webp",
+                },
+                {
+                    "id": "bad-001",
+                    "name": "Traversal",
+                    "image": "https://assets.tcgdex.net/en/swsh/../secret",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    tcgdex_out = tmp_path / "tcgdex-catalog.json"
+    rep_t = import_catalog(tcgdex_src, tcgdex_out, ImportOptions(game="pokemon"))
+    assert rep_t.written == str(tcgdex_out)
+    cat_t = load_catalog(tcgdex_out)
+    assert cat_t.card("swsh3-136").external_ids == {
+        "tcgdexId": "swsh3-136",
+        "tcgdexPath": "swsh/swsh3/136",
+    }
+    assert cat_t.card("sv01-001").external_ids == {
+        "tcgdexId": "sv01-001",
+        "tcgdexPath": "sv/sv01/001",
+    }
+    assert cat_t.card("bad-001").external_ids == {}
+
+    # 2. Lorcast {"results": [...]} object must NOT be misidentified as Scryfall.
+    lorcast_src = tmp_path / "lorcast.json"
+    lorcast_src.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "id": "crd_1111222233334444",
+                        "name": "Mickey Mouse",
+                        "tcgplayer_id": 555666,
+                        "image_uris": {
+                            "digital": {
+                                "normal": "https://cards.lorcast.io/card/digital/normal/crd_1111222233334444.avif",
+                            }
+                        },
+                    },
+                    {
+                        "id": "crd_9999888877776666",
+                        "name": "Donald Duck",
+                        "tcgplayer_id": "",
+                        "image_uris": {
+                            "digital": {
+                                "normal": "https://cards.lorcast.io/card/digital/normal/crd_9999888877776666.avif",
+                            }
+                        },
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    lorcast_out = tmp_path / "lorcast-catalog.json"
+    rep_l = import_catalog(lorcast_src, lorcast_out, ImportOptions(game="lorcana"))
+    assert rep_l.written == str(lorcast_out)
+    cat_l = load_catalog(lorcast_out)
+    mickey = cat_l.card("crd_1111222233334444")
+    assert mickey.art == "https://cards.lorcast.io/card/digital/normal/crd_1111222233334444.avif"
+    assert mickey.external_ids == {
+        "lorcastId": "crd_1111222233334444",
+        "tcgplayerId": "555666",
+    }
+    donald = cat_l.card("crd_9999888877776666")
+    assert donald.external_ids == {"lorcastId": "crd_9999888877776666"}
+
+    # 3. CSV headers tcgdex_id, tcgdex_path, lorcast_id.
+    csv_src = tmp_path / "ext_providers.csv"
+    csv_src.write_text(
+        "id,name,tcgdex_id,tcgdex_path,lorcast_id\n"
+        "C-1,Pikachu,base1-58,base/base1/58,\n"
+        "C-2,Stitch,,,crd_stitch01\n",
+        encoding="utf-8",
+    )
+    csv_out = tmp_path / "ext-providers-catalog.json"
+    rep_c = import_catalog(csv_src, csv_out, ImportOptions(game="mixed"))
+    assert rep_c.written == str(csv_out)
+    cat_c = load_catalog(csv_out)
+    assert cat_c.card("C-1").external_ids == {"tcgdexId": "base1-58", "tcgdexPath": "base/base1/58"}
+    assert cat_c.card("C-2").external_ids == {"lorcastId": "crd_stitch01"}
+

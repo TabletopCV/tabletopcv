@@ -52,6 +52,11 @@ PACK_MIN_MATCHER_LENGTH = 4
 PACK_MAX_MATCHER_LENGTH = 80
 PACK_MAX_URL_LENGTH = 2048
 PACK_MAX_HOMEPAGE_LENGTH = 512
+PACK_MIN_ART_TEMPLATE_LENGTH = 10
+PACK_MAX_ART_TEMPLATE_LENGTH = 512
+PACK_MAX_ART_ATTRIBUTION_LENGTH = 80
+PACK_MAX_ART_ATTRIBUTION_URL_LENGTH = 512
+PACK_MAX_ART_SLICE_END = 8
 
 PackErrorCode = Literal[
     "UNKNOWN_SCHEMA_VERSION",
@@ -90,6 +95,12 @@ _REGEX_WRAPPER_RE = re.compile(r"^/.+/[gimsuyd]*$")
 _CONTROL_OR_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
 _HTML_ANGLE_RE = re.compile(r"[<>]")
 _INT_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[0-9]+)$")
+_WHITESPACE_RE = re.compile(r"\s")
+_ART_RESERVED_EXT_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+_ART_EXT_PLAIN_RE = re.compile(r"^ext\.([a-zA-Z][a-zA-Z0-9_]{0,39})$")
+_ART_EXT_SLICE_RE = re.compile(r"^ext\.([a-zA-Z][a-zA-Z0-9_]{0,39}):(0|[1-9][0-9]*):(0|[1-9][0-9]*)$")
+_ART_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ART_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,5}$")
 
 RESERVED_PACK_IDS = frozenset({
     "tabletopcv",
@@ -143,7 +154,8 @@ _BANK_KEYS = frozenset({
     "acceptDelta",
     "rotationRetry",
 })
-_ART_KEYS = frozenset({"mode"})
+_ART_KEYS_MINIMAL = frozenset({"mode"})
+_ART_KEYS_TEMPLATE = frozenset({"mode", "urlTemplate", "attribution", "attributionUrl"})
 _MATCHER_KEYS = frozenset({"twitchCategories", "youtubeTitlePatterns"})
 
 
@@ -326,6 +338,218 @@ def validate_pack_local_path(value: Any, *, path: str, forbid_onnx: bool = True)
     if forbid_onnx and lower.endswith(".onnx"):
         return PackIssue("FORBIDDEN_ONNX_ASSET", path, "Mode A packs may not reference .onnx model files")
     return None
+
+
+def _normalized_https_origin(url: str) -> str | None:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None or port == 443:
+        return f"https://{host}"
+    return f"https://{host}:{port}"
+
+
+_ArtTemplatePart = tuple[Literal["lit", "cardId", "ext"], Any]
+
+
+def _parse_art_template_parts(url_template: str, *, path: str) -> tuple[list[_ArtTemplatePart] | None, PackIssue | None]:
+    parts: list[_ArtTemplatePart] = []
+    pos = 0
+    placeholder_count = 0
+    while pos < len(url_template):
+        nxt_open = url_template.find("{", pos)
+        nxt_close = url_template.find("}", pos)
+        if nxt_close >= 0 and (nxt_open < 0 or nxt_close < nxt_open):
+            return None, PackIssue("INVALID_SCHEMA", path, "urlTemplate contains unmatched '}'")
+        if nxt_open < 0:
+            parts.append(("lit", url_template[pos:]))
+            break
+        if nxt_open > pos:
+            parts.append(("lit", url_template[pos:nxt_open]))
+        end_brace = url_template.find("}", nxt_open + 1)
+        if end_brace < 0:
+            return None, PackIssue("INVALID_SCHEMA", path, "urlTemplate contains unmatched '{'")
+        token = url_template[nxt_open + 1 : end_brace]
+        if "{" in token:
+            return None, PackIssue("INVALID_SCHEMA", path, "urlTemplate contains nested '{'")
+        if token == "cardId":
+            parts.append(("cardId", None))
+            placeholder_count += 1
+        else:
+            m_plain = _ART_EXT_PLAIN_RE.match(token)
+            m_slice = _ART_EXT_SLICE_RE.match(token) if m_plain is None else None
+            if m_plain is not None:
+                key = m_plain.group(1)
+                if key in _ART_RESERVED_EXT_KEYS:
+                    return None, PackIssue("INVALID_SCHEMA", path, f"urlTemplate placeholder key {key!r} is forbidden")
+                parts.append(("ext", (key, None, None)))
+                placeholder_count += 1
+            elif m_slice is not None:
+                key = m_slice.group(1)
+                if key in _ART_RESERVED_EXT_KEYS:
+                    return None, PackIssue("INVALID_SCHEMA", path, f"urlTemplate placeholder key {key!r} is forbidden")
+                start = int(m_slice.group(2))
+                end = int(m_slice.group(3))
+                if not (0 <= start < end <= PACK_MAX_ART_SLICE_END):
+                    return None, PackIssue(
+                        "INVALID_SCHEMA",
+                        path,
+                        f"urlTemplate slice {start}:{end} must satisfy 0 <= start < end <= {PACK_MAX_ART_SLICE_END}",
+                    )
+                parts.append(("ext", (key, start, end)))
+                placeholder_count += 1
+            else:
+                return None, PackIssue("INVALID_SCHEMA", path, f"urlTemplate contains unsupported placeholder {{{token}}}")
+        pos = end_brace + 1
+    if placeholder_count == 0:
+        return None, PackIssue("INVALID_SCHEMA", path, "urlTemplate must contain at least one placeholder")
+    return parts, None
+
+
+def _validate_art_template_with_parts(
+    url_template: Any,
+    *,
+    path: str = "art.urlTemplate",
+) -> tuple[list[_ArtTemplatePart] | None, str | None, PackIssue | None]:
+    if not isinstance(url_template, str) or not url_template:
+        return None, None, PackIssue("INVALID_SCHEMA", path, "must be a non-empty string")
+    if _CONTROL_OR_BIDI_RE.search(url_template) or _HTML_ANGLE_RE.search(url_template):
+        return None, None, PackIssue("XSS_MARKUP", path, "urlTemplate contains forbidden control or HTML characters")
+    if _DANGEROUS_SCHEME_RE.match(url_template):
+        return None, None, PackIssue("XSS_MARKUP", path, "forbidden script/data URI scheme")
+    if "\\" in url_template or _WHITESPACE_RE.search(url_template):
+        return None, None, PackIssue("UNSAFE_URL", path, "urlTemplate contains whitespace or backslashes")
+    if len(url_template) < PACK_MIN_ART_TEMPLATE_LENGTH or len(url_template) > PACK_MAX_ART_TEMPLATE_LENGTH:
+        return (
+            None,
+            None,
+            PackIssue(
+                "INVALID_SCHEMA",
+                path,
+                f"urlTemplate length must be between {PACK_MIN_ART_TEMPLATE_LENGTH} and {PACK_MAX_ART_TEMPLATE_LENGTH}",
+            ),
+        )
+    if "?" in url_template or "#" in url_template:
+        return None, None, PackIssue("UNSAFE_URL", path, "urlTemplate must not contain query or fragment components")
+    scheme_end = url_template.find("://")
+    if scheme_end < 0:
+        return None, None, PackIssue("UNSAFE_URL", path, "urlTemplate must use https://")
+    raw_scheme = url_template[:scheme_end]
+    if "{" in raw_scheme or "}" in raw_scheme:
+        return None, None, PackIssue("UNSAFE_URL", path, "placeholders are only allowed in the URL path")
+    if raw_scheme.lower() != "https":
+        return None, None, PackIssue("UNSAFE_URL", path, f"urlTemplate must use https: (got {raw_scheme!r})")
+    after_scheme = url_template[scheme_end + 3 :]
+    slash = after_scheme.find("/")
+    if slash < 0:
+        return None, None, PackIssue("UNSAFE_URL", path, "urlTemplate must include a URL path with placeholders")
+    raw_authority = after_scheme[:slash]
+    if "{" in raw_authority or "}" in raw_authority:
+        return None, None, PackIssue("UNSAFE_URL", path, "placeholders are only allowed in the URL path")
+    parts, part_err = _parse_art_template_parts(url_template, path=path)
+    if part_err is not None or parts is None:
+        return None, None, part_err
+    substituted = "".join(val if kind == "lit" else "a" for kind, val in parts)
+    url_err = validate_pack_https_url(
+        substituted,
+        path=path,
+        max_length=PACK_MAX_ART_TEMPLATE_LENGTH,
+        forbid_onnx=True,
+    )
+    if url_err is not None:
+        return None, None, url_err
+    parsed = urlsplit(substituted)
+    if parsed.query or parsed.fragment or "{" in parsed.netloc or "}" in parsed.netloc or "{" in parsed.scheme or "}" in parsed.scheme:
+        return None, None, PackIssue("UNSAFE_URL", path, "placeholders are only allowed in the URL path")
+    origin = _normalized_https_origin(substituted)
+    if origin is None:
+        return None, None, PackIssue("UNSAFE_URL", path, "malformed urlTemplate origin")
+    return parts, origin, None
+
+
+def validate_pack_art_template(url_template: Any, *, path: str = "art.urlTemplate") -> PackIssue | None:
+    """Validate an ``art.urlTemplate`` string for path-only placeholders, public HTTPS, and safety rules."""
+    _parts, _origin, issue = _validate_art_template_with_parts(url_template, path=path)
+    return issue
+
+
+def _is_safe_art_segment(value: Any) -> bool:
+    return isinstance(value, str) and bool(_ART_SEGMENT_RE.match(value)) and value not in (".", "..")
+
+
+def _is_safe_art_path(value: Any) -> bool:
+    if not isinstance(value, str) or not _ART_PATH_RE.match(value):
+        return False
+    return all(seg not in (".", "..") for seg in value.split("/"))
+
+
+def resolve_pack_card_art_url(
+    art: Mapping[str, Any] | None,
+    card_id: str,
+    external_ids: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a card's external art HTTPS URL from ``art.mode == "template"``, or return ``None``."""
+    if not isinstance(art, Mapping) or art.get("mode") != "template":
+        return None
+    parts, template_origin, issue = _validate_art_template_with_parts(art.get("urlTemplate"))
+    if issue is not None or parts is None or template_origin is None:
+        return None
+    chunks: list[str] = []
+    for kind, payload in parts:
+        if kind == "lit":
+            chunks.append(payload)
+        elif kind == "cardId":
+            if not _is_safe_art_segment(card_id):
+                return None
+            chunks.append(card_id)
+        else:
+            key, start, end = payload
+            if key in _ART_RESERVED_EXT_KEYS or not isinstance(external_ids, Mapping) or key not in external_ids:
+                return None
+            raw_val = external_ids[key]
+            if not isinstance(raw_val, str) or not raw_val:
+                return None
+            if start is not None and end is not None:
+                if len(raw_val) < end:
+                    return None
+                if key.endswith("Path"):
+                    if not _is_safe_art_path(raw_val):
+                        return None
+                elif not _is_safe_art_segment(raw_val):
+                    return None
+                sliced = raw_val[start:end]
+                if not _is_safe_art_segment(sliced):
+                    return None
+                chunks.append(sliced)
+            elif key.endswith("Path"):
+                if not _is_safe_art_path(raw_val):
+                    return None
+                chunks.append(raw_val)
+            else:
+                if not _is_safe_art_segment(raw_val):
+                    return None
+                chunks.append(raw_val)
+    resolved = "".join(chunks)
+    if validate_pack_https_url(resolved, path="art.urlTemplate", max_length=PACK_MAX_URL_LENGTH, forbid_onnx=True) is not None:
+        return None
+    parsed = urlsplit(resolved)
+    if parsed.query or parsed.fragment:
+        return None
+    if _normalized_https_origin(resolved) != template_origin:
+        return None
+    if _raw_url_has_path_traversal(resolved):
+        return None
+    return resolved
 
 
 def _check_safe_text(value: Any, *, path: str, min_len: int, max_len: int) -> PackIssue | None:
@@ -616,24 +840,61 @@ def validate_pack_manifest(
             PackIssue("MIXED_URL_PATH", "manifest", f"expected {expected_mode} pack references, got {pack_mode}")
         )
 
-    # 8. Art block (namesOnly only in v1 unless explicit opt-in flag).
+    # 8. Art block ("namesOnly" default, attributed HTTPS "template", or optional "optIn").
     art = raw.get("art")
     if not isinstance(art, Mapping):
         issues.append(PackIssue("INVALID_SCHEMA", "art", "must be an object"))
     else:
-        _check_unknown_keys(art, _ART_KEYS, "art", issues)
         art_mode = art.get("mode")
         if not isinstance(art_mode, str):
+            _check_unknown_keys(art, _ART_KEYS_MINIMAL, "art", issues)
             issues.append(PackIssue("INVALID_SCHEMA", "art.mode", "must be a string"))
-        elif art_mode != "namesOnly":
-            if not (allow_opt_in_art and art_mode == "optIn"):
+        elif art_mode == "namesOnly":
+            _check_unknown_keys(art, _ART_KEYS_MINIMAL, "art", issues)
+        elif art_mode == "optIn":
+            _check_unknown_keys(art, _ART_KEYS_MINIMAL, "art", issues)
+            if not allow_opt_in_art:
                 issues.append(
                     PackIssue(
                         "UNSUPPORTED_ART_MODE",
                         "art.mode",
-                        f'art.mode {art_mode!r} is not allowed in v1 (expected "namesOnly")',
+                        f'art.mode {art_mode!r} is not allowed in v1 (expected "namesOnly" or "template")',
                     )
                 )
+        elif art_mode == "template":
+            _check_unknown_keys(art, _ART_KEYS_TEMPLATE, "art", issues)
+            tpl_err = validate_pack_art_template(art.get("urlTemplate"), path="art.urlTemplate")
+            if tpl_err is not None:
+                issues.append(tpl_err)
+            if "attribution" not in art:
+                issues.append(PackIssue("INVALID_SCHEMA", "art.attribution", 'missing required field "attribution"'))
+            else:
+                attr_err = _check_safe_text(
+                    art["attribution"],
+                    path="art.attribution",
+                    min_len=1,
+                    max_len=PACK_MAX_ART_ATTRIBUTION_LENGTH,
+                )
+                if attr_err is not None:
+                    issues.append(attr_err)
+            if "attributionUrl" in art and art["attributionUrl"] is not None:
+                attr_url_err = validate_pack_https_url(
+                    art["attributionUrl"],
+                    path="art.attributionUrl",
+                    max_length=PACK_MAX_ART_ATTRIBUTION_URL_LENGTH,
+                    forbid_onnx=False,
+                )
+                if attr_url_err is not None:
+                    issues.append(attr_url_err)
+        else:
+            _check_unknown_keys(art, _ART_KEYS_MINIMAL, "art", issues)
+            issues.append(
+                PackIssue(
+                    "UNSUPPORTED_ART_MODE",
+                    "art.mode",
+                    f'art.mode {art_mode!r} is not allowed in v1 (expected "namesOnly" or "template")',
+                )
+            )
 
     # 9. Stream matchers (<= 10 total, min length >= 4, NFKC + casefold plain substring only, no priority).
     matchers = raw.get("streamMatchers")
@@ -740,24 +1001,31 @@ def select_pack_bank(manifest: Mapping[str, Any], model_profile: str) -> dict[st
     )
 
 
-def pack_origins(manifest: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return every distinct ``https://host[:port]`` asset origin referenced by a Pack v1 manifest.
+def pack_art_origin(manifest: Mapping[str, Any]) -> str | None:
+    """Return the normalized HTTPS origin for ``art.urlTemplate`` when ``art.mode == "template"``, else ``None``."""
+    art = manifest.get("art")
+    if not isinstance(art, Mapping) or art.get("mode") != "template":
+        return None
+    _parts, origin, issue = _validate_art_template_with_parts(art.get("urlTemplate"))
+    if issue is not None:
+        return None
+    return origin
 
-    Does not include ``homepage`` (which is informational, never fetched). Local folder packs return ``()``.
+
+def pack_origins(manifest: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return every distinct sorted ``https://host[:port]`` origin referenced by a Pack v1 manifest.
+
+    Includes ``art.urlTemplate`` when ``art.mode == "template"`` so Consent Cards and CSP disclose
+    external art hosts up front. Excludes informational ``homepage`` and ``art.attributionUrl``.
     """
-    origins: list[str] = []
     seen: set[str] = set()
 
     def _add(url: Any) -> None:
         if not isinstance(url, str) or not url:
             return
-        parsed = urlsplit(url)
-        if parsed.scheme.lower() != "https" or not parsed.netloc:
-            return
-        origin = f"https://{parsed.netloc.lower()}"
-        if origin not in seen:
+        origin = _normalized_https_origin(url)
+        if origin is not None:
             seen.add(origin)
-            origins.append(origin)
 
     catalog = manifest.get("catalog")
     if isinstance(catalog, Mapping):
@@ -766,7 +1034,10 @@ def pack_origins(manifest: Mapping[str, Any]) -> tuple[str, ...]:
         if isinstance(bank, Mapping):
             _add(bank.get("url"))
             _add(bank.get("spatialUrl"))
-    return tuple(origins)
+    art_origin = pack_art_origin(manifest)
+    if art_origin is not None:
+        seen.add(art_origin)
+    return tuple(sorted(seen))
 
 
 def match_stream_title(
