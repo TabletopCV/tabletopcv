@@ -18,6 +18,7 @@ each command has its own `--help`.
 | `tabletopcv check-bank-art` | With no bank, look at the image of every card of a catalog and list the cards whose image is missing or needs a look. With `--bank`, report which rows of the bank were embedded from the images now in your folder, and which were not. Either way it lists the images that deserve a second look: not a picture, a placeholder, or one file under different cards. |
 | `tabletopcv build-bank` | Build the bank and its identity groups from card images, or extend an existing bank (`--base`): rows whose image changed are embedded again in place, new cards are added. Supports `--contract` (`full128`, `dinov2_224`) and `--dedupe-canonical` (`--dedupe-sim`) to merge identical-artwork reprints sharing an identity. |
 | `tabletopcv infer` | Detect and name the cards in images or video, with the models from a release document (`--release`) or from separate files. Can also write annotated frames, crops, a contact sheet, a pre-fill file for the labeling tool, Vision Debug Inspector traces (`--inspect-out`), or opt-in Layer-2 tabletop tracks (`--board-graph`, `--bidirectional`, `--board-decklist`, `--board-zone-priors`). The pre-fill file is written under a temporary name and put in place only when the run finishes, so a failed run leaves none (an earlier one stays). A video that stops reading well short of the frame count and duration it reports prints one note on standard error and still processes the frames it read (a damaged file does this, and so does a healthy one cut without re-encoding or with audio longer than its video). |
+| `tabletopcv events` | Extract deterministic canonical `TableEventV2` JSONL events from a video file using `BoardGraph` and `TableStateV2`. [Below](#tabletopcv-events). |
 | `tabletopcv build-release` | Pin models (2-class AABB or 4-corner `13 + C` quad detectors), bank, identity groups, catalog and settings in one release document. |
 | `tabletopcv verify-release` | Check a release document and every file it pins. |
 | `tabletopcv convert-release` | Write a release with smaller files and the same values: the bank as `bank.bin`, the catalog as compact JSON, and optional weight compression (`--weights fp16w` or `--weights int8w`, WebGPU/WASM-safe per-channel int8 weight compression). The new release has a new id. [Below](#cardvision-convert-release). |
@@ -292,6 +293,34 @@ Builds and validates portable **Game Pack v1** bundles (`tabletopcv-pack.json`,
   `bank <= 50 MiB`, `spatial <= 40 MiB`), SHA-256 hashes, binary headers, and zero `.onnx`
   assets. Supports `--model-profile`, `--expected-pack-id`, `--allow-opt-in-art`,
   `--manifest-only`, `--no-cors-check`, and `--json`.
+
+## `tabletopcv events`
+
+```bash
+tabletopcv events "$GAME/video.mp4" \
+    --weights "$WEIGHTS" \
+    --pack "$WORK/my-game-pack" \
+    --layout 2p_lr \
+    --table-roi 0.14,0.02,0.72,0.96 \
+    --fps 2.0 \
+    --out "$WORK/events.jsonl" \
+    --summary "$WORK/summary.json"
+```
+
+Reads a video with OpenCV at `--fps` cadence (`0.25..10.0`, default `2.0`), runs the loaded
+`--pack` (with `--weights DIR`) or `--release` pipeline, steps `BoardGraph` and `TableStateV2`
+on media-clock timestamps, and writes byte-deterministic canonical sorted-key `TableEventV2` JSONL
+to `--out FILE` (or stdout when omitted).
+
+- `--layout`: `2p_lr`, `2p_tb`, `solo`, or `unset` (default `unset`).
+- `--table-roi X,Y,W,H`: optional normalized coordinates in `[0, 1]` excluding cards outside the
+  playmat (same `X,Y,W,H` convention as `infer --exclude-rect` and `bridge`).
+- `--exclude-rect X,Y,W,H`: repeatable normalized exclusion box (e.g. facecam or HUD).
+- `--decklist FILE` and `--allowlist-boost FLOAT`: optional soft decklist prior (`0.0..0.5`).
+- `--include-backs`: track face-down backs in `BoardGraph` so face-to-back flips close instances.
+- `--summary FILE` (or `-` for stderr): JSON summary containing `video`, `frames`, `events`,
+  `uniqueCards`, `layout`, `tableRoi`, `excludeRects`, `layoutSuggestion`, and `suspectOverlays`.
+- `--max-frames N`: optional positive cap on sampled frames.
 
 ## `cardvision convert-release`
 

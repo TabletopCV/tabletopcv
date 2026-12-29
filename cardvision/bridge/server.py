@@ -58,6 +58,22 @@ def _format_sse(event_kind: str, seq: int, payload: Mapping[str, Any]) -> bytes:
     return f"event: {event_kind}\nid: {seq}\ndata: {data}\n\n".encode("utf-8")
 
 
+def _parse_last_event_id(headers: Mapping[str, Any]) -> int | None:
+    """Parse an SSE ``Last-Event-ID`` header as a non-negative integer, else ``None``."""
+    get_all = getattr(headers, "get_all", None)
+    values = (get_all("Last-Event-ID") or []) if callable(get_all) else (
+        [headers["Last-Event-ID"]]
+        if "Last-Event-ID" in headers
+        else ([headers["last-event-id"]] if "last-event-id" in headers else [])
+    )
+    if len(values) != 1:
+        return None
+    raw = str(values[0]).strip()
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    return int(raw)
+
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -281,10 +297,18 @@ class BridgeApp:
             if path == "/events":
                 raise _ApiError(405, "METHOD_NOT_ALLOWED", "use GET /events")
 
+            if path == "/v2/events":
+                raise _ApiError(405, "METHOD_NOT_ALLOWED", "use GET /v2/events")
+
             if path == "/v1/state":
                 if method_upper != "GET":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use GET /v1/state")
                 return _json_response(200, self.state.snapshot_event().to_json(), headers=api_headers)
+
+            if path == "/v2/state":
+                if method_upper != "GET":
+                    raise _ApiError(405, "METHOD_NOT_ALLOWED", "use GET /v2/state")
+                return _json_response(200, self.state.v2_snapshot_event(), headers=api_headers)
 
             if path == "/v1/frame":
                 if method_upper != "POST":
@@ -324,10 +348,21 @@ class BridgeApp:
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use POST /v1/operator/suppress")
                 _same_origin_check(headers)
                 doc = self._parse_json_object(body)
-                if "cardId" not in doc or "suppressed" not in doc:
-                    raise _ApiError(400, "INVALID_REQUEST", "cardId and suppressed are required")
+                if "suppressed" not in doc:
+                    raise _ApiError(400, "INVALID_REQUEST", "suppressed is required")
                 try:
-                    snap_ev = self.state.set_suppressed(doc["cardId"], doc["suppressed"])
+                    if doc.get("instanceId") is not None:
+                        snap_ev = self.state.set_instance_suppressed(doc["instanceId"], doc["suppressed"])
+                    elif doc.get("trackId") is not None:
+                        snap_ev = self.state.set_track_suppressed(doc["trackId"], doc["suppressed"])
+                    elif "cardId" in doc:
+                        snap_ev = self.state.set_suppressed(doc["cardId"], doc["suppressed"])
+                    else:
+                        raise _ApiError(
+                            400,
+                            "INVALID_REQUEST",
+                            "one of cardId, instanceId, or trackId and suppressed are required",
+                        )
                 except ValueError as exc:
                     raise _ApiError(400, "INVALID_REQUEST", str(exc)) from None
                 return _json_response(200, snap_ev.to_json(), headers=api_headers)
@@ -498,8 +533,63 @@ def create_bridge_server(
             finally:
                 state.unsubscribe(sub_queue)
 
+        def _stream_sse_v2(self) -> None:
+            self.close_connection = True
+            host_err = _check_host_header(
+                self.headers,
+                enforce_loopback=app.enforce_loopback_host,
+                expected_port=app.expected_port,
+            )
+            if host_err is not None:
+                self._send(_error_response(host_err.status, host_err.code, host_err.message, headers=app._api_headers()))
+                return
+            last_event_id = _parse_last_event_id(self.headers)
+            try:
+                sub_queue, initial_events = state.subscribe_v2(last_event_id=last_event_id)
+            except RuntimeError as exc:
+                self._send(_error_response(503, "TOO_MANY_SUBSCRIBERS", str(exc), headers=app._api_headers()))
+                return
+
+            stop_event: threading.Event = self.server.stop_event  # type: ignore[attr-defined]
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+
+                for ev_seq, ev_kind, ev_doc in initial_events:
+                    self.wfile.write(_format_sse(ev_kind, ev_seq, ev_doc))
+                self.wfile.flush()
+
+                waited_idle = 0.0
+                while not stop_event.is_set():
+                    try:
+                        item = sub_queue.get(timeout=_SSE_WAIT_SEC)
+                        waited_idle = 0.0
+                    except queue.Empty:
+                        waited_idle += _SSE_WAIT_SEC
+                        if waited_idle >= _SSE_KEEPALIVE_SEC:
+                            waited_idle = 0.0
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                        continue
+
+                    if item is None:
+                        break
+                    ev_seq, ev_kind, ev_doc = item
+                    self.wfile.write(_format_sse(ev_kind, ev_seq, ev_doc))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+            finally:
+                state.unsubscribe_v2(sub_queue)
+
         def _handle(self, method: str) -> None:
-            if method == "GET" and urlsplit(self.path).path == "/events":
+            req_path = urlsplit(self.path).path
+            if method == "GET" and req_path in ("/events", "/v2/events"):
                 framing_err = _check_request_framing(self)
                 if framing_err is not None:
                     self._send(
@@ -511,7 +601,10 @@ def create_bridge_server(
                         )
                     )
                     return
-                self._stream_sse()
+                if req_path == "/v2/events":
+                    self._stream_sse_v2()
+                else:
+                    self._stream_sse()
                 return
 
             max_bytes = app.max_body_bytes(method)

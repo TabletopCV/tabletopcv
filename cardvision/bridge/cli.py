@@ -20,6 +20,7 @@ from cardvision.bridge.state import (
     clamp_fps,
     parse_decklist_file,
 )
+from cardvision.infer.events_cli import LAYOUT_CHOICES, parse_xywh_rect
 from cardvision.infer.frames import VideoSupportMissing
 from cardvision.pack.build import PACK_MANIFEST_NAME
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
@@ -93,6 +94,25 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=f"soft cosine boost applied to decklist prior cards (default {DEFAULT_ALLOWLIST_BOOST})",
     )
     parser.add_argument(
+        "--layout",
+        choices=LAYOUT_CHOICES,
+        default="2p_tb",
+        help="physical seat layout preset (default 2p_tb)",
+    )
+    parser.add_argument(
+        "--table-roi",
+        default=None,
+        metavar="X,Y,W,H",
+        help="optional normalized table ROI box in 0..1 X,Y,W,H coordinates (excludes cards outside the ROI)",
+    )
+    parser.add_argument(
+        "--exclude-rect",
+        action="append",
+        default=None,
+        metavar="X,Y,W,H",
+        help="repeatable normalized exclusion box in 0..1 X,Y,W,H coordinates (e.g. facecam or HUD overlay)",
+    )
+    parser.add_argument(
         "--host",
         default=DEFAULT_HOST,
         metavar="HOST",
@@ -150,6 +170,20 @@ def run(args: argparse.Namespace) -> int:
         return 1
 
     try:
+        table_roi = (
+            parse_xywh_rect(args.table_roi, field_name="--table-roi")
+            if args.table_roi is not None
+            else None
+        )
+        exclude_rects = tuple(
+            parse_xywh_rect(item, field_name="--exclude-rect")
+            for item in (args.exclude_rect or ())
+        )
+    except ValueError as exc:
+        print(f"tabletopcv bridge: {exc}", file=sys.stderr)
+        return 1
+
+    try:
         registry = load_registry(
             packs=(args.pack,) if args.pack else (),
             releases=(args.release,) if args.release else (),
@@ -178,8 +212,14 @@ def run(args: argparse.Namespace) -> int:
     state = BridgeState(
         slot,
         art_cfg=art_cfg,
-        config=BridgeConfig(fps=fps, allowlist_boost=float(args.allowlist_boost)),
+        config=BridgeConfig(
+            fps=fps,
+            allowlist_boost=float(args.allowlist_boost),
+            layout=args.layout,
+            table_roi=table_roi,
+        ),
         deck_prior=deck_prior,
+        exclude_rects=exclude_rects,
     )
 
     try:
@@ -214,6 +254,7 @@ def run(args: argparse.Namespace) -> int:
     print(f"Producer Desk:  http://{bound_host}:{bound_port}/desk", flush=True)
     print(f"OBS Overlay:    http://{bound_host}:{bound_port}/overlay", flush=True)
     print(f"SSE Stream:     http://{bound_host}:{bound_port}/events", flush=True)
+    print(f"V2 SSE Stream:  http://{bound_host}:{bound_port}/v2/events", flush=True)
     if args.host.strip().lower() not in _LOOPBACK_HOSTS:
         if args.enforce_loopback_host:
             print(
