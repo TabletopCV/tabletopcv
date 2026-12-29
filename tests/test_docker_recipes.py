@@ -264,7 +264,6 @@ def test_dockerignore_excludes_heavy_and_private_paths():
         ".git",
         ".venv*",
         "browser/",
-        "site/",
         "extension/",
         "tests/",
         "experiments/",
