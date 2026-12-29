@@ -70,7 +70,7 @@ export function cspForPath(pathname: string): string {
       "default-src 'none'",
       "script-src 'self' 'wasm-unsafe-eval'",
       "worker-src 'self' blob:",
-      "connect-src 'self' https://huggingface.co/ https://*.hf.co https://api.scryfall.com https://api.tcgdex.net https://api.lorcast.com",
+      "connect-src 'self' https://huggingface.co/ https://*.hf.co https://api.scryfall.com",
       "img-src 'self' blob: data: https://assets.riftsight.gg https://cards.scryfall.io https://assets.tcgdex.net https://cards.lorcast.io",
       "media-src 'self' blob:",
       "style-src 'self'",
@@ -222,12 +222,16 @@ export async function handleRequest(
   const url = new URL(request.url);
 
   // 1. Canonical 301 redirect from www.tabletop.cv / tabletopcv.com / www.tabletopcv.com
+  //    (collapsing legacy /demo* paths into a single hop to https://tabletop.cv/studio/).
   const target = redirectTarget(url);
   if (target !== null) {
+    const targetUrl = new URL(target);
+    const collapsedDemo = demoRedirectTarget(targetUrl);
+    const location = collapsedDemo ? `https://${CANONICAL_HOST}${collapsedDemo}` : target;
     return new Response(null, {
       status: 301,
       headers: {
-        Location: target,
+        Location: location,
         "Cache-Control": "public, max-age=3600",
         "X-Content-Type-Options": "nosniff",
       },

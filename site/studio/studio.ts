@@ -112,6 +112,12 @@ const ALLOWED_ART_HOSTS: ReadonlySet<string> = new Set([
   "assets.tcgdex.net",
   "cards.lorcast.io",
 ]);
+const ALLOWED_ART_KEYS: ReadonlySet<string> = new Set([
+  "mode",
+  "urlTemplate",
+  "attribution",
+  "attributionUrl",
+]);
 
 interface ArtTemplateConfig {
   mode: "template";
@@ -224,7 +230,6 @@ const analyzeMediaWrap = byId<HTMLDivElement>("analyze-media-wrap");
 const analyzeImg = byId<HTMLImageElement>("analyze-img");
 const analyzeVideo = byId<HTMLVideoElement>("analyze-video");
 const analyzeCanvas = byId<HTMLCanvasElement>("analyze-canvas");
-const stageSampleBadge = byId<HTMLSpanElement>("stage-sample-badge");
 const hoverPill = byId<HTMLDivElement>("analyze-hover-pill");
 const hoverPillArtWrap = byId<HTMLDivElement>("hover-pill-art-wrap");
 const hoverPillArt = byId<HTMLImageElement>("hover-pill-art");
@@ -276,8 +281,6 @@ const scryfallFileInput = byId<HTMLInputElement>("scryfall-file-input");
 const scryfallSetInput = byId<HTMLInputElement>("scryfall-set-input");
 const btnFetchScryfall = byId<HTMLButtonElement>("btn-fetch-scryfall");
 const mappingStatus = byId<HTMLParagraphElement>("mapping-status");
-const packArtPreset = byId<HTMLSelectElement>("pack-art-preset");
-const packArtPresetNote = byId<HTMLParagraphElement>("pack-art-preset-note");
 const queuedCount = byId<HTMLSpanElement>("queued-count");
 const queuedEmpty = byId<HTMLParagraphElement>("queued-empty");
 const queuedList = byId<HTMLUListElement>("queued-list");
@@ -320,6 +323,11 @@ let activeSampleGames = new Map<RemoteGameKey, SampleGameEntry>();
 let activeSampleKey: RemoteGameKey | null = null;
 let seekHighlight: { box: { x: number; y: number; width: number; height: number }; cardId: string; name: string | null; tSec: number } | null = null;
 let lastHandPolys: ReadonlyArray<readonly Point[]> = [];
+let replayTab: "timeline" | "decklist" = "timeline";
+let lastTimelineSignature = "";
+let lastTimelineTotal = 0;
+let lastDecklistUnique = 0;
+const lastStateByCardId = new Map<string, { state: "lock" | "rot" | "hold"; tiltDeg: number }>();
 
 // Media state.
 let mediaMode: "none" | "sample" | "image" | "video" | "webcam" = "none";
@@ -436,6 +444,9 @@ function safeHttpsUrl(raw: unknown, maxLen = 512): string | null {
 function validateArtTemplate(raw: unknown): ArtTemplateConfig | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_ART_KEYS.has(key)) return null;
+  }
   if (obj.mode !== "template" || typeof obj.urlTemplate !== "string") return null;
   const tmpl = obj.urlTemplate.trim();
   if (!tmpl || tmpl.length > 2048 || /[\x00-\x1f\x7f<>\\]/.test(tmpl)) return null;
@@ -449,16 +460,23 @@ function validateArtTemplate(raw: unknown): ArtTemplateConfig | null {
   }
   if (parsedProbe.protocol !== "https:" || parsedProbe.username || parsedProbe.password) return null;
   if (!ALLOWED_ART_HOSTS.has(parsedProbe.hostname.toLowerCase())) return null;
-  const attribution =
-    typeof obj.attribution === "string" && obj.attribution.trim()
-      ? obj.attribution.replace(/[\x00-\x1f\x7f<>]/g, "").trim().slice(0, 80)
-      : null;
-  const attributionUrl = safeHttpsUrl(obj.attributionUrl, 512);
+  let attribution: string | null = null;
+  if (obj.attribution !== undefined) {
+    if (typeof obj.attribution !== "string") return null;
+    const cleaned = obj.attribution.replace(/[\x00-\x1f\x7f<>]/g, "").trim();
+    if (cleaned.length > 80) return null;
+    attribution = cleaned || null;
+  }
+  let attributionUrl: string | null = null;
+  if (obj.attributionUrl !== undefined && obj.attributionUrl !== null) {
+    attributionUrl = safeHttpsUrl(obj.attributionUrl, 512);
+    if (!attributionUrl) return null;
+  }
   return {
     mode: "template",
     urlTemplate: tmpl,
     origin: parsedProbe.origin,
-    attribution: attribution || null,
+    attribution,
     attributionUrl,
   };
 }
@@ -582,7 +600,11 @@ function downloadBlob(blob: Blob, filename: string): void {
 
 // ---- Mode switching ----------------------------------------------------------
 
-function setStudioMode(mode: "analyze" | "build", updateHash = true): void {
+function setStudioMode(
+  mode: "analyze" | "build",
+  updateHash = true,
+  opts?: { suppressAutoSample?: boolean },
+): void {
   const isAnalyze = mode === "analyze";
   if (!isAnalyze) {
     webcamStartToken += 1;
@@ -597,7 +619,8 @@ function setStudioMode(mode: "analyze" | "build", updateHash = true): void {
   tabBuild.tabIndex = isAnalyze ? -1 : 0;
   panelAnalyze.hidden = !isAnalyze;
   panelBuild.hidden = isAnalyze;
-  if (isAnalyze && mediaMode === "none") {
+  statusWrap.hidden = !isAnalyze;
+  if (isAnalyze && mediaMode === "none" && !opts?.suppressAutoSample) {
     const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : null;
     if (key && activeSampleGames.has(key)) openSampleGame(key);
   }
@@ -943,6 +966,9 @@ localPackInput.addEventListener("change", async () => {
       rotationRetry: bankRef.rotationRetry ?? true,
     };
 
+    if (mediaMode === "sample") {
+      stopMedia();
+    }
     let opt = document.getElementById("opt-local-pack") as HTMLOptionElement | null;
     if (!opt) {
       opt = document.createElement("option");
@@ -1018,6 +1044,25 @@ function stateBadgeLabel(state: "lock" | "rot" | "hold" | "hand", tiltDeg = 0): 
   return "Locked";
 }
 
+function canonicalStateLabel(state: "lock" | "rot" | "hold" | "hand"): string {
+  if (state === "rot") return "Rotated";
+  if (state === "hold") return "Held";
+  if (state === "hand") return "Hand";
+  return "Locked";
+}
+
+function normalizeSampleMetaLine(cardId: string, rawStateLabel: string, state: "lock" | "rot" | "hold"): string {
+  const base = canonicalStateLabel(state);
+  const scoreMatch = /([0-9]+(?:\.[0-9]+)?)/.exec(rawStateLabel);
+  if (scoreMatch) {
+    const val = Number(scoreMatch[1]);
+    if (Number.isFinite(val) && val > 0 && val <= 1) {
+      return `${cardId} · ${base} · ${Math.round(val * 100)}%`;
+    }
+  }
+  return `${cardId} · ${base}`;
+}
+
 function stageBoxesFromAnalysis(analysis: FrameAnalysis): StageBox[] {
   const w = analysis.frame.width;
   return analysis.boxes.map((box) => {
@@ -1077,8 +1122,8 @@ function stageBoxesFromSample(sample: SampleGameEntry, w: number, h: number): {
       state,
       cardId: card.cardId,
       name: card.name,
-      confidenceLabel: state === "rot" ? "Rot" : state === "hold" ? "Held" : "Lock",
-      metaLine: card.stateLabel ? `${card.cardId} · ${card.stateLabel}` : card.cardId,
+      confidenceLabel: canonicalStateLabel(state),
+      metaLine: normalizeSampleMetaLine(card.cardId, card.stateLabel, state),
       tiltDeg: Math.abs(card.angleDeg),
       sampleThumb: card.thumb,
       landscape: card.landscape,
@@ -1327,11 +1372,15 @@ function updateHoverPillForBox(hit: StageBox, clientX: number, clientY: number, 
   } else {
     hoverPillAttr.hidden = true;
   }
-  const pillX = Math.max(8, Math.min(rect.width - 260, clientX - rect.left + 14));
-  const pillY = Math.max(8, Math.min(rect.height - 110, clientY - rect.top + 14));
+  hoverPill.hidden = false;
+  const pillW = hoverPill.offsetWidth || 260;
+  const pillH = hoverPill.offsetHeight || 110;
+  const maxX = Math.max(8, rect.width - pillW - 8);
+  const maxY = Math.max(8, rect.height - pillH - 8);
+  const pillX = Math.max(8, Math.min(maxX, clientX - rect.left + 14));
+  const pillY = Math.max(8, Math.min(maxY, clientY - rect.top + 14));
   hoverPill.style.left = `${pillX}px`;
   hoverPill.style.top = `${pillY}px`;
-  hoverPill.hidden = false;
 }
 
 function renderDetectedStageList(boxes: readonly StageBox[]): void {
@@ -1399,6 +1448,7 @@ function renderDetectedList(boxes: readonly BoxResult[]): void {
 }
 
 function setReplayTab(tab: "timeline" | "decklist"): void {
+  replayTab = tab;
   const isTimeline = tab === "timeline";
   subtabTimeline.setAttribute("aria-selected", String(isTimeline));
   subtabTimeline.tabIndex = isTimeline ? 0 : -1;
@@ -1406,6 +1456,7 @@ function setReplayTab(tab: "timeline" | "decklist"): void {
   subtabDecklist.tabIndex = isTimeline ? -1 : 0;
   panelTimeline.hidden = !isTimeline;
   panelDecklist.hidden = isTimeline;
+  timelineCount.textContent = String(isTimeline ? lastTimelineTotal : lastDecklistUnique);
 }
 
 subtabTimeline.tabIndex = 0;
@@ -1427,13 +1478,21 @@ for (const tab of [subtabTimeline, subtabDecklist]) {
 }
 
 function seekToAppearance(app: CardAppearance): void {
+  const recorded = lastStateByCardId.get(app.cardId);
+  const state = recorded?.state ?? "lock";
+  const tiltDeg = recorded?.tiltDeg ?? 0;
   showSelectedCardInfo({
     name: app.name ?? app.cardId,
     cardId: app.cardId,
-    metaLine: `${app.cardId} · first seen ${formatTimestamp(app.tFirstSec)} · ${Math.round(app.bestScore * 100)}%`,
-    state: "lock",
+    metaLine: `${app.cardId} · ${canonicalStateLabel(state)} · first seen ${formatTimestamp(app.tFirstSec)} · ${Math.round(app.bestScore * 100)}%`,
+    state,
+    tiltDeg,
   });
   if (mediaMode === "video") {
+    lastStageBoxes = [];
+    lastHandPolys = [];
+    hoveredBoxIdx = null;
+    selectedBoxIdx = null;
     seekHighlight = { box: app.box, cardId: app.cardId, name: app.name, tSec: app.tFirstSec };
     try {
       analyzeVideo.currentTime = Math.max(0, app.tFirstSec);
@@ -1442,12 +1501,16 @@ function seekToAppearance(app: CardAppearance): void {
     }
     const w = analyzeVideo.videoWidth || lastStageFrameSize?.width || 1280;
     const h = analyzeVideo.videoHeight || lastStageFrameSize?.height || 720;
-    drawStageBoxes(lastStageBoxes, w, h);
+    drawStageBoxes([], w, h);
     setStatus("ready", `Jumped to ${app.name ?? app.cardId} at ${formatTimestamp(app.tFirstSec)}.`);
   }
 }
 
 function resetTimelineUi(): void {
+  lastTimelineSignature = "";
+  lastTimelineTotal = 0;
+  lastDecklistUnique = 0;
+  lastStateByCardId.clear();
   timelineCount.textContent = "0";
   timelineList.replaceChildren();
   timelineList.hidden = true;
@@ -1463,7 +1526,31 @@ function resetTimelineUi(): void {
 }
 
 function renderTimeline(appearances: readonly CardAppearance[]): void {
-  timelineCount.textContent = String(appearances.length);
+  const sig = appearances
+    .map((a) => `${a.cardId}|${a.tFirstSec.toFixed(2)}|${a.tLastSec.toFixed(2)}|${a.sightings}|${a.bestScore.toFixed(3)}`)
+    .join(";");
+  if (sig === lastTimelineSignature) return;
+  lastTimelineSignature = sig;
+
+  const grouped = new Map<string, { app: CardAppearance; sightings: number; firstSec: number; bestScore: number }>();
+  for (const app of appearances) {
+    const prev = grouped.get(app.cardId);
+    if (!prev) {
+      grouped.set(app.cardId, { app, sightings: app.sightings, firstSec: app.tFirstSec, bestScore: app.bestScore });
+    } else {
+      prev.sightings += app.sightings;
+      if (app.tFirstSec < prev.firstSec) {
+        prev.firstSec = app.tFirstSec;
+        prev.app = app;
+      }
+      prev.bestScore = Math.max(prev.bestScore, app.bestScore);
+    }
+  }
+
+  lastTimelineTotal = appearances.length;
+  lastDecklistUnique = grouped.size;
+  timelineCount.textContent = String(replayTab === "timeline" ? lastTimelineTotal : lastDecklistUnique);
+
   timelineList.replaceChildren();
   decklistList.replaceChildren();
   const hasItems = appearances.length > 0;
@@ -1475,7 +1562,6 @@ function renderTimeline(appearances: readonly CardAppearance[]): void {
   btnExportCsv.disabled = !hasItems;
   btnExportJson.disabled = !hasItems;
 
-  const grouped = new Map<string, { app: CardAppearance; sightings: number; firstSec: number; bestScore: number }>();
   for (const app of appearances) {
     const li = document.createElement("li");
     const btn = document.createElement("button");
@@ -1499,18 +1585,6 @@ function renderTimeline(appearances: readonly CardAppearance[]): void {
     btn.append(main, scoreEl);
     li.append(btn);
     timelineList.append(li);
-
-    const prev = grouped.get(app.cardId);
-    if (!prev) {
-      grouped.set(app.cardId, { app, sightings: app.sightings, firstSec: app.tFirstSec, bestScore: app.bestScore });
-    } else {
-      prev.sightings += app.sightings;
-      if (app.tFirstSec < prev.firstSec) {
-        prev.firstSec = app.tFirstSec;
-        prev.app = app;
-      }
-      prev.bestScore = Math.max(prev.bestScore, app.bestScore);
-    }
   }
 
   for (const entry of [...grouped.values()].sort((a, b) => a.firstSec - b.firstSec)) {
@@ -1620,6 +1694,20 @@ analyzeCanvas.addEventListener("pointerleave", () => {
     drawStageBoxes(lastStageBoxes, lastStageFrameSize.width, lastStageFrameSize.height);
   }
   hoverPill.hidden = true;
+  if (selectedBoxIdx !== null && lastStageBoxes[selectedBoxIdx]?.cardId) {
+    const sel = lastStageBoxes[selectedBoxIdx]!;
+    showSelectedCardInfo({
+      name: sel.name ?? sel.cardId!,
+      cardId: sel.cardId,
+      metaLine: sel.metaLine,
+      state: sel.state,
+      tiltDeg: sel.tiltDeg,
+      sampleThumb: sel.sampleThumb,
+      landscape: sel.landscape,
+    });
+  } else if (!seekHighlight) {
+    resetSelectedCard();
+  }
 });
 
 toggleAllBoxes.addEventListener("change", () => {
@@ -1631,6 +1719,12 @@ analyzeVideo.addEventListener("seeked", () => {
   const w = analyzeVideo.videoWidth || lastStageFrameSize?.width || 1280;
   const h = analyzeVideo.videoHeight || lastStageFrameSize?.height || 720;
   drawStageBoxes(lastStageBoxes, w, h);
+});
+
+analyzeVideo.addEventListener("play", () => {
+  if (mediaMode !== "video" || !seekHighlight) return;
+  seekHighlight = null;
+  if (lastStageFrameSize) drawStageBoxes(lastStageBoxes, lastStageFrameSize.width, lastStageFrameSize.height);
 });
 
 // ---- Media lifecycle (image, video, webcam) ----------------------------------
@@ -1673,7 +1767,6 @@ function stopMedia(): void {
   renderDetectedList([]);
   resetSelectedCard();
   resetTimelineUi();
-  stageSampleBadge.hidden = true;
   analyzeDrop.hidden = false;
   analyzeMediaWrap.hidden = true;
   analyzeStageBar.hidden = true;
@@ -1697,7 +1790,6 @@ function openSampleGame(key: RemoteGameKey): void {
   analyzeMediaWrap.hidden = false;
   analyzeStageBar.hidden = false;
   analyzeStage.dataset.empty = "false";
-  stageSampleBadge.hidden = false;
   syncSampleButtons();
 
   const renderSample = () => {
@@ -1730,7 +1822,7 @@ function openSampleGame(key: RemoteGameKey): void {
     }
     setStatus(
       "ready",
-      `Sample loaded (${sample.cards.length} cards). Hover a card or drop your own photo, clip, or webcam.`,
+      `${sample.cards.length} sample cards · hover or click to inspect.`,
     );
   };
 
@@ -1748,7 +1840,6 @@ function openSampleGame(key: RemoteGameKey): void {
 btnRunLiveSample.addEventListener("click", () => {
   if (mediaMode !== "sample" || !analyzeImg.naturalWidth) return;
   mediaMode = "image";
-  stageSampleBadge.hidden = true;
   mediaLabel.textContent = `Live check: ${REMOTE_GAMES[activeSampleKey ?? "riftbound"].label} sample`;
   syncSampleButtons();
   void analyzeCurrentImage();
@@ -1766,6 +1857,10 @@ btnLoadSampleEmpty.addEventListener("click", () => {
 
 async function analyzeCurrentImage(): Promise<void> {
   if (mediaMode !== "image" || !analyzeImg.naturalWidth) return;
+  hoveredBoxIdx = null;
+  selectedBoxIdx = null;
+  selectedCardId = null;
+  seekHighlight = null;
   try {
     const engine = await ensureActiveEngine();
     const target = analysisSize(analyzeImg.naturalWidth, analyzeImg.naturalHeight, engine.analysisWidth);
@@ -1775,9 +1870,11 @@ async function analyzeCurrentImage(): Promise<void> {
     const result = await engine.pipeline.analyze(frame, 0, { tracks: false, reuseCropDiff: false });
     lastAnalysis = result;
     drawAnalysis(result);
-    renderDetectedList(result.boxes);
-    const firstAccepted = lastStageBoxes.find((b) => b.cardId !== null);
-    if (firstAccepted) {
+    const firstAcceptedIdx = lastStageBoxes.findIndex((b) => b.cardId !== null);
+    if (firstAcceptedIdx >= 0) {
+      selectedBoxIdx = firstAcceptedIdx;
+      const firstAccepted = lastStageBoxes[firstAcceptedIdx]!;
+      drawStageBoxes(lastStageBoxes, result.frame.width, result.frame.height);
       showSelectedCardInfo({
         name: firstAccepted.name ?? firstAccepted.cardId!,
         cardId: firstAccepted.cardId,
@@ -1785,7 +1882,10 @@ async function analyzeCurrentImage(): Promise<void> {
         state: firstAccepted.state,
         tiltDeg: firstAccepted.tiltDeg,
       });
+    } else {
+      resetSelectedCard();
     }
+    renderDetectedStageList(lastStageBoxes);
     const hits = result.boxes.filter((b) => b.face?.accepted).length;
     setStatus("ready", `${hits} card${hits === 1 ? "" : "s"} recognized in ${Math.round(result.timings.analyzeMs)} ms.`);
   } catch (err) {
@@ -1818,8 +1918,14 @@ async function analyzeVideoStep(): Promise<void> {
       : analyzeVideo.currentTime;
     const step = await activeScanner.push(frame, tSec);
     if (step.analysis) {
+      seekHighlight = null;
       lastAnalysis = step.analysis;
       drawAnalysis(step.analysis);
+      for (const item of lastStageBoxes) {
+        if (item.cardId && item.state !== "hand") {
+          lastStateByCardId.set(item.cardId, { state: item.state, tiltDeg: item.tiltDeg });
+        }
+      }
       renderDetectedList(step.analysis.boxes);
     }
     renderTimeline(activeScanner.appearances());
@@ -1888,7 +1994,6 @@ function openMediaFile(file: File): void {
   analyzeMediaWrap.hidden = false;
   analyzeStageBar.hidden = false;
   analyzeStage.dataset.empty = "false";
-  stageSampleBadge.hidden = true;
 
   if (resolved.kind === "video") {
     mediaMode = "video";
@@ -2555,9 +2660,9 @@ btnDownloadZip.addEventListener("click", () => {
 
 btnTestAnalyze.addEventListener("click", async () => {
   if (!customBuiltBundle) return;
-  setStudioMode("analyze");
   gameSelect.value = "built";
   activeEngine = null;
+  setStudioMode("analyze", true, { suppressAutoSample: true });
   try {
     await ensureActiveEngine();
     if (mediaMode === "image") await analyzeCurrentImage();
@@ -2565,18 +2670,6 @@ btnTestAnalyze.addEventListener("click", async () => {
     setStatus("error", "Could not initialize built pack in Analyze.");
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   }
-});
-
-const ART_PRESET_NOTES: Readonly<Record<string, string>> = {
-  namesOnly: "Browser builds stay names-only with zero card artwork copied into the pack.",
-  riftsight: "RiftSight reference: https://assets.riftsight.gg/cards/{cardId}.webp (attribution: RiftSight).",
-  scryfall: "Scryfall reference: https://cards.scryfall.io/normal/front/{ext.scryfallId:0:1}/{ext.scryfallId:1:2}/{ext.scryfallId}.jpg (requires Scryfall IDs).",
-  tcgdex: "TCGdex reference: https://assets.tcgdex.net/en/{ext.setId}/{ext.localId}/high.webp (attribution: TCGdex).",
-  lorcast: "Lorcast reference: https://cards.lorcast.io/card/digital/normal/{ext.lorcastId}.webp (attribution: Lorcast).",
-};
-
-packArtPreset.addEventListener("change", () => {
-  packArtPresetNote.textContent = ART_PRESET_NOTES[packArtPreset.value] ?? ART_PRESET_NOTES.namesOnly!;
 });
 
 async function loadSampleManifest(): Promise<void> {
@@ -2639,12 +2732,26 @@ async function loadSampleManifest(): Promise<void> {
       for (const h of Array.isArray(g.hands) ? (g.hands as Array<Record<string, unknown>>) : []) {
         if (!Array.isArray(h.quad) || h.quad.length < 3) continue;
         const hPts: Point[] = [];
+        let ok = true;
         for (const pt of h.quad) {
-          if (Array.isArray(pt) && pt.length === 2 && typeof pt[0] === "number" && typeof pt[1] === "number") {
-            hPts.push([pt[0], pt[1]]);
+          if (
+            !Array.isArray(pt) ||
+            pt.length !== 2 ||
+            typeof pt[0] !== "number" ||
+            typeof pt[1] !== "number" ||
+            !Number.isFinite(pt[0]) ||
+            !Number.isFinite(pt[1]) ||
+            pt[0] < -0.25 ||
+            pt[0] > 1.25 ||
+            pt[1] < -0.25 ||
+            pt[1] > 1.25
+          ) {
+            ok = false;
+            break;
           }
+          hPts.push([pt[0], pt[1]]);
         }
-        if (hPts.length >= 3) hands.push(hPts);
+        if (ok && hPts.length >= 3) hands.push(hPts);
       }
       parsed.set(key, {
         id: key,

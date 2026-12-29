@@ -88,18 +88,24 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(typeof workerEntrypoint.default.fetch).toBe("function");
   });
 
-  it("301 redirects all alias hosts to https://tabletop.cv preserving path and query", async () => {
+  it("301 redirects all alias hosts to https://tabletop.cv (collapsing /demo* in one hop)", async () => {
     const assets = makeMemoryAssets({});
     const { ctx } = makeCtx();
     for (const host of ["www.tabletop.cv", "tabletopcv.com", "www.tabletopcv.com"]) {
-      const req = new Request(`https://${host}/demo/?game=toy#top`);
-      expect(redirectTarget(new URL(req.url))).toBe(`https://${CANONICAL_HOST}/demo/?game=toy`);
-      const res = await handleRequest(req, { ASSETS: assets }, ctx);
-      expect(res.status).toBe(301);
-      expect(res.headers.get("Location")).toBe(`https://${CANONICAL_HOST}/demo/?game=toy`);
+      const studioReq = new Request(`https://${host}/studio/?game=toy#top`);
+      expect(redirectTarget(new URL(studioReq.url))).toBe(`https://${CANONICAL_HOST}/studio/?game=toy`);
+      const studioRes = await handleRequest(studioReq, { ASSETS: assets }, ctx);
+      expect(studioRes.status).toBe(301);
+      expect(studioRes.headers.get("Location")).toBe(`https://${CANONICAL_HOST}/studio/?game=toy`);
+
+      const demoReq = new Request(`https://${host}/demo/?game=onepiece#top`);
+      expect(redirectTarget(new URL(demoReq.url))).toBe(`https://${CANONICAL_HOST}/demo/?game=onepiece`);
+      const demoRes = await handleRequest(demoReq, { ASSETS: assets }, ctx);
+      expect(demoRes.status).toBe(301);
+      expect(demoRes.headers.get("Location")).toBe(`https://${CANONICAL_HOST}/studio/?game=onepiece`);
     }
     for (const host of ["tabletop.cv", "localhost", "127.0.0.1"]) {
-      expect(redirectTarget(new URL(`http://${host}/demo/`))).toBeNull();
+      expect(redirectTarget(new URL(`http://${host}/studio/`))).toBeNull();
     }
   });
 
@@ -172,7 +178,7 @@ describe("tabletop.cv Cloudflare Worker", () => {
     }
   });
 
-  it("applies strict route-scoped CSP (including font-src 'self') and security headers on /, /packs/, /privacy/, /demo/, and /inspect/, plus CORS * on /packs/toy/*", async () => {
+  it("applies strict route-scoped CSP (including font-src 'self') and security headers on /, /packs/, /privacy/, /studio/, and /inspect/, plus CORS * on /packs/toy/*", async () => {
     const assets = makeMemoryAssets({
       "/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
       "/packs/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
@@ -210,8 +216,8 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(studioCsp).toContain("worker-src 'self' blob:");
     expect(studioCsp).toContain("https://huggingface.co/");
     expect(studioCsp).toContain("https://api.scryfall.com");
-    expect(studioCsp).toContain("https://api.tcgdex.net");
-    expect(studioCsp).toContain("https://api.lorcast.com");
+    expect(studioCsp).not.toContain("https://api.tcgdex.net");
+    expect(studioCsp).not.toContain("https://api.lorcast.com");
     expect(studioCsp).toContain("img-src 'self' blob: data: https://assets.riftsight.gg https://cards.scryfall.io https://assets.tcgdex.net https://cards.lorcast.io");
     expect(studioCsp).toContain("media-src 'self' blob:");
     expect(studioCsp).toContain("font-src 'self'");
@@ -485,7 +491,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(cfg.assets).toEqual({ directory: "./dist", binding: "ASSETS", run_worker_first: true });
   });
 
-  it("builds site/dist with fonts, 1200x630 og-image.png, One Piece first on /demo/, and byte-identical chunked JSEP WASM", async () => {
+  it("builds site/dist with fonts, 1200x630 og-image.png, unified /studio/, and byte-identical chunked JSEP WASM", async () => {
     const toy = join(work, "toy");
     writeSyntheticToy(toy);
     const out = join(work, "dist");
@@ -579,6 +585,16 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioHtml).not.toContain("$0 server cost");
     expect(studioHtml).not.toContain("Import CSV (id,name,image)");
     expect(studioHtml).not.toContain("names-only vector index");
+    expect(studioHtml).not.toContain("Pack v1 folder");
+    expect(studioHtml).not.toContain("art URL templates");
+    expect(studioHtml).not.toContain("pack-art-preset");
+    expect(studioHtml).not.toContain("stage-sample-badge");
+    expect(studioHtml).toContain("tabletopcv serve");
+    const descMatch = studioHtml.match(/<meta name="description" content="([^"]+)">/);
+    const ogDescMatch = studioHtml.match(/<meta property="og:description" content="([^"]+)">/);
+    const twDescMatch = studioHtml.match(/<meta name="twitter:description" content="([^"]+)">/);
+    expect(twDescMatch?.[1]).toBe(descMatch?.[1]);
+    expect(ogDescMatch?.[1]).toBe(descMatch?.[1]);
     expect(studioHtml).toContain("Test in Analyze");
     expect(studioHtml).toContain("Download Pack (.zip)");
     expect(studioHtml).not.toMatch(/\sstyle="/i);
@@ -595,6 +611,14 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioCss).toContain("--error-fg");
     expect(studioCss).toContain(".studio-rail-section,\n.studio-card,\n.studio-card-preview {\n  padding: 18px;\n}");
     expect(studioCss).toContain(".studio-art-frame--landscape");
+    expect(studioCss).toContain("max-height: 170px;");
+    const studioTs = readFileSync(join(siteRoot, "studio", "studio.ts"), "utf-8");
+    expect(studioTs).toContain("ALLOWED_ART_KEYS");
+    expect(studioTs).toContain("suppressAutoSample: true");
+    expect(studioTs).toContain("lastTimelineSignature");
+    expect(studioTs).toContain("lastStateByCardId");
+    expect(studioTs).toContain("hoverPill.offsetWidth");
+    expect(studioTs).toContain("canonicalStateLabel");
     const siteJsCheck = readFileSync(join(publicDir, "site.js"), "utf-8");
     expect(siteJsCheck).not.toContain("EXT_ID_STORE");
     expect(siteJsCheck).toContain("Object.hasOwn(PACK_DIRECTORY");

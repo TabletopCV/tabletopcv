@@ -522,19 +522,13 @@ h1 {
 }
 
 .slot {
-  position: absolute;
-  left: 16px;
-  bottom: 14px;
-  z-index: 3;
-  padding: 4px 9px;
-  border-radius: 6px;
-  background: rgba(14, 13, 20, 0.72);
-  color: var(--stage-muted);
+  display: block;
+  margin: 10px 2px 0;
+  color: var(--fg-3);
   font-family: var(--mono);
   font-size: 0.6875rem;
   font-weight: 500;
   line-height: 1.3;
-  pointer-events: none;
 }
 
 .reel {
@@ -1798,6 +1792,23 @@ h2 {
 @media (max-width: 760px) {
   .wrap {
     width: calc(100% - 36px);
+  }
+  .pack-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pack-actions .btn {
+    padding-inline: 12px;
+    font-size: 0.875rem;
+    white-space: nowrap;
+  }
+  .packs-hero .actions {
+    gap: 6px;
+  }
+  .packs-hero .actions .btn {
+    padding: 8px 10px;
+    font-size: 0.78125rem;
+    white-space: nowrap;
   }
   .hero {
     padding: 22px 0 48px;

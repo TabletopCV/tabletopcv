@@ -11,13 +11,13 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://tabletop.cv/studio/">
   <meta property="og:title" content="Studio | TabletopCV">
-  <meta property="og:description" content="Inspect sample matches, scrub replays, run a live webcam, and build custom game packs directly in your browser. Zero uploads.">
+  <meta property="og:description" content="Inspect sample matches, scrub replays, run a live webcam, and build TabletopCV game packs directly in your browser. Zero uploads, zero servers.">
   <meta property="og:image" content="https://tabletop.cv/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Studio | TabletopCV">
-  <meta name="twitter:description" content="Analyze photos, clips, or webcam feeds and build custom game packs directly in your browser. Zero uploads.">
+  <meta name="twitter:description" content="Inspect sample matches, scrub replays, run a live webcam, and build TabletopCV game packs directly in your browser. Zero uploads, zero servers.">
   <meta name="twitter:image" content="https://tabletop.cv/og-image.png">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/brand.css">
@@ -63,11 +63,10 @@
   <main id="main" class="studio-main">
     <section class="studio-head" aria-labelledby="studio-title">
       <div class="wrap studio-head-row">
-        <div>
+        <div class="studio-head-copy">
           <h1 id="studio-title">Recognize cards right in your <span class="lockon">browser.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>
           <p class="studio-lead">
-            Inspect sample matches right away, scrub your own clips, run a live webcam, or build a
-            shareable pack.
+            Inspect sample matches, scrub clips, or build a shareable pack locally.
           </p>
         </div>
         <div class="studio-privacy-tag">
@@ -79,9 +78,15 @@
 
     <section class="studio-workspace" aria-label="Studio workspace">
       <div class="wrap">
-        <div class="studio-tabs" role="tablist" aria-label="Studio mode">
-          <button type="button" role="tab" class="studio-tab" id="studio-tab-analyze" aria-selected="true" aria-controls="panel-analyze" data-mode="analyze">Analyze</button>
-          <button type="button" role="tab" class="studio-tab" id="studio-tab-build" aria-selected="false" aria-controls="panel-build" data-mode="build">Build a Game Pack</button>
+        <div class="studio-top-row">
+          <div class="studio-tabs" role="tablist" aria-label="Studio mode">
+            <button type="button" role="tab" class="studio-tab" id="studio-tab-analyze" aria-selected="true" aria-controls="panel-analyze" data-mode="analyze">Analyze</button>
+            <button type="button" role="tab" class="studio-tab" id="studio-tab-build" aria-selected="false" aria-controls="panel-build" data-mode="build">Build a Game Pack</button>
+          </div>
+          <div class="studio-status" id="analyze-status" data-tone="idle" role="status" aria-live="polite">
+            <i class="studio-dot" id="analyze-status-dot" data-tone="idle" aria-hidden="true"></i>
+            <span id="analyze-status-text">Choose a photo, clip, or webcam to start.</span>
+          </div>
         </div>
 
         <!-- MODE 1: ANALYZE -->
@@ -98,13 +103,10 @@
               <input id="media-input" class="visually-hidden" type="file" accept="image/*,video/*">
               <label class="btn primary studio-btn-sm" for="media-input">Choose photo or clip</label>
               <button type="button" class="btn studio-btn-sm" id="btn-webcam-start">Start Webcam</button>
+              <button type="button" class="btn studio-btn-sm" id="btn-run-live-sample" hidden>Run live in browser</button>
               <button type="button" class="btn studio-btn-sm" id="btn-load-sample" hidden>Try sample</button>
               <input id="local-pack-input" class="visually-hidden" type="file" webkitdirectory multiple>
               <label class="btn studio-btn-sm" for="local-pack-input">Load pack folder</label>
-            </div>
-            <div class="studio-status" id="analyze-status" data-tone="idle" role="status" aria-live="polite">
-              <i class="studio-dot" id="analyze-status-dot" data-tone="idle" aria-hidden="true"></i>
-              <span id="analyze-status-text">Choose a photo, clip, or webcam to start.</span>
             </div>
           </div>
 
@@ -125,7 +127,6 @@
                   <img id="analyze-img" alt="Analyzed tabletop frame" hidden>
                   <video id="analyze-video" playsinline muted hidden></video>
                   <canvas id="analyze-canvas"></canvas>
-                  <span id="stage-sample-badge" class="studio-stage-badge" hidden>Sample match · hover or click a card</span>
                   <div id="analyze-hover-pill" class="studio-hover-pill" hidden>
                     <div id="hover-pill-art-wrap" class="studio-hover-art" hidden>
                       <img id="hover-pill-art" alt="">
@@ -142,7 +143,6 @@
               <div class="studio-stage-bar" id="analyze-stage-bar" hidden>
                 <div class="studio-stage-bar-left">
                   <span id="media-label" class="studio-media-label"></span>
-                  <button type="button" class="btn studio-btn-sm" id="btn-run-live-sample" hidden>Run live in browser</button>
                   <button type="button" class="btn studio-btn-sm" id="btn-webcam-pause" hidden>Pause</button>
                   <button type="button" class="btn studio-btn-sm" id="btn-webcam-mirror" aria-pressed="false" hidden>Mirror</button>
                   <button type="button" class="btn studio-btn-sm" id="btn-webcam-stop" hidden>Stop webcam</button>
@@ -246,17 +246,6 @@
                     <button type="button" class="btn studio-btn-sm" id="btn-fetch-scryfall">Fetch set names</button>
                   </div>
                   <p class="studio-hint" id="mapping-status" role="status" aria-live="polite" hidden></p>
-                  <div class="studio-field studio-art-preset-field">
-                    <label for="pack-art-preset">Card art provider (optional reference)</label>
-                    <select id="pack-art-preset" class="studio-select">
-                      <option value="namesOnly">Names only (default, zero images)</option>
-                      <option value="riftsight">RiftSight (Riftbound art CDN)</option>
-                      <option value="scryfall">Scryfall (Magic: The Gathering)</option>
-                      <option value="tcgdex">TCGdex (Pokémon)</option>
-                      <option value="lorcast">Lorcast (Lorcana)</option>
-                    </select>
-                    <p class="studio-footnote" id="pack-art-preset-note">Browser builds stay names-only. Load a Pack v1 folder with art URL templates in Analyze to preview provider art live.</p>
-                  </div>
                 </div>
               </details>
 
@@ -327,9 +316,9 @@
                 </div>
               </div>
               <p class="studio-footnote">
-                Builds a pack with card names only on your device. No card artwork is copied into
-                the pack or uploaded anywhere. Load the downloaded archive in the TabletopCV
-                extension or host it online.
+                Builds a names-only pack on your device. No card artwork is copied or uploaded.
+                Open it in Studio Analyze, serve it with <code>tabletopcv serve</code>, or host it
+                online.
               </p>
             </aside>
           </div>
