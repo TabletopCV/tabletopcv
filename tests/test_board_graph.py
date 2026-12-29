@@ -1063,3 +1063,45 @@ console.log(JSON.stringify(steps));
     proc = subprocess.run(["node", "--input-type=module"], input=script, capture_output=True, text=True, check=True)
     ts_steps = json.loads(proc.stdout)
     assert ts_steps == py_steps
+
+
+def test_observations_from_frame_result_reads_rec_look() -> None:
+    from cardvision.infer.board_graph import observations_from_frame_result
+    from cardvision.infer.pipeline import Card as DetectedCard
+    from cardvision.infer.pipeline import FrameResult
+    from cardvision.recognize.recognizer import Recognition
+
+    cards = tuple(
+        DetectedCard(
+            index=k,
+            box=(float(k * 100), 10.0, 63.0, 88.0),
+            score=0.95,
+            cls=0,
+            recognition=Recognition(
+                name=f"Card {k}",
+                card_id=f"C-{k}",
+                top_id=f"C-{k}",
+                top_name=f"Card {k}",
+                similarity=0.9,
+                margin=0.2,
+                look=k,
+                retried=k != 0,
+                tau_passed=True,
+                accepted=True,
+            ),
+        )
+        for k in range(4)
+    )
+    frame_res = FrameResult(
+        name="look-test",
+        source="test",
+        t=0.0,
+        frame_width=640,
+        frame_height=480,
+        analysis_width=640,
+        analysis_height=480,
+        cards=cards,
+        ms=1.0,
+    )
+    obs = observations_from_frame_result(frame_res)
+    assert [o.orientation for o in obs] == [0, 1, 2, 3]

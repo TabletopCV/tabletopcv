@@ -84,6 +84,42 @@ def quad_tilt_deg(quad: Sequence[Sequence[float]]) -> float:
     return 45.0 if folded <= -45.0 else folded
 
 
+def card_up_angle_deg(quad: Sequence[Sequence[float]], look: int = 0) -> float:
+    """Signed clockwise angle in ``(-180, 180]`` degrees of a card's printed top edge from frame-up.
+
+    ``canonicalize_quad(quad, is_card=True)`` winds corners clockwise in y-down image coordinates
+    with ``canon[0] -> canon[1]`` a short edge, and ``warp_quad_rgb`` maps
+    ``((0, 0), (hi, 0), (hi, hi), (0, hi))`` onto ``canon``. Recognizer look ``k = look % 4``
+    applies ``k`` counter-clockwise quarter turns to the warped crop, placing ``canon[k]`` at
+    top-left, ``canon[(k + 1) % 4]`` at top-right, ``canon[(k + 2) % 4]`` at bottom-right, and
+    ``canon[(k + 3) % 4]`` at bottom-left. Works identically for portrait and landscape cards.
+    """
+    canon = canonicalize_quad(quad, is_card=True)
+    k = int(look) % 4
+    tl = canon[k]
+    tr = canon[(k + 1) % 4]
+    br = canon[(k + 2) % 4]
+    bl = canon[(k + 3) % 4]
+    ux = 0.5 * (tl[0] + tr[0]) - 0.5 * (bl[0] + br[0])
+    uy = 0.5 * (tl[1] + tr[1]) - 0.5 * (bl[1] + br[1])
+    if math.hypot(ux, uy) >= 1e-9:
+        deg = math.degrees(math.atan2(ux, -uy))
+    else:
+        ex = tr[0] - tl[0]
+        ey = tr[1] - tl[1]
+        if math.hypot(ex, ey) >= 1e-9:
+            deg = math.degrees(math.atan2(ey, ex))
+        else:
+            deg = (k * 90.0) % 360.0
+            if deg > 180.0:
+                deg -= 360.0
+    if deg <= -180.0:
+        deg = 180.0
+    elif deg > 180.0:
+        deg -= 360.0
+    return 0.0 if deg == 0.0 else float(deg)
+
+
 def _clip_edge(
     subject: list[Point],
     ax: float,

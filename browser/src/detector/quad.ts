@@ -77,6 +77,41 @@ export function quadTiltDeg(quad: Quad): number {
   return folded <= -45 ? 45 : folded;
 }
 
+/**
+ * Signed clockwise angle in `(-180, 180]` degrees of a card's printed top edge from frame-up.
+ * Mirrors Python `cardvision/detect/quad.py#card_up_angle_deg`: `canonicalizeQuad(quad, true)`
+ * winds corners clockwise in y-down coordinates with a short edge first, and recognizer look
+ * `k = look % 4` applies `k` counter-clockwise quarter turns (`rotateTensor90`), placing
+ * `canon[k]` at top-left and `canon[(k + 1) % 4]` at top-right. Works identically for portrait
+ * and landscape cards.
+ */
+export function cardUpAngleDeg(quad: Quad, look = 0): number {
+  const canon = canonicalizeQuad(quad, true);
+  const k = ((Math.trunc(look) % 4) + 4) % 4;
+  const tl = canon[k]!;
+  const tr = canon[(k + 1) % 4]!;
+  const br = canon[(k + 2) % 4]!;
+  const bl = canon[(k + 3) % 4]!;
+  const ux = 0.5 * (tl[0] + tr[0]) - 0.5 * (bl[0] + br[0]);
+  const uy = 0.5 * (tl[1] + tr[1]) - 0.5 * (bl[1] + br[1]);
+  let deg: number;
+  if (Math.hypot(ux, uy) >= 1e-9) {
+    deg = (Math.atan2(ux, -uy) * 180) / Math.PI;
+  } else {
+    const ex = tr[0] - tl[0];
+    const ey = tr[1] - tl[1];
+    if (Math.hypot(ex, ey) >= 1e-9) {
+      deg = (Math.atan2(ey, ex) * 180) / Math.PI;
+    } else {
+      deg = (k * 90) % 360;
+      if (deg > 180) deg -= 360;
+    }
+  }
+  if (deg <= -180) deg = 180;
+  else if (deg > 180) deg -= 360;
+  return deg === 0 ? 0 : deg;
+}
+
 /** Rotated rectangle `{ cx, cy, w, h, angle }` derived from a 4-corner quad. */
 export function quadRect(quad: Quad): Rect {
   const q = canonicalizeQuad(quad, true);

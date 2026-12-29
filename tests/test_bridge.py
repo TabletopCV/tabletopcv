@@ -354,22 +354,23 @@ def test_state_machine_lifecycle_held_tapped_debounce_and_controls(tmp_path: Pat
     assert snap.payload["cards"][0]["held"] is True
     assert len(snap.payload["hands"]) == 1
 
-    # 3. Tapped portrait card reports rotated angleDeg and tapped=True.
-    #    Landscape battlefield card stays tapped=False when horizontal.
+    # 3. Tapped portrait card (short edge on the east side, look=0) reports +90 deg and tapped=True.
+    #    Landscape battlefield card (short edge on the east side, look=3) reports 0 deg and tapped=False.
     pipe.next_cards = (
-        _make_card(0, "C-001", "Amber Kite", box=(80.0, 80.0, 200.0, 140.0), look=1),
-        _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0), look=0),
+        _make_card(0, "C-001", "Amber Kite", box=(80.0, 80.0, 200.0, 140.0), look=0),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0), look=3),
     )
     snap = state.process_frame(rgb, t_sec=1.0)
     by_id = {c["cardId"]: c for c in snap.payload["cards"]}
     assert by_id["C-001"]["tapped"] is True
-    assert abs(by_id["C-001"]["angleDeg"]) == 90.0
+    assert by_id["C-001"]["angleDeg"] == 90.0
     assert by_id["C-002"]["tapped"] is False
+    assert by_id["C-002"]["angleDeg"] == 0.0
 
     # 4. Noisy single-frame blip stays unconfirmed (debounced).
     pipe.next_cards = (
-        _make_card(0, "C-001", "Amber Kite", box=(80.0, 80.0, 200.0, 140.0), look=1),
-        _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0), look=0),
+        _make_card(0, "C-001", "Amber Kite", box=(80.0, 80.0, 200.0, 140.0), look=0),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0), look=3),
         _make_card(2, "C-003", "Noisy Spark", box=(240.0, 200.0, 90.0, 130.0), sim=0.58, margin=0.06, accepted=False),
     )
     snap = state.process_frame(rgb, t_sec=1.5)
@@ -797,6 +798,37 @@ def test_art_origin_rejects_tokens_in_authority_and_proto_names() -> None:
     by_id = {"mode": "template", "urlTemplate": "https://cards.example.com/id/{cardId}.jpg"}
     for reserved in ("__proto__", "constructor", "prototype"):
         assert _resolve_art_url(by_id, reserved, None) is None
+
+
+def test_bridge_angle_and_tapped_for_quad_and_aabb_fallback() -> None:
+    from cardvision.bridge.state import _fold_angle_deg
+
+    # quad=None preserves AABB quarter-turn fallback in (-180, 180].
+    assert [_fold_angle_deg(None, k) for k in range(4)] == [0.0, 90.0, 180.0, -90.0]
+
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0, empty_remove_sec=1.5))
+    rgb = _sharp_frame()
+
+    # Tapped portrait (+90 deg with look=0, -90 deg with look=2), upside-down portrait (180 deg),
+    # and horizontal landscape (0 deg with look=3).
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(40.0, 40.0, 200.0, 140.0), look=0),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(340.0, 40.0, 200.0, 140.0), look=3),
+    )
+    snap = state.process_frame(rgb, t_sec=0.0)
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert by_id["C-001"]["angleDeg"] == 90.0 and by_id["C-001"]["tapped"] is True
+    assert by_id["C-002"]["angleDeg"] == 0.0 and by_id["C-002"]["tapped"] is False
+
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(40.0, 40.0, 200.0, 140.0), look=2),
+        _make_card(1, "C-003", "Noisy Spark", box=(340.0, 180.0, 140.0, 200.0), look=2),
+    )
+    snap = state.process_frame(rgb, t_sec=0.5)
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert by_id["C-001"]["angleDeg"] == -90.0 and by_id["C-001"]["tapped"] is True
+    assert by_id["C-003"]["angleDeg"] == 180.0 and by_id["C-003"]["tapped"] is False
 
 
 def test_concurrent_sse_seq_strictly_monotonic() -> None:

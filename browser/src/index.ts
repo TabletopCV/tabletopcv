@@ -188,6 +188,7 @@ export { Detector, type DetectorSettings, type Frame, type FrameDetector } from 
 export { DEFAULT_LETTERBOX, letterboxBgr, letterboxGeometry, type LetterboxSettings, toDetectorTensor } from "./detector/letterbox.js";
 export {
   canonicalizeQuad,
+  cardUpAngleDeg,
   isConvexQuad,
   pointInQuad,
   polygonArea,

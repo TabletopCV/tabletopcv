@@ -8,6 +8,7 @@ import { clipToFrame, decodeQuadDetections, validQuadDetections } from "../src/d
 import type { Frame, FrameDetector } from "../src/detector/detector.js";
 import {
   canonicalizeQuad,
+  cardUpAngleDeg,
   isConvexQuad,
   pointInQuad,
   QUAD_BOX_COLUMNS,
@@ -27,7 +28,7 @@ import { BoardGraph, observationsFromAnalysis } from "../src/board-graph.js";
 import { FRAME_EVIDENCE_SCHEMA_VERSION, toFrameEvidence } from "../src/frame-evidence.js";
 import { IdentityMap } from "../src/identity.js";
 import { Pipeline } from "../src/pipeline.js";
-import { PREPROCESSING } from "../src/preprocess.js";
+import { PREPROCESSING, rotateTensor90 } from "../src/preprocess.js";
 import { recognizeFrame } from "../src/recognition.js";
 import { EmbeddingRecognizer } from "../src/recognizer.js";
 import { anchorCount, parseRelease } from "../src/release.js";
@@ -155,6 +156,126 @@ describe("quad geometry & polygon NMS", () => {
 
     const degen: Quad = [[50, 50], [50, 50], [50, 50], [50, 50]];
     expect(warpQuadRgba(frame, degen, 32).rgba.length).toBe(32 * 32 * 4);
+  });
+
+  it("computes cardUpAngleDeg across permutations, windings, tilts, portrait/landscape, and degenerates", () => {
+    const normDeg = (deg: number): number => {
+      const val = (((deg + 180) % 360) + 360) % 360 - 180;
+      if (val <= -180) return 180;
+      return val === 0 ? 0 : val;
+    };
+    const findLook = (canon: Quad, phys: Quad): number => {
+      for (let k = 0; k < 4; k++) {
+        let ok = true;
+        for (let j = 0; j < 4; j++) {
+          const c = canon[(k + j) % 4]!;
+          const p = phys[j]!;
+          if (Math.hypot(c[0] - p[0], c[1] - p[1]) >= 1e-5) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return k;
+      }
+      throw new Error("no look matched physical corners");
+    };
+
+    const angles = [0, 90, 180, -90, -137.5, -32, 17.3, 105, -180];
+    for (const [w, h] of [[63, 88], [88, 63]] as const) {
+      for (const deg of angles) {
+        const want = normDeg(deg);
+        const phys = rotatedCardQuad(200, 200, w, h, deg);
+        for (const rev of [false, true]) {
+          const ordered = rev ? [...phys].reverse() : [...phys];
+          for (let shift = 0; shift < 4; shift++) {
+            const permuted = [...ordered.slice(shift), ...ordered.slice(0, shift)] as unknown as Quad;
+            const canon = canonicalizeQuad(permuted, true);
+            const look = findLook(canon, phys);
+            const got = cardUpAngleDeg(permuted, look);
+            expect(got).toBeGreaterThan(-180);
+            expect(got).toBeLessThanOrEqual(180);
+            expect(Math.abs(got - want)).toBeLessThan(1e-4);
+            if (got === 0) expect(Object.is(got, 0)).toBe(true);
+          }
+        }
+      }
+    }
+
+    // End-to-end pixel round-trip: warpQuadRgba + rotateTensor90 against an asymmetric 4-quadrant reference
+    const refColors: readonly (readonly [number, number, number])[] = [
+      [240, 25, 25],
+      [25, 240, 25],
+      [25, 25, 240],
+      [240, 240, 25],
+    ];
+    const side = 64;
+    const plane = side * side;
+    const refChw = new Float32Array(3 * plane);
+    for (let y = 0; y < side; y++) {
+      for (let x = 0; x < side; x++) {
+        const qIdx = y < side / 2 ? (x < side / 2 ? 0 : 1) : (x < side / 2 ? 3 : 2);
+        const rgb = refColors[qIdx]!;
+        refChw[0 * plane + y * side + x] = rgb[0];
+        refChw[1 * plane + y * side + x] = rgb[1];
+        refChw[2 * plane + y * side + x] = rgb[2];
+      }
+    }
+    const unitSq: Quad = [[0, 0], [1, 0], [1, 1], [0, 1]];
+    for (const [w, h] of [[63, 88], [88, 63]] as const) {
+      for (const deg of [0, 90, 180, -90]) {
+        const fw = 300;
+        const fh = 300;
+        const data = new Uint8ClampedArray(fw * fh * 4);
+        const phys = rotatedCardQuad(150, 150, w, h, deg);
+        const H = solveHomography(phys, unitSq)!;
+        for (let y = 0; y < fh; y++) {
+          for (let x = 0; x < fw; x++) {
+            const denom = H[6]! * x + H[7]! * y + H[8]!;
+            const u = (H[0]! * x + H[1]! * y + H[2]!) / denom;
+            const v = (H[3]! * x + H[4]! * y + H[5]!) / denom;
+            const idx = (y * fw + x) * 4;
+            if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
+              const qIdx = v < 0.5 ? (u < 0.5 ? 0 : 1) : (u < 0.5 ? 3 : 2);
+              const rgb = refColors[qIdx]!;
+              data[idx] = rgb[0];
+              data[idx + 1] = rgb[1];
+              data[idx + 2] = rgb[2];
+            }
+            data[idx + 3] = 255;
+          }
+        }
+        const permuted: Quad = [phys[3], phys[2], phys[1], phys[0]];
+        const warped = warpQuadRgba({ data, width: fw, height: fh }, permuted, side, true);
+        const chw = new Float32Array(3 * plane);
+        for (let i = 0; i < plane; i++) {
+          chw[0 * plane + i] = warped.rgba[i * 4]!;
+          chw[1 * plane + i] = warped.rgba[i * 4 + 1]!;
+          chw[2 * plane + i] = warped.rgba[i * 4 + 2]!;
+        }
+        let bestLook = 0;
+        let bestErr = Number.POSITIVE_INFINITY;
+        for (let k = 0; k < 4; k++) {
+          const rot = rotateTensor90(chw, k, side);
+          let err = 0;
+          for (let i = 0; i < rot.length; i++) err += Math.abs(rot[i]! - refChw[i]!);
+          err /= rot.length;
+          if (err < bestErr) {
+            bestErr = err;
+            bestLook = k;
+          }
+        }
+        expect(bestErr).toBeLessThan(10);
+        expect(Math.abs(cardUpAngleDeg(permuted, bestLook) - deg)).toBeLessThan(0.1);
+      }
+    }
+
+    // Degenerate point quad and zero-height line quad fallbacks
+    const collapsed: Quad = [[50, 50], [50, 50], [50, 50], [50, 50]];
+    expect([0, 1, 2, 3].map((k) => cardUpAngleDeg(collapsed, k))).toEqual([0, 90, 180, -90]);
+    expect(cardUpAngleDeg(collapsed, -1)).toBe(-90);
+    const lineH: Quad = [[10, 50], [50, 50], [50, 50], [10, 50]];
+    expect(cardUpAngleDeg(lineH, 1)).toBeCloseTo(180, 6);
+    expect(Object.is(cardUpAngleDeg(lineH, 3), 0)).toBe(true);
   });
 });
 
