@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { CANONICAL_HOST, cspForPath, handleRequest, redirectTarget, type AssetsBinding, type WorkerExecutionContext } from "../../site/worker/handler.js";
+import { CANONICAL_HOST, cspForPath, demoRedirectTarget, handleRequest, redirectTarget, type AssetsBinding, type WorkerExecutionContext } from "../../site/worker/handler.js";
 import * as workerEntrypoint from "../../site/worker/index.js";
 import {
   fetchVerifiedPackBytes,
@@ -103,6 +103,26 @@ describe("tabletop.cv Cloudflare Worker", () => {
     }
   });
 
+  it("301 redirects legacy /demo and /demo/* routes to /studio/ preserving query strings", async () => {
+    const assets = makeMemoryAssets({});
+    const { ctx } = makeCtx();
+    for (const [path, expected] of [
+      ["/demo", "/studio/"],
+      ["/demo/", "/studio/"],
+      ["/demo/?game=onepiece", "/studio/?game=onepiece"],
+      ["/demo/index.html?game=yugioh", "/studio/?game=yugioh"],
+      ["/demo/lib/old.js", "/studio/"],
+    ] as const) {
+      const req = new Request(`https://tabletop.cv${path}`);
+      expect(demoRedirectTarget(new URL(req.url))).toBe(expected);
+      const res = await handleRequest(req, { ASSETS: assets }, ctx);
+      expect(res.status, path).toBe(301);
+      expect(res.headers.get("Location"), path).toBe(expected);
+    }
+    expect(demoRedirectTarget(new URL("https://tabletop.cv/studio/"))).toBeNull();
+    expect(demoRedirectTarget(new URL("https://tabletop.cv/demos/"))).toBeNull();
+  });
+
   it("blocks direct requests to /_chunks/* with 404", async () => {
     const assets = makeMemoryAssets({
       "/_chunks/manifest.json": { body: "{}", contentType: "application/json" },
@@ -127,12 +147,6 @@ describe("tabletop.cv Cloudflare Worker", () => {
         sha256,
         parts: ["/_chunks/jsep.part0", "/_chunks/jsep.part1"],
       },
-      "/demo/lib/ort-wasm-simd-threaded.jsep.wasm": {
-        contentType: "application/wasm",
-        totalBytes: expected.length,
-        sha256,
-        parts: ["/_chunks/jsep.part0", "/_chunks/jsep.part1"],
-      },
     };
     const assets = makeMemoryAssets({
       "/_chunks/manifest.json": { body: JSON.stringify(manifest), contentType: "application/json" },
@@ -140,7 +154,7 @@ describe("tabletop.cv Cloudflare Worker", () => {
       "/_chunks/jsep.part1": { body: part1, contentType: "application/octet-stream" },
     });
 
-    for (const route of ["/lib/ort-wasm-simd-threaded.jsep.wasm", "/demo/lib/ort-wasm-simd-threaded.jsep.wasm"]) {
+    for (const route of ["/lib/ort-wasm-simd-threaded.jsep.wasm"]) {
       const { ctx: headCtx } = makeCtx();
       const headRes = await handleRequest(new Request(`https://tabletop.cv${route}`, { method: "HEAD" }), { ASSETS: assets }, headCtx);
       expect(headRes.status).toBe(200);
@@ -196,14 +210,15 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(studioCsp).toContain("worker-src 'self' blob:");
     expect(studioCsp).toContain("https://huggingface.co/");
     expect(studioCsp).toContain("https://api.scryfall.com");
-    expect(studioCsp).not.toContain("https://cards.scryfall.io");
-    expect(studioCsp).toContain("img-src 'self' blob: data:");
+    expect(studioCsp).toContain("https://api.tcgdex.net");
+    expect(studioCsp).toContain("https://api.lorcast.com");
+    expect(studioCsp).toContain("img-src 'self' blob: data: https://assets.riftsight.gg https://cards.scryfall.io https://assets.tcgdex.net https://cards.lorcast.io");
     expect(studioCsp).toContain("media-src 'self' blob:");
     expect(studioCsp).toContain("font-src 'self'");
     expect(studioRes.headers.get("Permissions-Policy")).toBe("camera=(self), microphone=(), geolocation=()");
 
-    const demoHeaderRes = await handleRequest(new Request("https://tabletop.cv/demo/"), { ASSETS: assets }, ctx);
-    expect(demoHeaderRes.headers.get("Permissions-Policy")).toBe("camera=(), microphone=(), geolocation=()");
+    const inspectHeaderRes = await handleRequest(new Request("https://tabletop.cv/inspect/"), { ASSETS: assets }, ctx);
+    expect(inspectHeaderRes.headers.get("Permissions-Policy")).toBe("camera=(), microphone=(), geolocation=()");
 
     const packsRes = await handleRequest(new Request("https://tabletop.cv/packs/"), { ASSETS: assets }, ctx);
     expect(packsRes.headers.get("Content-Security-Policy")).toBe(rootCsp);
@@ -242,12 +257,6 @@ describe("tabletop.cv Cloudflare Worker", () => {
 
     const searchIndexRes = await handleRequest(new Request("https://tabletop.cv/docs/search-index.json"), { ASSETS: assets }, ctx);
     expect(searchIndexRes.headers.get("Cache-Control")).toBe("public, max-age=300");
-
-    const demoCsp = (await handleRequest(new Request("https://tabletop.cv/demo/"), { ASSETS: assets }, ctx)).headers.get("Content-Security-Policy") ?? "";
-    expect(demoCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
-    expect(demoCsp).toContain("worker-src 'self' blob:");
-    expect(demoCsp).toContain("font-src 'self'");
-    expect(demoCsp).toContain("https://huggingface.co/ryangdev/tabletopcv-demo-v020/");
 
     const inspectCsp = (await handleRequest(new Request("https://tabletop.cv/inspect/"), { ASSETS: assets }, ctx)).headers.get("Content-Security-Policy") ?? "";
     expect(inspectCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
@@ -303,14 +312,13 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).toContain('command="--copy"');
     expect(html).toContain('property="og:image" content="https://tabletop.cv/og-image.png"');
     expect(html).toContain('name="twitter:card" content="summary_large_image"');
-    // Global 4-item primary navbar (Demo | Studio | Docs | GitHub) + theme toggle; /inspect/ & /packs/ live in footer & docs.
+    // Global 3-item primary navbar (Studio | Docs | GitHub) + theme toggle; /inspect/ & /packs/ live in footer & docs.
     const primaryNav = (doc: string) => doc.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
     for (const [label, doc] of [
       ["/", html],
     ] as const) {
       const nav = primaryNav(doc);
       expect(Array.from(nav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1]), `${label} nav`).toEqual([
-        "Demo",
         "Studio",
         "Docs",
         "GitHub",
@@ -319,12 +327,15 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).toContain('id="gtab-riftbound" aria-selected="true"');
     expect(html).toContain('id="gtab-vanguard"');
     expect(html).toContain('href="/docs/measure/"');
-    expect(html).toContain('id="tab-watch"');
+    expect(html).toContain('id="tab-try"');
     expect(html).toContain('id="tab-create"');
     expect(html).toContain('id="tab-build"');
+    expect(html).toContain("tabletopcv serve");
+    expect(html).toContain('href="/docs/serve/"');
     expect(html).not.toContain("Open replay inspector");
     expect(html).not.toContain("Extensions &amp; broadcast tools");
-    expect(html).toContain('href="/demo/"');
+    expect(html).not.toContain('href="/demo/"');
+    expect(html).toContain('href="/studio/"');
     expect(html).toContain('href="/packs/"');
     expect(html).toContain('href="/docs/"');
     expect(html).toContain('href="/inspect/"');
@@ -335,11 +346,10 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(html).not.toContain("hello@");
     expect(html).toContain('id="community-projects"');
 
-    // /packs/ page shares the same Palette #1 Warm Paper + Dark Mode system, 4-item top nav,
+    // /packs/ page shares the same Palette #1 Warm Paper + Dark Mode system, 3-item top nav,
     // Community Packs directory, builder-focused Pack v1 CLI commands ($WORK/tabletopcv-try), and Toy Game reference pack URL.
     const packsHtml = readFileSync(join(publicDir, "packs", "index.html"), "utf-8");
     expect(Array.from(primaryNav(packsHtml).matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual([
-      "Demo",
       "Studio",
       "Docs",
       "GitHub",
@@ -347,6 +357,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain("Community Packs");
     expect(packsHtml).toContain("Build a pack</a>");
     expect(packsHtml).toContain('href="/studio/#build"');
+    expect(packsHtml).toContain('href="/studio/?game=riftbound"');
+    expect(packsHtml).toContain('href="/studio/?game=onepiece"');
+    expect(packsHtml).toContain('href="/studio/?game=yugioh"');
     expect(packsHtml).toContain("Toy Card Game");
     expect(packsHtml).toContain("Riftbound");
     expect(packsHtml).toContain("1,443");
@@ -354,7 +367,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain("4,995");
     expect(packsHtml).toContain("Yu-Gi-Oh!");
     expect(packsHtml).toContain("14,606");
-    expect(packsHtml).toContain("Add to TabletopCV");
+    expect(packsHtml).toContain("Copy pack URL");
+    expect(packsHtml).not.toContain("Add to TabletopCV");
+    expect(packsHtml).not.toContain("Chrome\n          Web Store review");
     expect(packsHtml).toContain("Card names only");
     expect(packsHtml).not.toContain("Mathematical vector index only");
     expect(packsHtml).not.toContain("38 hostile test cases");
@@ -384,16 +399,14 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(packsHtml).toContain("tabletopcv pack verify");
     expect(packsHtml).toContain("https://tabletop.cv/packs/toy/tabletopcv-pack.json");
     expect(packsHtml).toContain('commandfor="pack-url-toy"');
-    expect(packsHtml).toContain("Chrome\n          Web Store review");
     expect(packsHtml).toContain('href="/privacy/"');
     expect(packsHtml).toContain(supportEmail);
     expect(packsHtml).toContain('command="--copy"');
 
-    // /privacy/ page shares the same Palette #1 Warm Paper + Dark Mode system, 4-item top nav,
+    // /privacy/ page shares the same Palette #1 Warm Paper + Dark Mode system, 3-item top nav,
     // strict CSP hygiene, honest website + extension disclosures, and contact links.
     const privacyHtml = readFileSync(join(publicDir, "privacy", "index.html"), "utf-8");
     expect(Array.from(primaryNav(privacyHtml).matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual([
-      "Demo",
       "Studio",
       "Docs",
       "GitHub",
@@ -440,11 +453,14 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(siteJs).toContain('class: "stage-tags"');
     expect(siteJs).toContain("dynamicGroup.append(tagsLayer)");
     expect(siteJs).toContain('link.target = "_blank"');
+    expect(siteJs).toContain("thumb--landscape");
     expect(siteJs).not.toContain("0:54");
 
     const siteCss = readFileSync(join(publicDir, "site.css"), "utf-8");
     const tablistBlock = siteCss.match(/\.tablist\s*\{[^}]*\}/)?.[0] ?? "";
     expect(tablistBlock).not.toContain("border-bottom");
+    expect(siteCss).toContain(".thumb.thumb--landscape");
+    expect(siteCss).toContain("aspect-ratio: 88 / 63;");
   });
 
   it("matches live Cloudflare Worker configuration in site/wrangler.jsonc", () => {
@@ -501,7 +517,8 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(existsSync(join(out, "docs.js"))).toBe(true);
     expect(existsSync(join(out, "brand.css"))).toBe(true);
     expect(existsSync(join(out, "theme-init.js"))).toBe(true);
-    expect(existsSync(join(out, "demo", "index.html"))).toBe(true);
+    expect(existsSync(join(out, "demo", "index.html"))).toBe(false);
+    expect(existsSync(join(out, "studio", "index.html"))).toBe(true);
     expect(existsSync(join(out, "inspect", "index.html"))).toBe(true);
     expect(existsSync(join(out, "notices.txt"))).toBe(true);
     expect(existsSync(join(out, "favicon.svg"))).toBe(true);
@@ -523,54 +540,23 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(noticesText).toContain("Martian Mono");
     expect(noticesText).toContain("SIL OPEN FONT LICENSE");
 
-    // Verify /demo/ offers v0.20.0 Riftbound, One Piece, and Yu-Gi-Oh! + local pack loader (no Toy practice radio),
-    // shares the adaptive 3-item brand header + light/dark toggle, and supports both videos and images.
-    const demoHtml = readFileSync(join(out, "demo", "index.html"), "utf-8");
-    const gamesMatch = demoHtml.match(/<meta name="cardvision-games" content="([^"]+)">/);
-    expect(gamesMatch).toBeTruthy();
-    const gamesList = JSON.parse(
-      gamesMatch![1]!.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"),
-    ) as Array<{ id: string; label: string; spatial?: string }>;
-    expect(gamesList.map((g) => g.id)).toEqual(["riftbound", "one-piece", "yugioh", "local"]);
-    expect(gamesList[0]!.label).toBe("RiftSight (Riftbound)");
-    expect(gamesList[1]!.label).toBe("Kenbunshoku (One Piece Card Game)");
-    expect(gamesList[2]!.label).toBe("DuelSight (Yu-Gi-Oh!)");
-    expect(gamesList[0]!.spatial).toContain("riftbound-spatial.json");
-    expect(gamesList[1]!.spatial).toContain("onepiece-spatial.json");
-    expect(gamesList[2]!.spatial).toContain("yugioh-spatial.json");
-    expect(demoHtml).toContain('<meta name="color-scheme" content="light dark">');
-    expect(demoHtml).toContain('src="/theme-init.js"');
-    expect(demoHtml).toContain('src="/theme-toggle.js"');
-    expect(demoHtml).toContain('id="theme-toggle"');
-    expect(demoHtml).toContain('id="demo-game-tabs"');
-    expect(demoHtml).toContain("Use your own video or image");
-    expect(demoHtml).toContain("Bushiroad");
-    expect(demoHtml).toContain("<title>Live demo | TabletopCV</title>");
-    expect(demoHtml).toContain('href="/demo-hosted.css"');
-    expect(demoHtml).toContain('id="demo-rail"');
-    expect(demoHtml).toContain("Load another game...");
-    expect(demoHtml).toContain("Using a different TCG?");
-    expect(demoHtml).not.toContain("Toy game (practice)");
-    expect(demoHtml).toContain('href="/docs/"');
-    expect(demoHtml).toContain("font-src 'self'");
-    expect(demoHtml).not.toContain("#documentation");
-    expect(demoHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
-    const demoNav = demoHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
-    expect(Array.from(demoNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
-
+    // Verify unified /studio/ and /inspect/ share the 3-item brand header + light/dark toggle,
+    // and legacy /demo/ HTML is no longer emitted.
     const inspectHtml = readFileSync(join(out, "inspect", "index.html"), "utf-8");
     expect(inspectHtml).toContain("<title>Vision Debug Inspector | TabletopCV</title>");
     expect(inspectHtml).toContain('<meta name="color-scheme" content="light dark">');
     expect(inspectHtml).toContain('id="theme-toggle"');
     expect(inspectHtml).toContain('src="/theme-toggle.js"');
+    expect(inspectHtml).toContain('href="/studio/"');
     expect(inspectHtml).toContain('href="/docs/"');
     expect(inspectHtml).toContain("Runs 100% in your browser. Nothing is uploaded.");
     expect(inspectHtml).toContain("/inspect/games/toy/release/release.json");
     expect(existsSync(join(out, "inspect", "games", "toy", "release", "release.json"))).toBe(true);
     expect(inspectHtml).not.toContain("#documentation");
+    expect(inspectHtml).not.toContain('href="/demo/"');
     expect(inspectHtml).toContain('target="_blank" rel="noopener noreferrer">GitHub</a>');
     const inspectNav = inspectHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
-    expect(Array.from(inspectNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
+    expect(Array.from(inspectNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Studio", "Docs", "GitHub"]);
 
     const studioHtml = readFileSync(join(out, "studio", "index.html"), "utf-8");
     expect(studioHtml).toContain("<title>Studio | TabletopCV</title>");
@@ -578,14 +564,19 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioHtml).toContain("Runs on your device");
     expect(studioHtml).toContain("Build a Game Pack");
     expect(studioHtml).toContain("Start Webcam");
+    expect(studioHtml).toContain("Try sample");
+    expect(studioHtml).toContain("Run live in browser");
+    expect(studioHtml).toContain("Selected card");
+    expect(studioHtml).toContain("Match replay");
+    expect(studioHtml).toContain("Timeline");
+    expect(studioHtml).toContain("Decklist");
     expect(studioHtml).toContain("Copy YouTube Chapters");
     expect(studioHtml).toContain("Export Decklist CSV");
-    expect(studioHtml).toContain("Download data");
+    expect(studioHtml).toContain("Download Replay JSON");
     expect(studioHtml).toContain("Import card list");
     expect(studioHtml).toContain("Pack size");
     expect(studioHtml).toContain("<details");
     expect(studioHtml).not.toContain("$0 server cost");
-    expect(studioHtml).not.toContain("Export JSON");
     expect(studioHtml).not.toContain("Import CSV (id,name,image)");
     expect(studioHtml).not.toContain("names-only vector index");
     expect(studioHtml).toContain("Test in Analyze");
@@ -594,7 +585,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioHtml).not.toMatch(/\sonclick="/i);
     expect(studioHtml).not.toContain("—");
     const studioNav = studioHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
-    expect(Array.from(studioNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
+    expect(Array.from(studioNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Studio", "Docs", "GitHub"]);
     expect(existsSync(join(out, "studio", "studio.js"))).toBe(true);
     expect(existsSync(join(out, "studio", "studio.css"))).toBe(true);
 
@@ -602,20 +593,22 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const studioCss = readFileSync(join(out, "studio", "studio.css"), "utf-8");
     expect(studioCss).toContain("width: fit-content");
     expect(studioCss).toContain("--error-fg");
+    expect(studioCss).toContain(".studio-rail-section,\n.studio-card,\n.studio-card-preview {\n  padding: 18px;\n}");
+    expect(studioCss).toContain(".studio-art-frame--landscape");
     const siteJsCheck = readFileSync(join(publicDir, "site.js"), "utf-8");
     expect(siteJsCheck).not.toContain("EXT_ID_STORE");
     expect(siteJsCheck).toContain("Object.hasOwn(PACK_DIRECTORY");
     expect(siteJsCheck).toContain("response?.ok === true");
 
     // Verify every top-level footer credits Bushiroad alongside Riot Games, Pokemon, Bandai, and Konami.
-    for (const rel of ["index.html", "packs/index.html", "privacy/index.html", "docs/index.html", "demo/index.html", "studio/index.html"]) {
+    for (const rel of ["index.html", "packs/index.html", "privacy/index.html", "docs/index.html", "studio/index.html"]) {
       expect(readFileSync(join(out, rel), "utf-8"), `${rel} footer must credit Bushiroad`).toContain("Bushiroad");
     }
 
     const docsOverviewHtml = readFileSync(join(out, "docs", "index.html"), "utf-8");
     expect(docsOverviewHtml).not.toContain("Chrome Mode A");
     const docsNav = docsOverviewHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
-    expect(Array.from(docsNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Demo", "Studio", "Docs", "GitHub"]);
+    expect(Array.from(docsNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Studio", "Docs", "GitHub"]);
 
     // Verify native /docs/ compilation: 31 curated sidebar pages, valid search index, internal link
     // verification, zero internal cws-reviewer-notes exposure, and all 17 Mermaid diagrams rendered
@@ -861,9 +854,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(existsSync(join(out, "media", "reel-web.mp4"))).toBe(true);
     expect(existsSync(join(out, "media", "walkthrough-web.mp4"))).toBe(true);
     expect(existsSync(join(out, "media", "walkthrough-poster.webp"))).toBe(true);
-    expect(existsSync(join(out, "demo", "sample-riftbound.webp"))).toBe(true);
-    expect(existsSync(join(out, "demo", "sample-onepiece.webp"))).toBe(true);
-    expect(existsSync(join(out, "demo", "sample-yugioh.webp"))).toBe(true);
+    expect(existsSync(join(out, "demo", "index.html"))).toBe(false);
     for (const g of fiveGames) {
       expect(existsSync(join(out, "media", "games", g.id, "still.webp"))).toBe(true);
       expect(existsSync(join(out, "media", "games", g.id, "thumbs", `${g.cardId}.webp`))).toBe(true);
@@ -883,14 +874,10 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(startHereHtml).toContain('src="/media/walkthrough-web.mp4"');
     expect(startHereHtml).toContain('poster="/media/walkthrough-poster.webp"');
 
-    const demoMediaHtml = readFileSync(join(out, "demo", "index.html"), "utf-8");
-    expect(demoMediaHtml).toContain("sample-riftbound.webp");
-    expect(demoMediaHtml).toContain("sample-onepiece.webp");
-    expect(demoMediaHtml).toContain("sample-yugioh.webp");
-    expect(demoMediaHtml).toContain("/media/games/riftbound/thumbs/OGN-251.webp");
-    expect(demoMediaHtml).toContain("/media/games/onepiece/thumbs/OP01-025.webp");
-    expect(demoMediaHtml).toContain("/media/games/yugioh/thumbs/LOB-005.webp");
-    expect(demoMediaHtml).toContain("img-src 'self' blob: data:");
+    const inspectMediaHtml = readFileSync(join(out, "inspect", "index.html"), "utf-8");
+    expect(inspectMediaHtml).toContain("/media/games/riftbound/still.webp");
+    expect(inspectMediaHtml).toContain("/media/games/onepiece/still.webp");
+    expect(inspectMediaHtml).toContain("/media/games/yugioh/still.webp");
 
     const manifestOut = JSON.parse(readFileSync(join(out, "media", "manifest.json"), "utf-8")) as {
       reel: string;

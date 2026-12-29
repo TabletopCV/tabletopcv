@@ -748,6 +748,10 @@ h1 {
   line-height: 1.35;
 }
 
+.thumb.thumb--landscape {
+  aspect-ratio: 88 / 63;
+}
+
 .thumb-img {
   position: absolute;
   inset: 0;
@@ -755,6 +759,10 @@ h1 {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.thumb.thumb--landscape .thumb-img {
+  object-fit: contain;
 }
 
 .thumb-placeholder {
@@ -1756,6 +1764,9 @@ h2 {
     gap: 14px;
     align-items: center;
     padding: 10px 14px;
+  }
+  .popout:has(.thumb--landscape) {
+    grid-template-columns: 88px minmax(0, 1fr);
   }
   .thumb {
     padding: 0;

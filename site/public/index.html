@@ -7,17 +7,17 @@
   <meta name="color-scheme" content="light dark">
   <script src="/theme-init.js"></script>
   <title>TabletopCV | Open card vision for any TCG</title>
-  <meta name="description" content="Hover any card in gameplay videos and streams to see what it is. Runs locally in browsers and Python. Zero cloud fees, zero training.">
+  <meta name="description" content="Recognize cards in match replays, live webcams, streams, and hover overlays. Runs locally in browsers and Python. Zero cloud fees.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://tabletop.cv/">
   <meta property="og:title" content="TabletopCV | Open card vision for any TCG">
-  <meta property="og:description" content="Hover any card in gameplay videos and streams to see what it is. Runs locally in browsers and Python. Zero cloud fees, zero training.">
+  <meta property="og:description" content="Recognize cards in match replays, live webcams, streams, and hover overlays. Runs locally in browsers and Python. Zero cloud fees.">
   <meta property="og:image" content="https://tabletop.cv/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="TabletopCV | Open card vision for any TCG">
-  <meta name="twitter:description" content="Hover any card in gameplay videos and streams to see what it is. Runs locally in browsers and Python. Zero cloud fees, zero training.">
+  <meta name="twitter:description" content="Recognize cards in match replays, live webcams, streams, and hover overlays. Runs locally in browsers and Python. Zero cloud fees.">
   <meta name="twitter:image" content="https://tabletop.cv/og-image.png">
   <!-- TABLETOPCV_MEDIA_META -->
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -43,7 +43,6 @@
         <span>tabletop<i class="tcv-node" aria-hidden="true"></i>cv</span>
       </a>
       <nav class="tcv-nav" aria-label="Primary">
-        <a href="/demo/">Demo</a>
         <a href="/studio/">Studio</a>
         <a href="/docs/">Docs</a>
         <a href="https://github.com/ryangswe/tabletopcv" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -66,11 +65,11 @@
       <div class="wrap">
         <h1 id="hero-title">Open card vision for <span class="lockon">any TCG.<b aria-hidden="true"><i></i><i></i><i></i><i></i></b></span></h1>
         <p class="lead">
-          Hover any card in gameplay videos and streams to see what it is. Runs locally in
-          browsers and Python. Zero cloud fees, zero training.
+          Recognize cards in match replays, live webcams, streams, and hover overlays. Runs locally
+          in browsers and Python. Zero cloud fees.
         </p>
         <div class="actions">
-          <a class="btn primary" href="/demo/">Try live demo</a>
+          <a class="btn primary" href="/studio/">Open Studio</a>
           <a class="btn" href="#start">Get started</a>
         </div>
 
@@ -249,20 +248,20 @@
 
         <div class="tabs">
           <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Choose how to use TabletopCV">
-            <button type="button" role="tab" id="tab-watch" aria-selected="true" focusgroupstart>Watch</button>
+            <button type="button" role="tab" id="tab-try" aria-selected="true" focusgroupstart>Try</button>
             <button type="button" role="tab" id="tab-create" aria-selected="false">Create</button>
             <button type="button" role="tab" id="tab-build" aria-selected="false">Build</button>
           </div>
 
           <div class="tab-panels">
-            <div role="tabpanel" id="panel-watch" aria-labelledby="tab-watch">
+            <div role="tabpanel" id="panel-try" aria-labelledby="tab-try">
               <div class="path-card">
                 <div class="path-prose">
-                  <h3>Watch gameplay videos with live card hovers.</h3>
+                  <h3>Interactive match replays, live webcam, and hover overlays.</h3>
                   <p>
-                    Install a community browser extension built on TabletopCV, or test Riftbound,
-                    One Piece, and Yu-Gi-Oh! live in your browser right now without installing
-                    anything.
+                    Open Studio to inspect sample matches right away, scrub your own match clips,
+                    run a live webcam, or export decklists and timestamps. Or try a community tool
+                    built on TabletopCV.
                   </p>
                 </div>
                 <ul class="watch-grid">
@@ -284,12 +283,12 @@
                   </li>
                 </ul>
                 <p class="watch-note">
-                  No browser extension for Pokémon or Vanguard yet. Communities can build one with
-                  the open toolkit.
+                  Use Studio for Riftbound, One Piece, Yu-Gi-Oh!, or any custom game pack. No
+                  install required.
                 </p>
                 <div class="path-actions">
-                  <a class="btn primary" href="/demo/">Try live demo</a>
-                  <a class="btn" href="/packs/">Build a game pack</a>
+                  <a class="btn primary" href="/studio/">Open Studio</a>
+                  <a class="btn" href="/packs/">Game packs</a>
                 </div>
               </div>
             </div>
@@ -298,15 +297,15 @@
               <div class="path-card">
                 <div class="path-create-split">
                   <div class="path-prose">
-                    <h3>Add card hovers to your own game.</h3>
+                    <h3>Power broadcasts, replays, and your own TCG.</h3>
                     <ol class="create-steps">
-                      <li><b>1</b><span>Put your card list (CSV) and a folder of card images in one folder.</span></li>
-                      <li><b>2</b><span>Add a short match recording. Nothing to train and no GPU required.</span></li>
-                      <li><b>3</b><span>Point Claude Code or Codex at the repo guide to build a pack, then load it in the demo.</span></li>
+                      <li><b>1</b><span>Drop a folder of card images in Studio or pair a CSV card list with your art.</span></li>
+                      <li><b>2</b><span>Build a verified pack in minutes with no training and no GPU required.</span></li>
+                      <li><b>3</b><span>Load it in Studio for replays and webcam, feed OBS broadcast overlays, or expose the local HTTP API.</span></li>
                     </ol>
                     <div class="path-actions">
-                      <a class="btn primary" href="/docs/start-here/">Read start guide</a>
-                      <a class="btn" href="/packs/">Build a game pack</a>
+                      <a class="btn primary" href="/studio/#build">Build in Studio</a>
+                      <a class="btn" href="/docs/start-here/">Read start guide</a>
                     </div>
                   </div>
                   <!-- TABLETOPCV_WALKTHROUGH_MEDIA -->
@@ -355,7 +354,7 @@ const hit = hoverAt(analysis, pointerX, pointerY);</code></pre>
                   </div>
 
                   <div class="code-group">
-                    <p class="code-label">Python CLI (zero GPU required)</p>
+                    <p class="code-label">Python CLI &amp; local REST API (zero GPU required)</p>
                     <div class="code-block copyable">
                       <span class="copy">
                         <button type="button" class="copy-button" command="--copy" commandfor="code-cli" aria-label="Copy Python CLI quickstart">
@@ -366,13 +365,14 @@ const hit = hoverAt(analysis, pointerX, pointerY);</code></pre>
                       </span>
                       <pre tabindex="0"><code id="code-cli">python -m pip install "tabletopcv[video]"
 tabletopcv fetch-weights "$HOME/Downloads/tabletopcv-weights"
-tabletopcv try "$GAME/cards.csv" --images "$GAME/images" --video "$GAME/video.mp4" --weights "$HOME/Downloads/tabletopcv-weights"</code></pre>
+tabletopcv serve "$GAME/release" --port 8765</code></pre>
                     </div>
                   </div>
                 </div>
 
                 <div class="starter-links">
                   <span class="starter-label">Starter recipes &amp; docs:</span>
+                  <a href="/docs/serve/">Local HTTP API</a>
                   <a href="https://github.com/ryangswe/tabletopcv/tree/main/examples/web-hover" target="_blank" rel="noopener noreferrer">Web hover overlay</a>
                   <a href="https://github.com/ryangswe/tabletopcv/tree/main/examples/broadcast-scanner" target="_blank" rel="noopener noreferrer">OBS broadcast scanner</a>
                   <a href="https://github.com/ryangswe/tabletopcv/tree/main/examples/vod-timeline" target="_blank" rel="noopener noreferrer">Match VOD timeline</a>

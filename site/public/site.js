@@ -83,7 +83,7 @@ function svgEl(tag, attrs = {}) {
   return el;
 }
 
-function updatePopout({ name, cardId, state, meta, thumbUrl }) {
+function updatePopout({ name, cardId, state, meta, thumbUrl, landscape }) {
   const popout = document.getElementById("stage-popout");
   const nameEl = document.getElementById("r-name");
   const idEl = document.getElementById("r-id");
@@ -99,14 +99,33 @@ function updatePopout({ name, cardId, state, meta, thumbUrl }) {
   if (thumbWrap) {
     const existing = thumbWrap.querySelector("img.thumb-img");
     const safeThumb = safeMediaUrl(thumbUrl);
+    const hintedLandscape = Boolean(landscape);
     if (safeThumb) {
       const img = existing instanceof HTMLImageElement ? existing : document.createElement("img");
       img.className = "thumb-img";
       img.alt = `${name} (${cardId})`;
-      img.src = safeThumb;
+      thumbWrap.dataset.activeThumb = safeThumb;
+      thumbWrap.classList.toggle("thumb--landscape", hintedLandscape);
+
+      const syncAspect = () => {
+        if (thumbWrap.dataset.activeThumb !== safeThumb) return;
+        const naturalLandscape =
+          img.naturalWidth > 0 && img.naturalHeight > 0 && img.naturalWidth > img.naturalHeight;
+        thumbWrap.classList.toggle("thumb--landscape", hintedLandscape || naturalLandscape);
+      };
+      img.onload = syncAspect;
+
+      if (img.getAttribute("src") !== safeThumb) {
+        img.src = safeThumb;
+      }
+      if (img.complete && img.naturalWidth > 0) {
+        syncAspect();
+      }
       if (!existing) thumbWrap.prepend(img);
       if (fallback) fallback.hidden = true;
     } else {
+      delete thumbWrap.dataset.activeThumb;
+      thumbWrap.classList.remove("thumb--landscape");
       if (existing) existing.remove();
       if (fallback) fallback.hidden = false;
     }
@@ -521,6 +540,7 @@ function initRealMediaStage(manifest) {
         state: card.state || "locked",
         meta,
         thumbUrl: card.thumb || null,
+        landscape: Boolean(card.landscape),
       });
     }
 
@@ -603,9 +623,10 @@ function initPathTabs() {
     panels[i].addEventListener("beforematch", () => activate(tabs[i]));
   }
 
-  // Deep-link hash support (#watch, #create, #build) so links like /#create open the walkthrough tab directly.
+  // Deep-link hash support (#try, #watch alias, #create, #build) so links open the tab directly.
   const activateFromHash = () => {
-    const slug = location.hash.replace(/^#/, "").toLowerCase();
+    const rawSlug = location.hash.replace(/^#/, "").toLowerCase();
+    const slug = rawSlug === "watch" ? "try" : rawSlug;
     if (!slug) return;
     const match = tabs.find((tab) => tab.id === `tab-${slug}`);
     if (!match) return;
@@ -926,7 +947,7 @@ function initPackDirectory() {
 
       if (status instanceof HTMLElement) {
         status.textContent = copied
-          ? "Copied pack URL. Open TabletopCV Pack Manager, choose Add Pack by HTTPS URL, or install the Chrome extension when live."
+          ? `Copied ${entry.name} pack URL. Paste it into any TabletopCV-compatible tool or local server.`
           : `Pack URL: ${entry.url}`;
         status.dataset.tone = copied ? "info" : "warn";
         status.hidden = false;

@@ -7,7 +7,7 @@
 //   /docs/        — Native static docs compiled from `docs/*.md` with build-time Mermaid SVGs & search
 //   /brand.css    — Shared brand tokens, self-hosted variable @font-face rules, and top nav bar
 //   /fonts/*      — Self-hosted Latin variable .woff2 fonts (Bricolage Grotesque, Inter, Martian Mono)
-//   /demo/        — Hosted dual-tier WebGPU/WASM hover demo (One Piece first, Local, Toy practice)
+//   /studio/      - Unified Studio: instant sample stage, replay timeline, webcam & Pack v1 builder
 //   /inspect/     — Hosted Vision Debug Inspector (4-corner quads, hands, BoardGraph, local spatial)
 //   /media/*      — Optional deploy-time real match stills, card art thumbs, and 0:36 Hero Reel (--media)
 //   /lib/         — Shared ONNX Runtime Web JS loader (and <=25 MiB binaries)
@@ -21,7 +21,7 @@
 //   node site/build.mjs --toy /tmp/tabletopcv-toy [--media DIR] [--out site/dist]
 
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -68,7 +68,6 @@ const FONT_ASSETS = [
 let resvgInitPromise = null;
 
 function adaptiveBrandHeader(activeRoute, repoUrl) {
-  const demoCurrent = activeRoute === "demo" ? ' aria-current="page"' : "";
   const studioCurrent = activeRoute === "studio" ? ' aria-current="page"' : "";
   return `<header class="tcv-header">
   <div class="tcv-header-inner">
@@ -83,7 +82,6 @@ function adaptiveBrandHeader(activeRoute, repoUrl) {
       <span>tabletop<i class="tcv-node" aria-hidden="true"></i>cv</span>
     </a>
     <nav class="tcv-nav" aria-label="Primary">
-      <a href="/demo/"${demoCurrent}>Demo</a>
       <a href="/studio/"${studioCurrent}>Studio</a>
       <a href="/docs/">Docs</a>
       <a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -638,6 +636,14 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
       `<img class="stage-still" id="stage-still" src="${escapeAttr(defaultGame.still)}"${widthAttr}${heightAttr} fetchpriority="high" decoding="async" alt="${escapeAttr(`${defaultGame.label} real tabletop gameplay frame`)}">`,
       "index.html",
     );
+    if (defaultCard?.landscape) {
+      indexHtml = replaceOnce(
+        indexHtml,
+        '<div class="thumb" id="popout-thumb">',
+        '<div class="thumb thumb--landscape" id="popout-thumb">',
+        "index.html",
+      );
+    }
     indexHtml = replaceOnce(
       indexHtml,
       "<!-- TABLETOPCV_HERO_THUMB -->",
@@ -665,183 +671,9 @@ export async function buildSite({ toy, toyPack = null, media = null, out = join(
   writeFileSync(join(out, "og-image.png"), await renderOgPng(browserRequire));
   writeFileSync(join(out, "notices.txt"), `${notices.noticesFor(browserRoot).trimEnd()}\n\n${fontNotices.join("\n")}`, "utf-8");
 
-  // 3. Build hosted /demo/ reusing browser/scripts/pages.mjs with v0.20.0 universal Riftbound,
-  //    One Piece, and Yu-Gi-Oh! (sharing one cached ONNX weight download) + local pack loader,
-  //    with preloaded sample match frames and preview card art when --media is provided.
-  const demoDir = join(out, "demo");
+  // 3. Bundle unified /studio/ and hosted /inspect/ (Vision Debug Inspector).
+  //    Legacy /demo/* requests 301-redirect to /studio/ in site/worker/handler.ts.
   const demoSamples = mediaBundle?.demoSamples ?? {};
-  const hasSamples = Object.keys(demoSamples).length > 0;
-  await pages.buildPages({
-    games: "riftbound,one-piece,yugioh,local",
-    ...(hasSamples ? { samples: demoSamples } : {}),
-    out: demoDir,
-  });
-
-  // Unify /demo/index.html on the shared adaptive 3-item brand header (+ theme toggle),
-  // multi-game switcher, 2-column stage+rail layout, self-hosted fonts, and favicon.
-  let demoHtml = readFileSync(join(demoDir, "index.html"), "utf-8");
-  demoHtml = replaceOnce(
-    demoHtml,
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">\n<meta name="color-scheme" content="light dark">\n<script src="/theme-init.js"></script>',
-    "demo/index.html",
-  );
-  demoHtml = replaceOnce(demoHtml, "<title>Card recognition demo</title>", "<title>Live demo | TabletopCV</title>", "demo/index.html");
-  demoHtml = replaceOnce(
-    demoHtml,
-    "style-src 'self'; base-uri 'none'",
-    "style-src 'self'; font-src 'self'; base-uri 'none'",
-    "demo/index.html",
-  );
-  demoHtml = replaceOnce(
-    demoHtml,
-    '<link rel="icon" href="data:,">\n<link rel="stylesheet" href="theme.css">\n<link rel="stylesheet" href="demo.css">',
-    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="stylesheet" href="/brand.css">\n<link rel="stylesheet" href="theme.css">\n<link rel="stylesheet" href="demo.css">\n<link rel="stylesheet" href="/demo-hosted.css">',
-    "demo/index.html",
-  );
-  const demoHeadNeedle = `<body>
-<header class="page-head">
-  <div>
-    <h1>Card recognition demo</h1>
-    <p class="lede">Drop a video or screenshot of a game, then hover a card to see its name. Nothing leaves this computer.</p>
-    <p id="hosted-note" class="lede" hidden></p>
-  </div>
-  ${pages.HOSTED_LINKS}
-</header>
-
-<main id="page" data-step="file">`;
-  const hasSampleLead = hasSamples
-    ? `Real match frames for Riftbound, One Piece, and Yu-Gi-Oh! are ready to test. <span class="tcv-hov">Hover or click any card</span><span class="tcv-tap">Tap any card</span> to see it recognized live. Nothing leaves this computer.`
-    : `Drop a video or screenshot of a Riftbound, One Piece, or Yu-Gi-Oh! match, then <span class="tcv-hov">hover or click a card</span><span class="tcv-tap">tap a card</span> to see its name. Nothing leaves this computer.`;
-  demoHtml = replaceOnce(
-    demoHtml,
-    demoHeadNeedle,
-    `<body class="tcv-demo-page">
-${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
-<div class="tcv-demo-wrap">
-<header class="tcv-demo-head">
-  <h1>Card recognition demo</h1>
-  <p class="lede">${hasSampleLead}</p>
-  <p id="hosted-note" class="lede" hidden></p>
-</header>
-
-<div class="demo-game-bar" role="group" aria-label="Active game model">
-  <div id="demo-game-tabs" class="demo-game-tabs" role="tablist" aria-label="Choose a supported game">
-    <button type="button" class="demo-game-tab" role="tab" aria-selected="true" data-game-id="riftbound">Riftbound</button>
-    <button type="button" class="demo-game-tab" role="tab" aria-selected="false" data-game-id="one-piece">One Piece</button>
-    <button type="button" class="demo-game-tab" role="tab" aria-selected="false" data-game-id="yugioh">Yu-Gi-Oh!</button>
-  </div>
-  <button id="local-toggle" class="demo-local-toggle" type="button" aria-expanded="false" hidden>Load another game...</button>
-</div>
-
-<main id="page" data-step="file">`,
-    "demo/index.html",
-  );
-  // Wrap the stage + right control rail cleanly inside `.demo-workbench` and move `#all-boxes` into the rail.
-  demoHtml = replaceOnce(
-    demoHtml,
-    `  <!-- The file step. The stage is the drop zone: choosing or dropping a file starts. -->
-  <section id="stage" class="stage" data-holds="drop" aria-label="The file">`,
-    `  <div class="demo-workbench">
-  <div class="demo-stage-col">
-  <section id="stage" class="stage" data-holds="drop" aria-label="Match frame stage">`,
-    "demo/index.html",
-  );
-  demoHtml = replaceOnce(
-    demoHtml,
-    `      <p id="hint" class="hint" hidden>Move over a face-up card</p>
-    </div>`,
-    `      <span id="stage-badge" class="demo-stage-badge" hidden>Sample match frame</span>
-      <p id="hint" class="hint" hidden><span class="tcv-hov">Hover or click a card</span><span class="tcv-tap">Tap a card</span></p>
-    </div>`,
-    "demo/index.html",
-  );
-  demoHtml = replaceOnce(
-    demoHtml,
-    `  <div id="file-bar" class="bar" hidden>
-    <span id="file-name" class="file-name"></span>
-    <span id="file-note" class="quiet"></span>
-    <button id="change-file" class="button" type="button">Change file</button>
-    <label class="check"><input id="all-boxes" type="checkbox"> Show detected boxes</label>
-  </div>`,
-    `  <div id="file-bar" class="bar" hidden>
-    <span id="file-name" class="file-name"></span>
-    <span id="file-note" class="quiet"></span>
-    <button id="change-file" class="button" type="button">Change file</button>
-  </div>
-  </div>
-
-  <aside id="demo-rail" class="demo-rail" aria-label="Model status and file controls">
-    <p id="rail-state" class="rail-status" data-tone="busy" role="status">
-      <i class="rail-dot" aria-hidden="true"></i>
-      <span id="rail-state-text">Loading Riftbound models (~32 MB, cached across games)...</span>
-      <span id="rail-progress" class="rail-progress"></span>
-    </p>
-    <div class="rail-actions">
-      <button id="rail-choose-clip" class="rail-btn rail-btn--primary" type="button">Use your own video or image</button>
-      <button id="rail-back-sample" class="rail-btn" type="button" hidden>Back to sample</button>
-    </div>
-    <p id="rail-help" class="rail-help">Drop any Riftbound video or screenshot on the frame. Starts recognizing live, no extra files needed.</p>
-    <label class="rail-boxes"><input id="all-boxes" type="checkbox"> Show detected boxes</label>
-    <ul id="rail-facts" class="rail-facts">
-      <li>Names only on uploaded files: no card art is downloaded for custom clips.</li>
-      <li>Unofficial fan project, not endorsed by Riot Games.</li>
-      <li><a href="${pages.DEMO_V020_PAGE}" target="_blank" rel="noopener noreferrer">Models: TabletopCV v0.20.0 universal + Riftbound names-only bank (Apache-2.0)</a></li>
-    </ul>
-  </aside>
-  </div>`,
-    "demo/index.html",
-  );
-  demoHtml = replaceOnce(
-    demoHtml,
-    `  <details id="options" class="disclosure">`,
-    `  <div class="demo-disclosures">\n  <details id="options" class="disclosure">`,
-    "demo/index.html",
-  );
-  demoHtml = replaceOnce(
-    demoHtml,
-    `  </details>
-</main>`,
-    `  </details>
-  </div>
-</main>
-
-<section class="demo-pack-banner" aria-labelledby="demo-next-title">
-  <div class="demo-pack-copy">
-    <h2 id="demo-next-title">Using a different TCG?</h2>
-    <p>Build a local pack from your card images (zero training, no GPU), then click <strong>Load another game...</strong> above.</p>
-  </div>
-  <div class="demo-pack-actions">
-    <a class="demo-cta demo-cta--primary" href="/docs/start-here/">Read the guide</a>
-    <a class="demo-cta" href="/#create">Watch 0:33 walkthrough</a>
-  </div>
-</section>
-
-<footer class="demo-footer">
-  <div class="demo-footer-links">
-    <a href="/inspect/">Replay inspector</a>
-    <a href="/packs/">Build a game pack</a>
-    <a href="https://discord.gg/dsmmyU6RTG" target="_blank" rel="noopener noreferrer">Discord</a>
-    <a href="/notices.txt">Third-party notices</a>
-    <a href="/privacy/">Privacy</a>
-  </div>
-  <p class="demo-footer-note">
-    Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Riot Games,
-    The Pokémon Company, Bandai, Konami, or Bushiroad.
-  </p>
-</footer>
-</div>`,
-    "demo/index.html",
-  );
-  demoHtml = replaceOnce(
-    demoHtml,
-    '<script type="module" src="demo.js"></script>',
-    '<script type="module" src="/theme-toggle.js"></script>\n<script type="module" src="demo.js"></script>',
-    "demo/index.html",
-  );
-  writeFileSync(join(demoDir, "index.html"), demoHtml, "utf-8");
-
-  // 4. Bundle hosted /inspect/ (Vision Debug Inspector) with shared adaptive brand header & fonts.
   const shared = {
     bundle: true,
     format: "esm",
@@ -873,19 +705,19 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
       label: "RiftSight (Riftbound)",
       releaseUrl: `${demoV020Base}/riftbound-release.json`,
       spatialUrl: `${demoV020Base}/riftbound-spatial.json`,
-      ...(demoSamples.riftbound ? { sampleFile: "/demo/sample-riftbound.webp", sampleName: "sample-riftbound.webp" } : {}),
+      ...(demoSamples.riftbound ? { sampleFile: "/media/games/riftbound/still.webp", sampleName: "riftbound-still.webp" } : {}),
     },
     {
       label: "Kenbunshoku (One Piece Card Game)",
       releaseUrl: `${demoV020Base}/onepiece-release.json`,
       spatialUrl: `${demoV020Base}/onepiece-spatial.json`,
-      ...(demoSamples["one-piece"] ? { sampleFile: "/demo/sample-onepiece.webp", sampleName: "sample-onepiece.webp" } : {}),
+      ...(demoSamples["one-piece"] ? { sampleFile: "/media/games/onepiece/still.webp", sampleName: "onepiece-still.webp" } : {}),
     },
     {
       label: "DuelSight (Yu-Gi-Oh!)",
       releaseUrl: `${demoV020Base}/yugioh-release.json`,
       spatialUrl: `${demoV020Base}/yugioh-spatial.json`,
-      ...(demoSamples.yugioh ? { sampleFile: "/demo/sample-yugioh.webp", sampleName: "sample-yugioh.webp" } : {}),
+      ...(demoSamples.yugioh ? { sampleFile: "/media/games/yugioh/still.webp", sampleName: "yugioh-still.webp" } : {}),
     },
     {
       label: "Toy game (practice)",
@@ -929,7 +761,7 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
   inspectHtml = replaceOnce(
     inspectHtml,
     `<span class="page-links">\n    <a class="quiet" href="./">Demo page</a>\n    <a class="quiet" href="score.html">Scoring page</a>\n  </span>`,
-    `<span class="page-links">\n    <a class="quiet" href="/demo/">Live demo</a>\n    <a class="quiet" href="/notices.txt">Third-party notices</a>\n  </span>`,
+    `<span class="page-links">\n    <a class="quiet" href="/studio/">Studio</a>\n    <a class="quiet" href="/notices.txt">Third-party notices</a>\n  </span>`,
     "inspect/index.html",
   );
   inspectHtml = replaceOnce(
@@ -940,13 +772,13 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
   );
   writeFileSync(join(out, "inspect", "index.html"), inspectHtml, "utf-8");
 
-  // 5. Share ONNX Runtime Web assets across /lib/ and /demo/lib/, chunking >20 MiB WASM binaries
+  // 4. Ship shared ONNX Runtime Web JSEP assets under /lib/, chunking >20 MiB WASM binaries
   //    into <14 MiB static parts so every uploaded file stays strictly under Cloudflare's 25 MiB cap.
   const ortDist = dirname(browserRequire.resolve("onnxruntime-web"));
-  const demoLibFiles = readdirSync(join(demoDir, "lib")).filter((f) => f.startsWith("ort-wasm-"));
+  const ortLibFiles = ["ort-wasm-simd-threaded.jsep.mjs", "ort-wasm-simd-threaded.jsep.wasm"];
   const chunkManifest = {};
 
-  for (const name of demoLibFiles.sort()) {
+  for (const name of ortLibFiles) {
     const srcPath = join(ortDist, name);
     const size = statSync(srcPath).size;
     if (name.endsWith(".wasm") && size > SPLIT_THRESHOLD_BYTES) {
@@ -970,9 +802,6 @@ ${adaptiveBrandHeader("demo", pages.REPOSITORY_URL)}
         parts,
       };
       chunkManifest[`/lib/${name}`] = entry;
-      chunkManifest[`/demo/lib/${name}`] = entry;
-      // Remove the >25 MiB raw copy from /demo/lib/ — Worker streams it from /_chunks/.
-      unlinkSync(join(demoDir, "lib", name));
     } else {
       copyFileSync(srcPath, join(out, "lib", name));
     }

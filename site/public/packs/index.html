@@ -42,7 +42,6 @@
         <span>tabletop<i class="tcv-node" aria-hidden="true"></i>cv</span>
       </a>
       <nav class="tcv-nav" aria-label="Primary">
-        <a href="/demo/">Demo</a>
         <a href="/studio/">Studio</a>
         <a href="/docs/">Docs</a>
         <a href="https://github.com/ryangswe/tabletopcv" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -81,7 +80,7 @@
         <h2 id="community-packs-title">Community Packs</h2>
         <p class="packs-intro">
           Card names only · zero card artwork · open source (Apache-2.0).
-          Add a verified pack to the TabletopCV extension or copy its link to try it locally.
+          Open any pack in Studio for match replays and webcam analysis, or copy its link for local tools.
         </p>
 
         <div class="pack-grid" id="pack-directory-grid">
@@ -101,7 +100,7 @@
             </div>
             <div>
               <div class="pack-actions">
-                <button type="button" class="btn primary pack-install-btn" data-pack-key="toy">Add to TabletopCV</button>
+                <button type="button" class="btn primary pack-install-btn" data-pack-key="toy">Copy pack URL</button>
                 <a class="btn" href="/packs/toy/tabletopcv-pack.json">Manifest</a>
               </div>
               <p class="pack-status" role="status" aria-live="polite" hidden></p>
@@ -124,8 +123,8 @@
             </div>
             <div>
               <div class="pack-actions">
-                <button type="button" class="btn primary pack-install-btn" data-pack-key="riftbound">Add to TabletopCV</button>
-                <a class="btn" href="/studio/">Test in Studio</a>
+                <a class="btn primary" href="/studio/?game=riftbound">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="riftbound">Copy pack URL</button>
               </div>
               <p class="pack-status" role="status" aria-live="polite" hidden></p>
             </div>
@@ -147,8 +146,8 @@
             </div>
             <div>
               <div class="pack-actions">
-                <button type="button" class="btn primary pack-install-btn" data-pack-key="onepiece">Add to TabletopCV</button>
-                <a class="btn" href="/studio/">Test in Studio</a>
+                <a class="btn primary" href="/studio/?game=onepiece">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="onepiece">Copy pack URL</button>
               </div>
               <p class="pack-status" role="status" aria-live="polite" hidden></p>
             </div>
@@ -160,7 +159,7 @@
                 <h3>Yu-Gi-Oh!</h3>
                 <span class="pack-badge">Community</span>
               </div>
-              <p>Names-only reference pack covering Yu-Gi-Oh! printings for local hover recognition.</p>
+              <p>Names-only reference pack covering Yu-Gi-Oh! printings for local replay and webcam recognition.</p>
               <dl class="pack-facts">
                 <div><dt>Indexed cards</dt><dd>14,606</dd></div>
                 <div><dt>Detail matching</dt><dd>Base</dd></div>
@@ -170,8 +169,8 @@
             </div>
             <div>
               <div class="pack-actions">
-                <button type="button" class="btn primary pack-install-btn" data-pack-key="yugioh">Add to TabletopCV</button>
-                <a class="btn" href="/studio/">Test in Studio</a>
+                <a class="btn primary" href="/studio/?game=yugioh">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="yugioh">Copy pack URL</button>
               </div>
               <p class="pack-status" role="status" aria-live="polite" hidden></p>
             </div>
@@ -195,8 +194,8 @@
           folder import or static HTTPS hosting without copying model binaries.
         </p>
         <p class="packs-builder-note">
-          A TabletopCV browser extension that loads these packs on YouTube and Twitch is in Chrome
-          Web Store review. Packs you build now will work in it.
+          Load packs you build directly in Studio for match replays and webcam analysis, in your own
+          OBS overlays via <code>tabletopcv serve</code>, or in community browser extensions.
         </p>
 
         <div class="path-card">

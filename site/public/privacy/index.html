@@ -42,7 +42,6 @@
         <span>tabletop<i class="tcv-node" aria-hidden="true"></i>cv</span>
       </a>
       <nav class="tcv-nav" aria-label="Primary">
-        <a href="/demo/">Demo</a>
         <a href="/studio/">Studio</a>
         <a href="/docs/">Docs</a>
         <a href="https://github.com/ryangswe/tabletopcv" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -100,9 +99,9 @@
       <div class="wrap privacy-prose">
         <h2 id="website-title">1. Website (tabletop.cv)</h2>
         <p>
-          This section applies to <code>https://tabletop.cv</code>, including <code>/demo/</code>,
+          This section applies to <code>https://tabletop.cv</code>, including <code>/studio/</code>,
           <code>/inspect/</code>, <code>/packs/</code>, <code>/docs/</code>, and
-          <code>/privacy/</code>.
+          <code>/privacy/</code>. Legacy <code>/demo/</code> links redirect to <code>/studio/</code>.
         </p>
         <ul class="privacy-list">
           <li>
@@ -116,16 +115,17 @@
             you clear site data.
           </li>
           <li>
-            <strong>100% local video and image recognition:</strong> Files, frames, and local folders
-            you load into <code>/demo/</code> or <code>/inspect/</code> are processed locally in
-            browser memory and are never uploaded to any server.
+            <strong>100% local video, image, and webcam recognition:</strong> Files, frames, webcam
+            feeds, and local folders you load into <code>/studio/</code> or <code>/inspect/</code>
+            are processed locally in browser memory and are never uploaded to any server.
           </li>
           <li>
-            <strong>External downloads only when you trigger them:</strong> Opening
-            <code>/demo/</code> with the One Piece preset fetches the pinned open-source model
-            weights and reference bank directly from Hugging Face (<code>huggingface.co</code> and
-            <code>*.hf.co</code>). Entering a release URL in <code>/inspect/</code> fetches only the
-            URL you provide.
+            <strong>External downloads only when you trigger them:</strong> Running live recognition
+            in <code>/studio/</code> fetches the pinned open-source model weights and reference bank
+            directly from Hugging Face (<code>huggingface.co</code> and <code>*.hf.co</code>).
+            Card artwork previews load directly from their source hosts (for example,
+            <code>assets.riftsight.gg</code> for Riftbound) only when displayed. Entering a release
+            URL in <code>/inspect/</code> fetches only the URL you provide.
           </li>
           <li>
             <strong>Edge hosting metadata:</strong> <code>tabletop.cv</code> is served through
