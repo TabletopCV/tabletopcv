@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Thin Mode A v0.1 pack verification & remote fetch adapter over `@tabletopcv/core`'s Pack v1
-// primitives. Enforces namesOnly-only, universal-v0.20 profile, canonical-URL pack keys,
+// primitives. Enforces namesOnly-only, universal-v0.24 profile, canonical-URL pack keys,
 // HTTPS-only redirects with CORS `*`, and Consent Card origin/matcher diffs.
 
 import {
@@ -315,7 +315,7 @@ export interface PreflightResult {
 
 /**
  * Step 1 of remote pack install: fetch ONLY `tabletopcv-pack.json` (<= 256 KiB, CORS `*`,
- * HTTPS-only redirects), validate strictly for Mode A v0.1 (`namesOnly`, `universal-v0.20`),
+ * HTTPS-only redirects), validate strictly for Mode A v0.1 (`namesOnly`, `universal-v0.24`),
  * and build the Consent Card summary before downloading any heavy binary assets.
  */
 export async function preflightRemotePack(

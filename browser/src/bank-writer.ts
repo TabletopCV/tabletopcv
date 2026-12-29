@@ -29,7 +29,7 @@ import { externalIdsError, sha256HexWebCrypto } from "./release.js";
 
 const BANK_MAGIC_PREFIX = [0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00] as const;
 const ART_VERSION_RE = /^[0-9a-f]{16}$/;
-const DEFAULT_RECOGNIZER_ID = "univ-occ-v2-dinov2-s";
+const DEFAULT_RECOGNIZER_ID = "univ-occ-v4b-soup50-dinov2-s";
 const DEFAULT_PREPROCESSING: PreprocessingId = "dinov2_224";
 const DEFAULT_DIM = 256;
 const DEFAULT_BATCH_SIZE = 8;

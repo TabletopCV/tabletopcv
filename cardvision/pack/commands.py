@@ -75,7 +75,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     build_p.add_argument(
         "--model-profile",
         metavar="PROFILE",
-        help="target universal model profile key (default: inferred from recognizer, e.g. universal-v0.20)",
+        help="target universal model profile key (default: inferred from recognizer, e.g. universal-v0.24)",
     )
     build_p.add_argument(
         "--twitch-category",

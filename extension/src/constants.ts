@@ -18,7 +18,7 @@ export const COMMUNITY_PACKS_URL = `${EXTERNAL_CONNECTABLE_ORIGIN}/packs/`;
 /** Browser-based Pack v1 builder (no CLI required). */
 export const PACK_STUDIO_URL = `${EXTERNAL_CONNECTABLE_ORIGIN}/studio/#build`;
 
-/** Model profile supported by bundled universal v0.20.0 weights. */
+/** Model profile supported by bundled universal v0.24.0 weights. */
 export const SUPPORTED_MODEL_PROFILE = UNIVERSAL_MODEL_PROFILE;
 
 /** Hard watchdog timeout (ms) before terminating an isolated untrusted-pack parse worker. */
@@ -47,12 +47,12 @@ export const STORAGE_KEYS = Object.freeze({
   packRevision: "tabletopcv.packRevision.v1",
 });
 
-/** Pinned universal v0.20.0 ONNX weights (mirrors cardvision/release_assets.py). */
+/** Pinned universal v0.24.0 ONNX weights (mirrors cardvision/release_assets.py). */
 export const PINNED_WEIGHTS = Object.freeze({
   recognizer: Object.freeze({
     name: "universal_dinov2_s_spatial.onnx",
     bytes: 22331558,
-    sha256: "bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06",
+    sha256: "705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8",
   }),
   detectorS: Object.freeze({
     name: "yolox_s_quad_v3_960x544-int8w.onnx",

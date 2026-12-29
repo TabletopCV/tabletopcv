@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -20,7 +21,7 @@ from cardvision.detect import Detector
 from cardvision.evaluate.config import open_configuration, spec_from_release
 from cardvision.infer.pipeline import Pipeline
 from cardvision.pack.build import PACK_MANIFEST_NAME, resolve_release_dir, slugify_pack_id
-from cardvision.pack.schema import UNIVERSAL_MODEL_PROFILE
+from cardvision.pack.schema import UNIVERSAL_MODEL_PROFILE, UNIVERSAL_MODEL_PROFILE_V020
 from cardvision.pack.verify import verify_local_pack
 from cardvision.recognize import AcceptRule, Recognizer
 from cardvision.recognize.recognizer import declared_contract
@@ -161,19 +162,62 @@ class ServeRegistry:
         raise ValueError(f"game is required when multiple games are loaded (available: {avail})")
 
 
-def _select_bank_for_session(manifest: dict[str, Any], rec_dim: int) -> dict[str, Any]:
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+_RELEASE_FOR_PROFILE: dict[str, str] = {
+    UNIVERSAL_MODEL_PROFILE: release_assets.RELEASE_TAG,
+    UNIVERSAL_MODEL_PROFILE_V020: release_assets.V020_RELEASE_TAG,
+}
+
+
+def _preferred_profile_for_recognizer(rec_sha256: str | None) -> str | None:
+    v024_rec_sha = next((a.sha256 for a in release_assets.ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME), None)
+    v020_rec_sha = next((a.sha256 for a in release_assets.V020_ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME), None)
+    if rec_sha256 is not None and rec_sha256 == v020_rec_sha:
+        return UNIVERSAL_MODEL_PROFILE_V020
+    if rec_sha256 is not None and rec_sha256 == v024_rec_sha:
+        return UNIVERSAL_MODEL_PROFILE
+    return None
+
+
+def _select_bank_for_session(
+    manifest: dict[str, Any],
+    rec_dim: int,
+    *,
+    preferred_profile: str | None = UNIVERSAL_MODEL_PROFILE,
+) -> dict[str, Any]:
     banks = manifest["banks"]
-    for entry in banks:
-        if entry.get("modelProfile") == UNIVERSAL_MODEL_PROFILE and int(entry["dim"]) == rec_dim:
-            return entry
+    if preferred_profile is not None:
+        for entry in banks:
+            if entry.get("modelProfile") == preferred_profile and int(entry["dim"]) == rec_dim:
+                return entry
     matching = [entry for entry in banks if int(entry["dim"]) == rec_dim]
+    if (
+        preferred_profile in _RELEASE_FOR_PROFILE
+        and matching
+        and all(entry.get("modelProfile") in _RELEASE_FOR_PROFILE for entry in matching)
+    ):
+        other_profiles = sorted({str(entry["modelProfile"]) for entry in matching})
+        hint_tag = _RELEASE_FOR_PROFILE[other_profiles[0]]
+        profiles = ", ".join(other_profiles)
+        raise ServeLoadError(
+            f"pack {manifest['packId']!r} targets {profiles} (dim {rec_dim}), which does not match "
+            f"the loaded {preferred_profile!r} recognizer; run `tabletopcv fetch-weights --release {hint_tag}` "
+            "or use a pack built for the loaded model profile"
+        )
     if len(matching) == 1:
         return matching[0]
     if len(matching) > 1:
         profiles = ", ".join(b["modelProfile"] for b in matching)
+        wanted = f" and none uses {preferred_profile!r}" if preferred_profile is not None else ""
         raise ServeLoadError(
-            f"pack {manifest['packId']!r} has multiple banks matching dim {rec_dim} ({profiles}) "
-            f"and none uses {UNIVERSAL_MODEL_PROFILE!r}"
+            f"pack {manifest['packId']!r} has multiple banks matching dim {rec_dim} ({profiles}){wanted}"
         )
     avail = ", ".join(f"{b['modelProfile']}(dim={b['dim']})" for b in banks)
     raise ServeLoadError(
@@ -200,6 +244,7 @@ def load_registry(
     shared_det_name = ""
     shared_rec_name = ""
     shared_rec_dim = 0
+    shared_preferred_profile: str | None = UNIVERSAL_MODEL_PROFILE
 
     if packs:
         if weights_dir is None:
@@ -211,6 +256,7 @@ def load_registry(
         shared_lock = threading.Lock()
         shared_det_name = det_path.name
         shared_rec_name = rec_path.name
+        shared_preferred_profile = _preferred_profile_for_recognizer(_sha256_file(rec_path))
 
     for spec_str in packs:
         explicit_game, target_path = parse_game_target(spec_str)
@@ -222,7 +268,11 @@ def load_registry(
         manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
         folder = manifest_path.parent
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        bank_ref = _select_bank_for_session(manifest, shared_rec_dim)
+        bank_ref = _select_bank_for_session(
+            manifest,
+            shared_rec_dim,
+            preferred_profile=shared_preferred_profile,
+        )
 
         cat_path = folder / manifest["catalog"]["path"]
         bank_path = folder / bank_ref["path"]

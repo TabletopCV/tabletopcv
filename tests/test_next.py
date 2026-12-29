@@ -241,7 +241,7 @@ def test_missing_weights_give_the_fetch_line_and_a_download_stop(tmp_path, capsy
     assert code == 0
     lines = out.splitlines()
     assert f"  cardvision fetch-weights '{weights}'" in lines
-    assert lines[lines.index("Next: download the released models (v0.20.0) into the weights folder:") + 1].startswith(
+    assert lines[lines.index("Next: download the released models (v0.24.0) into the weights folder:") + 1].startswith(
         "STOP (coding agents: ask the person first): this downloads files from the internet (four files")
     found = ask_json(capsys, game, "--weights", weights)
     assert found["next"]["id"] == "weights" and found["next"]["stop"]["reason"] == "download"

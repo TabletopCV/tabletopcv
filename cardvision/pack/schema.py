@@ -26,7 +26,8 @@ from cardvision.core.catalog import CatalogError, parse_catalog
 from cardvision.spatial import index as spatial_index
 
 PACK_SCHEMA_VERSION = 1
-UNIVERSAL_MODEL_PROFILE = "universal-v0.20"
+UNIVERSAL_MODEL_PROFILE = "universal-v0.24"
+UNIVERSAL_MODEL_PROFILE_V020 = "universal-v0.20"
 
 PACK_MAX_MANIFEST_BYTES = 256 * 1024        # 256 KiB
 PACK_MAX_CATALOG_BYTES = 15 * 1024 * 1024   # 15 MiB

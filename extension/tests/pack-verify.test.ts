@@ -65,7 +65,7 @@ function makeValidRemoteManifest(catBytes: Uint8Array, bankBytes: Uint8Array) {
     },
     banks: [
       {
-        modelProfile: "universal-v0.20",
+        modelProfile: "universal-v0.24",
         recognizerId: "universal-dinov2-s-spatial",
         dim: 4,
         url: "https://huggingface.co/demo/pack/resolve/main/bank.bin",
@@ -349,7 +349,7 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
       },
       banks: [
         {
-          modelProfile: "universal-v0.20",
+          modelProfile: "universal-v0.24",
           recognizerId: "universal_dinov2_s_spatial",
           dim: 256,
           url: `${hfBase}/bank.bin`,
@@ -486,5 +486,28 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     ]);
     expect(afterRedirect.needsReconsent).toBe(true);
     expect(afterRedirect.diff.addedOrigins).toEqual(["https://us.aws.cdn.hf.co"]);
+  });
+
+  it("rejects a universal-v0.20-only remote manifest with UNKNOWN_MODEL_PROFILE", async () => {
+    const catBytes = new TextEncoder().encode(
+      JSON.stringify({ game: "demo", locale: "en", cards: [{ id: "C-1", name: "Alpha", art: null }] }),
+    );
+    const bankBytes = new Uint8Array([1, 2, 3, 4]);
+    const manifest = makeValidRemoteManifest(catBytes, bankBytes);
+    manifest.banks[0]!.modelProfile = "universal-v0.20";
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+    const url = "https://cdn.example.com/packs/demo/tabletopcv-pack.json";
+
+    const res = await preflightRemotePack(url, {
+      fetchFn: async () =>
+        new Response(manifestBytes, {
+          status: 200,
+          headers: { "access-control-allow-origin": "*" },
+        }),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.issues.map((i) => i.code)).toContain("UNKNOWN_MODEL_PROFILE");
+    }
   });
 });

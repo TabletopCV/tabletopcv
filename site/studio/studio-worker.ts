@@ -21,6 +21,7 @@ import {
   type PackArtTemplate,
   packArtOrigin,
   UNIVERSAL_MODEL_PROFILE,
+  UNIVERSAL_MODEL_PROFILE_V020,
   validatePackBankBytes,
   validatePackCatalog,
   validatePackManifest,
@@ -54,7 +55,7 @@ const wasmBase =
     : "/lib/";
 configureOrt({ wasmPaths: wasmBase, wasmThreads: 1 });
 
-// Pinned Hugging Face revisions for Pack v1 manifests and shared universal v0.24 weights.
+// Pinned Hugging Face revisions for Pack v1 manifests (universal-v0.24) and shared universal v0.24 weights.
 const DEMO_V024_PACKS_BASE =
   "https://huggingface.co/ryangdev/tabletopcv-demo-v024/resolve/de6086b95bb3ae8a9694f13c9f06a671f8488b65";
 const DEMO_V024_DATA_BASE =
@@ -62,7 +63,6 @@ const DEMO_V024_DATA_BASE =
 const DEMO_V020_BASE =
   "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/12628bdd2afaabbb43f75ffc53c80ad9a2af3928";
 
-const V024_MODEL_PROFILE = "universal-v0.24" as const;
 const DECKLIST_BOOST_DELTA = 0.06;
 
 const REMOTE_GAMES: Readonly<Record<RemoteGameKey, { readonly label: string; readonly packUrl: string }>> = {
@@ -109,7 +109,7 @@ interface RecognizerSpec {
 }
 
 const PINNED_RECOGNIZER: RecognizerSpec = {
-  profile: V024_MODEL_PROFILE,
+  profile: UNIVERSAL_MODEL_PROFILE,
   url: `${DEMO_V024_DATA_BASE}/recognizer.onnx`,
   id: "univ-occ-v4b-soup50-dinov2-s",
   sha256: "705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8",
@@ -123,7 +123,7 @@ const PINNED_RECOGNIZER: RecognizerSpec = {
 };
 
 const LEGACY_RECOGNIZER_V020: RecognizerSpec = {
-  profile: UNIVERSAL_MODEL_PROFILE,
+  profile: UNIVERSAL_MODEL_PROFILE_V020,
   url: `${DEMO_V020_BASE}/recognizer.onnx`,
   id: "univ-occ-v2-dinov2-s",
   sha256: "bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06",
@@ -137,8 +137,8 @@ const LEGACY_RECOGNIZER_V020: RecognizerSpec = {
 };
 
 const RECOGNIZERS_BY_PROFILE: Readonly<Record<string, RecognizerSpec>> = {
-  [V024_MODEL_PROFILE]: PINNED_RECOGNIZER,
-  [UNIVERSAL_MODEL_PROFILE]: LEGACY_RECOGNIZER_V020,
+  [UNIVERSAL_MODEL_PROFILE]: PINNED_RECOGNIZER,
+  [UNIVERSAL_MODEL_PROFILE_V020]: LEGACY_RECOGNIZER_V020,
 };
 
 interface CustomPackBundle {
@@ -471,7 +471,7 @@ async function fetchPinnedBytes(
 }
 
 async function ensureEmbedder(
-  modelProfile: string = V024_MODEL_PROFILE,
+  modelProfile: string = UNIVERSAL_MODEL_PROFILE,
   onProgress?: (text: string) => void,
   onBytes?: ByteProgressCb,
   signal?: AbortSignal,
@@ -613,15 +613,15 @@ async function loadRemotePack(
     const manifestRaw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes)) as unknown;
     const val = validatePackManifest(manifestRaw, {
       expectedMode: "remote",
-      modelProfile: V024_MODEL_PROFILE,
+      modelProfile: UNIVERSAL_MODEL_PROFILE,
     });
     if (!val.ok || !val.manifest) {
       throw new Error(val.issues.map((i) => i.message).join("; "));
     }
     const manifest = val.manifest;
-    const bankRef = manifest.banks.find((b) => b.modelProfile === V024_MODEL_PROFILE);
+    const bankRef = manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE);
     if (!bankRef || !manifest.catalog.url || !bankRef.url) {
-      throw new Error(`${cfg.label} pack is missing a remote ${V024_MODEL_PROFILE} bank.`);
+      throw new Error(`${cfg.label} pack is missing a remote ${UNIVERSAL_MODEL_PROFILE} bank.`);
     }
     const artTemplate = validatedArtTemplate(manifest);
     const packTotal = manifest.catalog.bytes + bankRef.bytes;
@@ -876,10 +876,10 @@ async function ensureEngine(
   sentMetadataKey = null;
   const targetProfile =
     target.kind === "built"
-      ? (customBuiltBundle?.modelProfile ?? V024_MODEL_PROFILE)
+      ? (customBuiltBundle?.modelProfile ?? UNIVERSAL_MODEL_PROFILE)
       : target.kind === "local-pack"
-        ? (customLocalBundle?.modelProfile ?? V024_MODEL_PROFILE)
-        : V024_MODEL_PROFILE;
+        ? (customLocalBundle?.modelProfile ?? UNIVERSAL_MODEL_PROFILE)
+        : UNIVERSAL_MODEL_PROFILE;
   const targetEmbBytes = Object.hasOwn(RECOGNIZERS_BY_PROFILE, targetProfile)
     ? RECOGNIZERS_BY_PROFILE[targetProfile]!.bytes
     : PINNED_RECOGNIZER.bytes;
@@ -952,7 +952,7 @@ async function ensureEngine(
     const [bundle, detector, embedder] = await Promise.all([
       loadRemotePack(target.key, onProgress, onPackBytes, ac.signal),
       ensureDetector(onProgress, onDetBytes, ac.signal),
-      ensureEmbedder(V024_MODEL_PROFILE, onProgress, onEmbBytes, ac.signal),
+      ensureEmbedder(UNIVERSAL_MODEL_PROFILE, onProgress, onEmbBytes, ac.signal),
     ]);
     if (isStale(sessionToken) || ac.signal.aborted) return null;
     const engine = buildPipelineFromBundle(target.key, bundle, detector, embedder);
@@ -1095,12 +1095,12 @@ async function handleRegisterLocalPack(
   }
   const artTemplate = validatedArtTemplate(val.manifest);
   const bankRef =
-    val.manifest.banks.find((b) => b.modelProfile === V024_MODEL_PROFILE) ??
-    val.manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE);
+    val.manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE) ??
+    val.manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE_V020);
   if (!bankRef) {
     const avail = val.manifest.banks.map((b) => b.modelProfile).join(", ") || "none";
     throw new Error(
-      `Unsupported pack modelProfile (available: ${avail}; supported: ${V024_MODEL_PROFILE}, ${UNIVERSAL_MODEL_PROFILE}).`,
+      `Unsupported pack modelProfile (available: ${avail}; supported: ${UNIVERSAL_MODEL_PROFILE}, ${UNIVERSAL_MODEL_PROFILE_V020}).`,
     );
   }
   const catBytes = new Uint8Array(catBuf);
@@ -1318,7 +1318,7 @@ async function handleBuildPack(
   const abortController = activeBuildAbort!;
   try {
     const embedder = await ensureEmbedder(
-      V024_MODEL_PROFILE,
+      UNIVERSAL_MODEL_PROFILE,
       (message) => {
         if (buildToken === activeBuildToken) post({ type: "buildPackStatus", buildToken, message });
       },
@@ -1350,7 +1350,7 @@ async function handleBuildPack(
       cardFormat: spec.cardFormat,
       languages: ["en"],
       license: "Apache-2.0",
-      modelProfile: V024_MODEL_PROFILE,
+      modelProfile: UNIVERSAL_MODEL_PROFILE,
       recognizerId: PINNED_RECOGNIZER.id,
       dim: PINNED_RECOGNIZER.settings.dim,
       preprocessing: "dinov2_224",
@@ -1379,7 +1379,7 @@ async function handleBuildPack(
     customBuiltBundle = {
       label: spec.displayName,
       packId: spec.packId,
-      modelProfile: V024_MODEL_PROFILE,
+      modelProfile: UNIVERSAL_MODEL_PROFILE,
       bankSha256: built.manifest.banks[0]!.sha256,
       bank: parsedBank,
       cards: parsedCat.cards,

@@ -181,9 +181,19 @@ def test_the_shipped_list_names_the_universal_and_legacy_files(capsys):
     assert main(["fetch-weights", "unused", "--list"]) == 0
     out = capsys.readouterr().out
     assert len(R.ASSETS) == 4
+    assert R.RELEASE_TAG == "v0.24.0"
     assert f"{R.BASE_URL}{R.UNIVERSAL_RECOGNIZER_NAME}" in out and "about 33.4 MB" in out
     assert f"{R.BASE_URL}{R.UNIVERSAL_DETECTOR_NAME}" in out
     assert f"{R.BASE_URL}{R.UNIVERSAL_DETECTOR_NANO_NAME}" in out
+
+    assert main(["fetch-weights", "unused", "--release", "v0.24.0", "--list"]) == 0
+    v024_out = capsys.readouterr().out
+    assert v024_out == out
+
+    assert main(["fetch-weights", "unused", "--release", "v0.20.0", "--list"]) == 0
+    v020_out = capsys.readouterr().out
+    assert len(R.V020_ASSETS) == 4
+    assert f"{R.V020_BASE_URL}{R.UNIVERSAL_RECOGNIZER_NAME}" in v020_out and "about 33.4 MB" in v020_out
 
     assert main(["fetch-weights", "unused", "--release", "v0.1.0", "--list"]) == 0
     legacy_out = capsys.readouterr().out
@@ -201,7 +211,7 @@ def test_universal_bundle_without_release_json_verifies_against_sums(tmp_path, c
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
     ).encode()
     monkeypatch.setattr(R, "ASSETS", table(files))
-    monkeypatch.setattr(R, "BASE_URL", "https://weights.example/v0.20.0/")
+    monkeypatch.setattr(R, "BASE_URL", "https://weights.example/v0.24.0/")
     monkeypatch.setattr(F, "_get", lambda url, _limit: files[url.rsplit("/", 1)[-1]])
 
     dest = tmp_path / "uni"

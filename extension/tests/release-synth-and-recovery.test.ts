@@ -64,7 +64,7 @@ describe("release-synth: 100% parity with browser/src/release.ts", () => {
     const bankBytes = makeBinaryBank(["TOY-001", "TOY-002", "TOY-002A"], 4);
 
     const bankEntry: PackBankEntry = {
-      modelProfile: "universal-v0.20",
+      modelProfile: "universal-v0.24",
       recognizerId: "universal-dinov2-s-spatial",
       dim: 4,
       path: "bank.bin",
@@ -92,7 +92,7 @@ describe("release-synth: 100% parity with browser/src/release.ts", () => {
     const models: BundledModelsMeta = {
       schemaVersion: 1,
       standin: false,
-      modelProfile: "universal-v0.20",
+      modelProfile: "universal-v0.24",
       ortWeb: "1.29.0",
       recognizer: {
         path: "weights/rec.onnx",

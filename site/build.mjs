@@ -39,7 +39,7 @@ const SPLIT_THRESHOLD_BYTES = 20 * 1024 * 1024;
 const MAX_CHUNK_BYTES = 14 * 1024 * 1024;
 
 const TOY_PACK_BASE_URL = "https://tabletop.cv/packs/toy/";
-const UNIVERSAL_MODEL_PROFILE = "universal-v0.20";
+const UNIVERSAL_MODEL_PROFILE = "universal-v0.24";
 const UNIVERSAL_RECOGNIZER_ID = "universal-dinov2-s-spatial";
 const UNIVERSAL_DIM = 256;
 const CVBANK_V1_MAGIC = Buffer.from([0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00, 0x01]);
@@ -458,7 +458,7 @@ function buildHostedToyPack({ toy, toyPackDir = null, out }) {
     };
   }
 
-  // Derive strictly from `--toy` (release/catalog.json + optional universal v0.20 bank.bin/spatial.bin).
+  // Derive strictly from `--toy` (release/catalog.json + optional universal v0.24 bank.bin/spatial.bin).
   const releaseDir = existsSync(join(toy, "release")) ? join(toy, "release") : toy;
   const srcCatalogPath = join(releaseDir, "catalog.json");
   if (!existsSync(srcCatalogPath)) {
@@ -488,8 +488,8 @@ function buildHostedToyPack({ toy, toyPackDir = null, out }) {
   const catalogBuf = Buffer.from(`${JSON.stringify(cleanCatalog, null, 2)}\n`, "utf-8");
   const catalogSha = sha256Hex(catalogBuf);
 
-  // Reuse an existing universal-v0.20 binary bank inside --toy/release/ if present; otherwise emit a
-  // deterministic 256-d CVBANK v1 bank for the universal-v0.20 profile.
+  // Reuse an existing universal-v0.24 binary bank inside --toy/release/ if present; otherwise emit a
+  // deterministic 256-d CVBANK v1 bank for the universal-v0.24 profile.
   let bankBuf = null;
   let recognizerId = UNIVERSAL_RECOGNIZER_ID;
   let spatialBuf = null;

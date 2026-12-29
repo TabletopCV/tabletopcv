@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Synthesize a valid `VisionRelease` (`release.json`, `identity-groups.json`) + `files` Blob map
-// from a verified Game Pack v1 + bundled universal v0.20.0 ONNX weights metadata so `worker.js`
+// from a verified Game Pack v1 + bundled universal v0.24.0 ONNX weights metadata so `worker.js`
 // (`loadRelease(..., { files })`) executes 100% offline with zero network calls.
 
 import { clampPackAccept, type PackBankEntry, type PackManifestV1 } from "@tabletopcv/pack";

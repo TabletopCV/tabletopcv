@@ -34,7 +34,7 @@ The canonical Draft 2020-12 JSON Schema lives at `cardvision/pack/pack_schema.js
   },
   "banks": [
     {
-      "modelProfile": "universal-v0.20",
+      "modelProfile": "universal-v0.24",
       "recognizerId": "universal-dinov2-s-spatial",
       "dim": 384,
       "path": "bank.bin",
@@ -57,6 +57,8 @@ The canonical Draft 2020-12 JSON Schema lives at `cardvision/pack/pack_schema.js
   "license": "Apache-2.0"
 }
 ```
+
+Note: `universal-v0.24` is the current universal `modelProfile` (matching the `v0.24.0` weights); `universal-v0.20` remains recognized as the prior universal profile.
 
 ## Art modes (`art`)
 

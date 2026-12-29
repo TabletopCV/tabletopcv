@@ -611,9 +611,15 @@ def test_pack_art_templates_resolution_origins_and_cli_providers(tmp_path: Path,
     local_with_art["art"] = dict(PACK_ART_PROVIDERS["riftsight"])
     assert pack_origins(local_with_art) == ("https://assets.riftsight.gg",)
 
-    # 4. infer_model_profile recognizes both 256-dim and 384-dim dinov2_224 universal recognizers.
-    assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 256}}) == "universal-v0.20"
-    assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 384}}) == "universal-v0.20"
+    # 4. infer_model_profile recognizes v0.24.0/v0.20.0 hashes and 256/384-dim dinov2_224 universal recognizers.
+    from cardvision import release_assets
+
+    v024_rec_sha = next(a.sha256 for a in release_assets.ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME)
+    v020_rec_sha = next(a.sha256 for a in release_assets.V020_ASSETS if a.name == release_assets.UNIVERSAL_RECOGNIZER_NAME)
+    assert infer_model_profile({"recognizer": {"sha256": v024_rec_sha}}) == "universal-v0.24"
+    assert infer_model_profile({"recognizer": {"sha256": v020_rec_sha}}) == "universal-v0.20"
+    assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 256}}) == "universal-v0.24"
+    assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 384}}) == "universal-v0.24"
     assert infer_model_profile({"recognizer": {"preprocessing": "dinov2_224", "dim": 512, "version": "custom-512"}}) == "custom-512"
 
     # 5. CLI pack build --art-provider and --art-template + pack verify (local and remote mock).

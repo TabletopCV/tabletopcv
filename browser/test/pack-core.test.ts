@@ -24,21 +24,29 @@ const consumerSource = `import {
   analyzeFrame,
   CardAppearanceScanner,
   configureOrt,
+  createModelSessionCache,
   CropDiffCache,
   EmbeddingRecognizer,
+  externalIdsError,
   FRAME_EVIDENCE_SCHEMA_VERSION,
+  groupsByKey,
   hoverAt,
   loadRelease,
   loadSpatial,
   ortWebVersion,
   packArtOrigin,
   packOrigins,
+  parseBankBinary,
+  parseCatalog,
   Pipeline,
   recognizeImage,
   resolvePackCardArtUrl,
   scanVideo,
+  sha256HexWebCrypto,
   TileMadGate,
   toFrameEvidence,
+  UNIVERSAL_MODEL_PROFILE,
+  UNIVERSAL_MODEL_PROFILE_V020,
   validatePackArtTemplate,
   validatePackManifest,
   type AllowlistOptions,
@@ -88,6 +96,14 @@ const cal: ReleaseCalibration = { tau: 0.62, delta: 0.05, minRawScore: 0.5, hand
 
 export async function smoke(pipeline: Pipeline, candidate: TopKCandidate, appearance: CardAppearance): Promise<string> {
   configureOrt(opts);
+  void createModelSessionCache;
+  void parseBankBinary;
+  void groupsByKey;
+  void parseCatalog;
+  void sha256HexWebCrypto;
+  void externalIdsError;
+  void UNIVERSAL_MODEL_PROFILE;
+  void UNIVERSAL_MODEL_PROFILE_V020;
   const scanner = new CardAppearanceScanner(pipeline, scannerOpts);
   const wasmScanner = new WasmScanner(pipeline, scannerOpts);
   const jspiScanner = new JspiScanner(pipeline, scannerOpts);
@@ -309,12 +325,16 @@ describe("@tabletopcv/core npm package", () => {
           'const jspi = await import("@tabletopcv/core/jspi");',
           'const exp = await import("@tabletopcv/core/experimental");',
           'const internal = await import("@tabletopcv/core/internal");',
-          'const required = ["loadRelease", "analyzeFrame", "recognizeImage", "loadSpatial", "validatePackManifest", "validatePackArtTemplate", "packArtOrigin", "resolvePackCardArtUrl", "packOrigins", "fetchVerifiedPackBytes", "encodeBankBinary", "buildZipBytes", "buildBrowserPack", "Pipeline", "EmbeddingRecognizer", "CardAppearanceScanner", "scanVideo", "TileMadGate", "CropDiffCache", "configureOrt", "ortWebVersion", "hoverAt", "toFrameEvidence"];',
+          'const required = ["loadRelease", "analyzeFrame", "recognizeImage", "loadSpatial", "validatePackManifest", "validatePackArtTemplate", "packArtOrigin", "resolvePackCardArtUrl", "packOrigins", "fetchVerifiedPackBytes", "encodeBankBinary", "buildZipBytes", "buildBrowserPack", "Pipeline", "EmbeddingRecognizer", "CardAppearanceScanner", "scanVideo", "TileMadGate", "CropDiffCache", "configureOrt", "createModelSessionCache", "parseBankBinary", "groupsByKey", "parseCatalog", "sha256HexWebCrypto", "externalIdsError", "ortWebVersion", "hoverAt", "toFrameEvidence"];',
           'for (const name of required) {',
           '  if (typeof core[name] !== "function") throw new Error("core missing " + name);',
           '  if (typeof wasm[name] !== "function") throw new Error("wasm missing " + name);',
           '  if (typeof jspi[name] !== "function") throw new Error("jspi missing " + name);',
           "}",
+          'if (core.UNIVERSAL_MODEL_PROFILE !== "universal-v0.24") throw new Error("bad UNIVERSAL_MODEL_PROFILE: " + core.UNIVERSAL_MODEL_PROFILE);',
+          'if (core.UNIVERSAL_MODEL_PROFILE_V020 !== "universal-v0.20") throw new Error("bad UNIVERSAL_MODEL_PROFILE_V020: " + core.UNIVERSAL_MODEL_PROFILE_V020);',
+          'if (wasm.UNIVERSAL_MODEL_PROFILE !== "universal-v0.24" || jspi.UNIVERSAL_MODEL_PROFILE !== "universal-v0.24") throw new Error("profile drift on wasm/jspi");',
+          'if (wasm.UNIVERSAL_MODEL_PROFILE_V020 !== "universal-v0.20" || jspi.UNIVERSAL_MODEL_PROFILE_V020 !== "universal-v0.20") throw new Error("v0.20 profile drift on wasm/jspi");',
           'for (const name of ["BoardGraph", "observationsFromAnalysis", "boardTrackHintsFromStep", "SpatialStage", "LazyRangeSpatialIndex", "quadIou", "warpQuadRgba"]) {',
           '  if (typeof exp[name] !== "function") throw new Error("experimental missing " + name);',
           "}",
@@ -334,6 +354,6 @@ describe("@tabletopcv/core npm package", () => {
     expect(versions.coreOrt).toBe(expectedOrt);
     expect(versions.wasmOrt).toBe(expectedOrt);
     expect(versions.jspiOrt).toBe(expectedOrt);
-    expect(versions.coreKeys).toBeLessThanOrEqual(51);
+    expect(versions.coreKeys).toBeLessThanOrEqual(59);
   }, 30_000);
 });

@@ -11,6 +11,7 @@
 
 export {
   analyzeFrame,
+  createModelSessionCache,
   type LoadedRelease,
   type LoadOptions,
   type LoadProgress,
@@ -18,6 +19,7 @@ export {
   loadRelease,
   loadSpatial,
   type ModelLoadTimings,
+  type ModelSessionCache,
   recognizeImage,
   type RecognizeImageOptions,
   type RecognizeImageSource,
@@ -73,6 +75,8 @@ export {
   type PackValidationResult,
   resolvePackCardArtUrl,
   selectPackBank,
+  UNIVERSAL_MODEL_PROFILE,
+  UNIVERSAL_MODEL_PROFILE_V020,
   validatePackArtTemplate,
   validatePackBankBytes,
   validatePackCatalog,
@@ -105,7 +109,7 @@ export {
 export { CropDiffCache, DEFAULT_CROP_DIFF_THRESHOLD } from "./crop-diff.js";
 export { DEFAULT_TILE_MAD_THRESHOLD, type NormalizedTileRect, TileMadGate, type TileMadResult } from "./tile-mad.js";
 export { type AABB, type Candidate, type Point, type Quad, type Rect } from "./boxes.js";
-export { type EmbeddingBank } from "./bank.js";
+export { type EmbeddingBank, parseBankBinary } from "./bank.js";
 export {
   buildBrowserPack,
   type BrowserPackItem,
@@ -121,14 +125,17 @@ export { BACK_CLASS, FACE_CLASS, HAND_CLASS } from "./detector/decode.js";
 export { type Frame, type FrameDetector } from "./detector/detector.js";
 export { type LayerCard, type NormalizedBounds } from "./hover-geometry.js";
 export { type HoverOutcome, type HoverSelection } from "./hover-layer.js";
-export { type IdentityDisplay, type IdentityGroups, IdentityMap, type IdentityRule } from "./identity.js";
+export { groupsByKey, type IdentityDisplay, type IdentityGroups, IdentityMap, type IdentityRule } from "./identity.js";
 export { type Orientation, type TiltedEvidence } from "./recognition.js";
 export { EXECUTION_PROVIDERS, type ExecutionProvider } from "./providers.js";
 export {
   type CatalogCard,
+  externalIdsError,
   loadReleaseData,
+  parseCatalog,
   parseRelease,
   type ReleaseCalibration,
   type ReleaseData,
+  sha256HexWebCrypto,
   type VisionRelease,
 } from "./release.js";
