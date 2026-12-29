@@ -613,7 +613,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioCss).toContain(".studio-art-frame--landscape");
     expect(studioCss).toContain("max-height: 170px;");
     const studioTs = readFileSync(join(siteRoot, "studio", "studio.ts"), "utf-8");
-    expect(studioTs).toContain("ALLOWED_ART_KEYS");
+    expect(studioTs).toContain("resolvePackCardArtUrl");
     expect(studioTs).toContain("suppressAutoSample: true");
     expect(studioTs).toContain("lastTimelineSignature");
     expect(studioTs).toContain("lastStateByCardId");

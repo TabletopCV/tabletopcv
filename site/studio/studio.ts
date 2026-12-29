@@ -24,6 +24,9 @@ import {
 import { configureOrt } from "../../browser/src/ort.js";
 import {
   PACK_LIMITS,
+  type PackArtTemplate,
+  packArtOrigin,
+  resolvePackCardArtUrl,
   UNIVERSAL_MODEL_PROFILE,
   validatePackBankBytes,
   validatePackCatalog,
@@ -112,20 +115,6 @@ const ALLOWED_ART_HOSTS: ReadonlySet<string> = new Set([
   "assets.tcgdex.net",
   "cards.lorcast.io",
 ]);
-const ALLOWED_ART_KEYS: ReadonlySet<string> = new Set([
-  "mode",
-  "urlTemplate",
-  "attribution",
-  "attributionUrl",
-]);
-
-interface ArtTemplateConfig {
-  mode: "template";
-  urlTemplate: string;
-  origin: string;
-  attribution: string | null;
-  attributionUrl: string | null;
-}
 
 interface ResolvedCardArt {
   url: string;
@@ -176,7 +165,7 @@ interface ActiveEngine {
   pipeline: Pipeline;
   names: Map<string, string>;
   externalIdsById: Map<string, Record<string, string>>;
-  artTemplate: ArtTemplateConfig | null;
+  artTemplate: PackArtTemplate | null;
   analysisWidth: { min: number; max: number };
 }
 
@@ -185,7 +174,7 @@ interface CustomPackBundle {
   packId: string;
   bank: EmbeddingBank;
   cards: CatalogCard[];
-  artTemplate: ArtTemplateConfig | null;
+  artTemplate: PackArtTemplate | null;
   acceptTau: number;
   acceptDelta: number;
   rotationRetry: boolean;
@@ -441,108 +430,30 @@ function safeHttpsUrl(raw: unknown, maxLen = 512): string | null {
   }
 }
 
-function validateArtTemplate(raw: unknown): ArtTemplateConfig | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!ALLOWED_ART_KEYS.has(key)) return null;
-  }
-  if (obj.mode !== "template" || typeof obj.urlTemplate !== "string") return null;
-  const tmpl = obj.urlTemplate.trim();
-  if (!tmpl || tmpl.length > 2048 || /[\x00-\x1f\x7f<>\\]/.test(tmpl)) return null;
-  const probe = tmpl.replace(/\{(?:cardId|ext\.[A-Za-z][A-Za-z0-9_.-]{0,31}(?::\d{1,3}:\d{1,3})?)\}/g, "sample");
-  if (probe.includes("{") || probe.includes("}")) return null;
-  let parsedProbe: URL;
-  try {
-    parsedProbe = new URL(probe);
-  } catch {
-    return null;
-  }
-  if (parsedProbe.protocol !== "https:" || parsedProbe.username || parsedProbe.password) return null;
-  if (!ALLOWED_ART_HOSTS.has(parsedProbe.hostname.toLowerCase())) return null;
-  let attribution: string | null = null;
-  if (obj.attribution !== undefined) {
-    if (typeof obj.attribution !== "string") return null;
-    const cleaned = obj.attribution.replace(/[\x00-\x1f\x7f<>]/g, "").trim();
-    if (cleaned.length > 80) return null;
-    attribution = cleaned || null;
-  }
-  let attributionUrl: string | null = null;
-  if (obj.attributionUrl !== undefined && obj.attributionUrl !== null) {
-    attributionUrl = safeHttpsUrl(obj.attributionUrl, 512);
-    if (!attributionUrl) return null;
-  }
-  return {
-    mode: "template",
-    urlTemplate: tmpl,
-    origin: parsedProbe.origin,
-    attribution,
-    attributionUrl,
-  };
-}
-
-function resolveArtTemplateUrl(
-  template: ArtTemplateConfig,
-  cardId: string,
-  externalIds?: Record<string, string>,
-): string | null {
-  let missing = false;
-  const filled = template.urlTemplate.replace(
-    /\{(cardId|ext\.([A-Za-z][A-Za-z0-9_.-]{0,31})(?::(\d{1,3}):(\d{1,3}))?)\}/g,
-    (_full, token: string, extKey?: string, startStr?: string, endStr?: string) => {
-      if (token === "cardId") {
-        if (!cardId) {
-          missing = true;
-          return "";
-        }
-        return encodeURIComponent(cardId);
-      }
-      if (!extKey || !externalIds || !Object.hasOwn(externalIds, extKey)) {
-        missing = true;
-        return "";
-      }
-      let val = externalIds[extKey]!;
-      if (startStr !== undefined && endStr !== undefined) {
-        const start = Number(startStr);
-        const end = Number(endStr);
-        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > val.length) {
-          missing = true;
-          return "";
-        }
-        val = val.slice(start, end);
-      }
-      if (!val) {
-        missing = true;
-        return "";
-      }
-      return encodeURIComponent(val);
-    },
-  );
-  if (missing || filled.includes("{") || filled.includes("}")) return null;
-  try {
-    const parsed = new URL(filled);
-    if (parsed.protocol !== "https:" || parsed.origin !== template.origin) return null;
-    if (!ALLOWED_ART_HOSTS.has(parsed.hostname.toLowerCase())) return null;
-    return parsed.href;
-  } catch {
-    return null;
-  }
-}
-
 function resolveCardArt(cardId: string | null, sampleHint?: { thumb: string | null; landscape: boolean }): ResolvedCardArt | null {
   if (!cardId) return null;
-  // 1. Loaded Pack v1 template art takes precedence when configured.
+  // 1. Loaded Pack v1 template art takes precedence when configured (CSP-allowlisted hosts only).
   const choice = gameSelect.value;
   if (activeEngine?.artTemplate) {
     const ext = activeEngine.externalIdsById.get(cardId);
-    const url = resolveArtTemplateUrl(activeEngine.artTemplate, cardId, ext);
+    const url = resolvePackCardArtUrl(activeEngine.artTemplate, {
+      id: cardId,
+      ...(ext ? { externalIds: ext } : {}),
+    });
     if (url) {
-      return {
-        url,
-        attribution: activeEngine.artTemplate.attribution,
-        attributionUrl: activeEngine.artTemplate.attributionUrl,
-        landscape: Boolean(sampleHint?.landscape),
-      };
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "https:" && ALLOWED_ART_HOSTS.has(parsed.hostname.toLowerCase())) {
+          return {
+            url: parsed.href,
+            attribution: activeEngine.artTemplate.attribution,
+            attributionUrl: activeEngine.artTemplate.attributionUrl ?? null,
+            landscape: Boolean(sampleHint?.landscape),
+          };
+        }
+      } catch {
+        // Ignore unparseable resolved URL.
+      }
     }
   }
   // 2. Local preloaded sample thumbnail (zero external network fetches).
@@ -907,26 +818,17 @@ localPackInput.addEventListener("change", async () => {
       throw new Error(`tabletopcv-pack.json exceeds ${formatBytes(PACK_LIMITS.manifestBytes)} cap.`);
     }
     const manifestRaw = JSON.parse(await manifestFile.text()) as Record<string, unknown>;
-    let artTemplate: ArtTemplateConfig | null = null;
-    let manifestForValidation: unknown = manifestRaw;
-    if (
-      manifestRaw &&
-      typeof manifestRaw === "object" &&
-      !Array.isArray(manifestRaw) &&
-      typeof manifestRaw.art === "object" &&
-      manifestRaw.art !== null &&
-      !Array.isArray(manifestRaw.art) &&
-      (manifestRaw.art as Record<string, unknown>).mode === "template"
-    ) {
-      artTemplate = validateArtTemplate(manifestRaw.art);
-      if (!artTemplate) {
-        throw new Error("Pack art template must use an allowed HTTPS image host and valid placeholders.");
-      }
-      manifestForValidation = { ...manifestRaw, art: { mode: "namesOnly" } };
-    }
-    const val = validatePackManifest(manifestForValidation, { expectedMode: "local", modelProfile: UNIVERSAL_MODEL_PROFILE });
+    const val = validatePackManifest(manifestRaw, { expectedMode: "local", modelProfile: UNIVERSAL_MODEL_PROFILE });
     if (!val.ok || !val.manifest) {
       throw new Error(val.issues.map((i) => i.message).join("; "));
+    }
+    let artTemplate: PackArtTemplate | null = null;
+    if (val.manifest.art.mode === "template") {
+      const origin = packArtOrigin(val.manifest);
+      const host = origin ? new URL(origin).hostname.toLowerCase() : "";
+      if (ALLOWED_ART_HOSTS.has(host)) {
+        artTemplate = val.manifest.art;
+      }
     }
     const catPath = val.manifest.catalog.path!;
     const bankRef = val.manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE) ?? val.manifest.banks[0]!;
