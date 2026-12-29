@@ -361,22 +361,39 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       "GitHub",
     ]);
     expect(packsHtml).toContain("Community Packs");
+    expect(packsHtml).toContain("98,895 physical cards");
     expect(packsHtml).toContain("Build a pack</a>");
     expect(packsHtml).toContain('href="/studio/#build"');
-    expect(packsHtml).toContain('href="/studio/?game=riftbound"');
-    expect(packsHtml).toContain('href="/studio/?game=onepiece"');
+    expect(packsHtml).toContain('href="/studio/?game=mtg"');
+    expect(packsHtml).toContain('href="/studio/?game=pokemon"');
     expect(packsHtml).toContain('href="/studio/?game=yugioh"');
+    expect(packsHtml).toContain('href="/studio/?game=onepiece"');
+    expect(packsHtml).toContain('href="/studio/?game=lorcana"');
+    expect(packsHtml).toContain('href="/studio/?game=riftbound"');
     expect(packsHtml).toContain("Toy Card Game");
-    expect(packsHtml).toContain("Riftbound");
-    expect(packsHtml).toContain("1,443");
-    expect(packsHtml).toContain("One Piece");
-    expect(packsHtml).toContain("4,995");
+    expect(packsHtml).toContain("Magic: The Gathering");
+    expect(packsHtml).toContain("54,091");
+    expect(packsHtml).toContain("Pokémon TCG");
+    expect(packsHtml).toContain("19,800");
     expect(packsHtml).toContain("Yu-Gi-Oh!");
-    expect(packsHtml).toContain("14,606");
+    expect(packsHtml).toContain("14,639");
+    expect(packsHtml).toContain("One Piece");
+    expect(packsHtml).toContain("5,316");
+    expect(packsHtml).toContain("Disney Lorcana");
+    expect(packsHtml).toContain("3,515");
+    expect(packsHtml).toContain("Riftbound");
+    expect(packsHtml).toContain("1,534");
+    expect(packsHtml).toContain("Scryfall");
+    expect(packsHtml).toContain("TCGdex");
+    expect(packsHtml).toContain("Lorcast");
+    expect(packsHtml).toContain("RiftSight");
+    expect(packsHtml).toContain("Wizards of the Coast");
+    expect(packsHtml).toContain("Ravensburger");
+    expect(packsHtml).toContain("Disney");
     expect(packsHtml).toContain("Copy pack URL");
     expect(packsHtml).not.toContain("Add to TabletopCV");
     expect(packsHtml).not.toContain("Chrome\n          Web Store review");
-    expect(packsHtml).toContain("Card names only");
+    expect(packsHtml).toContain("Zero card artwork is stored or redistributed");
     expect(packsHtml).not.toContain("Mathematical vector index only");
     expect(packsHtml).not.toContain("38 hostile test cases");
     expect(packsHtml).not.toContain("Build a pack in browser (no CLI)");
@@ -571,7 +588,19 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioHtml).toContain("Build a Game Pack");
     expect(studioHtml).toContain("Start Webcam");
     expect(studioHtml).toContain("Try sample");
+    expect(studioHtml).toContain("Play sample clip");
+    expect(studioHtml).toContain("btn-play-sample-clip");
+    expect(studioHtml).toContain("btn-play-sample-clip-empty");
     expect(studioHtml).toContain("Run live in browser");
+    expect(studioHtml).toContain('value="mtg"');
+    expect(studioHtml).toContain('value="pokemon"');
+    expect(studioHtml).toContain('value="lorcana"');
+    expect(studioHtml).toContain('value="riftbound"');
+    expect(studioHtml).toContain('value="onepiece"');
+    expect(studioHtml).toContain('value="yugioh"');
+    expect(studioHtml).toContain("Decklist boost (optional)");
+    expect(studioHtml).toContain('id="decklist-boost-input"');
+    expect(studioHtml).toContain("Apply boost");
     expect(studioHtml).toContain("Selected card");
     expect(studioHtml).toContain("Match replay");
     expect(studioHtml).toContain("Timeline");
@@ -619,10 +648,21 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioTs).toContain("lastStateByCardId");
     expect(studioTs).toContain("hoverPill.offsetWidth");
     expect(studioTs).toContain("canonicalStateLabel");
+    expect(studioTs).toContain("universal-v0.24");
+    expect(studioTs).toContain("LazyRangeSpatialIndex");
+    expect(studioTs).toContain("stripQtyPrefix");
+    expect(studioTs).toContain("sampleClip");
+    expect(studioTs).toContain("allowlistMode: \"boost\"");
+    expect(studioTs).toContain("!resolvedGameParam && activeSampleGames.has(\"riftbound\")");
+    expect(studioTs).not.toContain("loadRelease(");
     const siteJsCheck = readFileSync(join(publicDir, "site.js"), "utf-8");
     expect(siteJsCheck).not.toContain("EXT_ID_STORE");
     expect(siteJsCheck).toContain("Object.hasOwn(PACK_DIRECTORY");
     expect(siteJsCheck).toContain("response?.ok === true");
+    expect(siteJsCheck).toContain("tabletopcv-demo-v024/resolve/de6086b95bb3ae8a9694f13c9f06a671f8488b65");
+    expect(siteJsCheck).toContain("54091");
+    expect(siteJsCheck).toContain("19800");
+    expect(siteJsCheck).toContain("3515");
 
     // Verify every top-level footer credits Bushiroad alongside Riot Games, Pokemon, Bandai, and Konami.
     for (const rel of ["index.html", "packs/index.html", "privacy/index.html", "docs/index.html", "studio/index.html"]) {
@@ -832,6 +872,9 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       mkdirSync(join(mediaDir, "games", g.id, "thumbs"), { recursive: true });
       writeFileSync(join(mediaDir, "games", g.id, "still.webp"), Buffer.from(`webp-still-${g.id}`));
       writeFileSync(join(mediaDir, "games", g.id, "thumbs", `${g.cardId}.webp`), Buffer.from(`webp-thumb-${g.id}`));
+      if (g.id === "riftbound" || g.id === "pokemon") {
+        writeFileSync(join(mediaDir, "games", g.id, "sample-clip.mp4"), Buffer.from(`mp4-clip-${g.id}`));
+      }
     }
     writeFileSync(join(mediaDir, "reel-web.mp4"), Buffer.from("mp4-demo"));
     writeFileSync(join(mediaDir, "reel-poster.webp"), Buffer.from("webp-poster"));
@@ -849,6 +892,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
           id: g.id,
           label: g.label,
           still: `games/${g.id}/still.webp`,
+          ...(g.id === "riftbound" || g.id === "pokemon" ? { sampleClip: `games/${g.id}/sample-clip.mp4` } : {}),
           width: 1920,
           height: 1080,
           defaultCard: 0,
@@ -907,15 +951,44 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
       reel: string;
       walkthrough: string;
       walkthroughPoster: string;
-      games: Array<{ id: string; still: string; cards: Array<{ thumb: string }> }>;
+      games: Array<{ id: string; still: string; sampleClip?: string; cards: Array<{ thumb: string }> }>;
     };
     expect(manifestOut.reel).toBe("/media/reel-web.mp4");
     expect(manifestOut.walkthrough).toBe("/media/walkthrough-web.mp4");
     expect(manifestOut.walkthroughPoster).toBe("/media/walkthrough-poster.webp");
     expect(manifestOut.games.map((g) => g.id)).toEqual(["riftbound", "onepiece", "yugioh", "pokemon", "vanguard"]);
     expect(manifestOut.games[0]!.still).toBe("/media/games/riftbound/still.webp");
+    expect(manifestOut.games[0]!.sampleClip).toBe("/media/games/riftbound/sample-clip.mp4");
+    expect(existsSync(join(out, "media", "games", "riftbound", "sample-clip.mp4"))).toBe(true);
+    expect(manifestOut.games[3]!.sampleClip).toBe("/media/games/pokemon/sample-clip.mp4");
+    expect(existsSync(join(out, "media", "games", "pokemon", "sample-clip.mp4"))).toBe(true);
     expect(manifestOut.games[0]!.cards[0]!.thumb).toBe("/media/games/riftbound/thumbs/OGN-251.webp");
     expect(manifestOut.games[4]!.still).toBe("/media/games/vanguard/still.webp");
+
+    // Verify bundleDeployMedia rejects path traversal in sampleClip.
+    const badMediaDir = join(work, "media-bad-sample-clip");
+    const badOut = join(work, "dist-bad-sample-clip");
+    mkdirSync(join(badMediaDir, "games", "riftbound"), { recursive: true });
+    writeFileSync(join(badMediaDir, "games", "riftbound", "still.webp"), Buffer.from("ok"));
+    writeFileSync(join(work, "escape.mp4"), Buffer.from("secret"));
+    writeFileSync(
+      join(badMediaDir, "manifest.json"),
+      JSON.stringify({
+        defaultGame: "riftbound",
+        games: [
+          {
+            id: "riftbound",
+            label: "Riftbound",
+            still: "games/riftbound/still.webp",
+            sampleClip: "../../escape.mp4",
+            cards: [],
+          },
+        ],
+      }),
+    );
+    // @ts-expect-error: plain .mjs build script without declarations
+    const { bundleDeployMedia } = await import("../../site/build.mjs");
+    expect(() => bundleDeployMedia(badMediaDir, badOut)).toThrow(/escapes --media directory/);
   }, 30_000);
 
   it("strips nested tags and style elements to a fixed point in docs helpers", async () => {

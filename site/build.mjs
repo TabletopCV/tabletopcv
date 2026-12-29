@@ -256,7 +256,7 @@ function copySafeMediaFile(mediaRoot, relPath, outMediaDir) {
   return `/media/${cleanRel.split(sep).join("/")}`;
 }
 
-function bundleDeployMedia(mediaDir, out) {
+export function bundleDeployMedia(mediaDir, out) {
   const manifestPath = join(mediaDir, "manifest.json");
   if (!existsSync(manifestPath)) {
     throw new Error(`--media ${mediaDir}: missing manifest.json`);
@@ -277,6 +277,7 @@ function bundleDeployMedia(mediaDir, out) {
     defaultGame: typeof raw.defaultGame === "string" ? raw.defaultGame : raw.games[0].id,
     games: raw.games.map((game) => {
       const still = copySafeMediaFile(mediaDir, game.still, outMediaDir);
+      const sampleClip = game.sampleClip ? copySafeMediaFile(mediaDir, game.sampleClip, outMediaDir) : null;
       const cards = (Array.isArray(game.cards) ? game.cards : []).map((card) => ({
         ...card,
         ...(card.thumb ? { thumb: copySafeMediaFile(mediaDir, card.thumb, outMediaDir) } : {}),
@@ -284,6 +285,7 @@ function bundleDeployMedia(mediaDir, out) {
       return {
         ...game,
         still,
+        ...(sampleClip ? { sampleClip } : {}),
         cards,
       };
     }),

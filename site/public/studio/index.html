@@ -96,6 +96,9 @@
               <label class="studio-label" for="analyze-game">Game</label>
               <select id="analyze-game" class="studio-select" aria-label="Choose game pack">
                 <option value="riftbound">Riftbound</option>
+                <option value="pokemon">Pokémon TCG</option>
+                <option value="mtg">Magic: The Gathering</option>
+                <option value="lorcana">Disney Lorcana</option>
                 <option value="onepiece">One Piece</option>
                 <option value="yugioh">Yu-Gi-Oh!</option>
                 <option value="built" id="opt-built-pack" hidden>Built pack (in memory)</option>
@@ -104,6 +107,7 @@
               <label class="btn primary studio-btn-sm" for="media-input">Choose photo or clip</label>
               <button type="button" class="btn studio-btn-sm" id="btn-webcam-start">Start Webcam</button>
               <button type="button" class="btn studio-btn-sm" id="btn-run-live-sample" hidden>Run live in browser</button>
+              <button type="button" class="btn studio-btn-sm" id="btn-play-sample-clip" hidden>Play sample clip</button>
               <button type="button" class="btn studio-btn-sm" id="btn-load-sample" hidden>Try sample</button>
               <input id="local-pack-input" class="visually-hidden" type="file" webkitdirectory multiple>
               <label class="btn studio-btn-sm" for="local-pack-input">Load pack folder</label>
@@ -119,6 +123,7 @@
                   <div class="studio-drop-actions">
                     <label class="btn primary" for="media-input">Choose file</label>
                     <button type="button" class="btn" id="btn-webcam-start-empty">Start Webcam</button>
+                    <button type="button" class="btn" id="btn-play-sample-clip-empty" hidden>Play sample clip</button>
                     <button type="button" class="btn" id="btn-load-sample-empty" hidden>Try sample</button>
                   </div>
                 </div>
@@ -211,6 +216,22 @@
                 </div>
                 <p class="studio-export-note" id="export-note" role="status" aria-live="polite" hidden></p>
               </div>
+
+              <details class="studio-rail-section studio-decklist-boost" id="decklist-boost-details">
+                <summary class="studio-boost-summary">
+                  <span>Decklist boost (optional)</span>
+                  <span class="studio-count" id="decklist-boost-badge" hidden>0 boosted</span>
+                </summary>
+                <div class="studio-boost-body">
+                  <p class="studio-boost-help">Paste card names or IDs (one per line) to softly boost expected cards under glare. Off-list cards are still recognized.</p>
+                  <textarea id="decklist-boost-input" class="studio-textarea" rows="4" placeholder="4 Lightning Bolt&#10;Sol Ring&#10;OGN-042" aria-label="Decklist boost card names or IDs"></textarea>
+                  <div class="studio-boost-actions">
+                    <button type="button" class="btn primary studio-btn-sm" id="btn-boost-apply">Apply boost</button>
+                    <button type="button" class="btn studio-btn-sm" id="btn-boost-clear">Clear</button>
+                  </div>
+                  <p class="studio-boost-status" id="decklist-boost-status" role="status" aria-live="polite" hidden></p>
+                </div>
+              </details>
             </aside>
           </div>
         </section>
@@ -340,8 +361,9 @@
         <a href="mailto:support@tabletop.cv">support@tabletop.cv</a>
       </nav>
       <p class="footer-note">
-        Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Riot Games,
-        The Pokémon Company, Bandai, Konami, or Bushiroad.
+        Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Wizards
+        of the Coast, The Pokémon Company, Konami, Bandai, Ravensburger, Disney, Riot Games, or
+        Bushiroad.
       </p>
     </div>
   </footer>

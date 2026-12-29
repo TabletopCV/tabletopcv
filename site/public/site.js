@@ -838,7 +838,7 @@ function initWalkthroughVideos() {
 // Centralized Community Packs directory (pinned to immutable Hugging Face commit SHAs).
 const TABLETOPCV_EXTENSION_ID = "";
 const EXT_ID_RE = /^[a-p]{32}$/;
-const HF_PACKS_BASE = "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/5d867e20c7a558fcc2c1e763e8e60aedb70f369f";
+const HF_PACKS_BASE = "https://huggingface.co/ryangdev/tabletopcv-demo-v024/resolve/de6086b95bb3ae8a9694f13c9f06a671f8488b65";
 
 const PACK_DIRECTORY = {
   toy: {
@@ -846,28 +846,56 @@ const PACK_DIRECTORY = {
     name: "Toy Card Game",
     cards: 20,
     index: "Vector index",
+    art: "Names only",
     url: "https://tabletop.cv/packs/toy/tabletopcv-pack.json",
   },
-  riftbound: {
-    id: "riftbound",
-    name: "Riftbound",
-    cards: 1443,
-    index: "Vector index + spatial",
-    url: `${HF_PACKS_BASE}/riftbound-pack.json`,
+  mtg: {
+    id: "mtg",
+    name: "Magic: The Gathering",
+    cards: 54091,
+    index: "Vector index",
+    art: "Scryfall",
+    url: `${HF_PACKS_BASE}/mtg-pack.json`,
   },
-  onepiece: {
-    id: "onepiece",
-    name: "One Piece",
-    cards: 4995,
-    index: "Vector index + spatial",
-    url: `${HF_PACKS_BASE}/onepiece-pack.json`,
+  pokemon: {
+    id: "pokemon",
+    name: "Pokémon TCG",
+    cards: 19800,
+    index: "Vector index",
+    art: "TCGdex",
+    url: `${HF_PACKS_BASE}/pokemon-pack.json`,
   },
   yugioh: {
     id: "yugioh",
     name: "Yu-Gi-Oh!",
-    cards: 14606,
+    cards: 14639,
     index: "Vector index",
+    art: "Names only",
     url: `${HF_PACKS_BASE}/yugioh-pack.json`,
+  },
+  onepiece: {
+    id: "onepiece",
+    name: "One Piece",
+    cards: 5316,
+    index: "Vector index + spatial",
+    art: "Names only",
+    url: `${HF_PACKS_BASE}/onepiece-pack.json`,
+  },
+  lorcana: {
+    id: "lorcana",
+    name: "Disney Lorcana",
+    cards: 3515,
+    index: "Vector index",
+    art: "Lorcast",
+    url: `${HF_PACKS_BASE}/lorcana-pack.json`,
+  },
+  riftbound: {
+    id: "riftbound",
+    name: "Riftbound",
+    cards: 1534,
+    index: "Vector index + spatial",
+    art: "RiftSight",
+    url: `${HF_PACKS_BASE}/riftbound-pack.json`,
   },
 };
 

@@ -79,7 +79,9 @@
       <div class="wrap">
         <h2 id="community-packs-title">Community Packs</h2>
         <p class="packs-intro">
-          Card names only · zero card artwork · open source (Apache-2.0).
+          98,895 physical cards across 6 games plus a synthetic starter pack (Apache-2.0).
+          Zero card artwork is stored or redistributed by TabletopCV. Supported packs link to
+          attributed open APIs (Scryfall, TCGdex, Lorcast, RiftSight); others are names-only.
           Open any pack in Studio for match replays and webcam analysis, or copy its link for local tools.
         </p>
 
@@ -93,6 +95,7 @@
               <p>Synthetic geometric cards for testing pack verification, hosting, and local browser imports.</p>
               <dl class="pack-facts">
                 <div><dt>Indexed cards</dt><dd>20 synthetic</dd></div>
+                <div><dt>Card art</dt><dd>Names only</dd></div>
                 <div><dt>Detail matching</dt><dd>Base</dd></div>
               </dl>
             </div>
@@ -105,43 +108,45 @@
             </div>
           </article>
 
-          <article class="pack-card" data-pack-id="riftbound">
+          <article class="pack-card" data-pack-id="mtg">
             <div>
               <div class="pack-head">
-                <h3>Riftbound</h3>
+                <h3>Magic: The Gathering</h3>
                 <span class="pack-badge">Community</span>
               </div>
-              <p>Names-only reference pack built for the shared recognizer with fine-detail matching.</p>
+              <p>Reference pack covering Magic printings with attributed Scryfall artwork links.</p>
               <dl class="pack-facts">
-                <div><dt>Indexed cards</dt><dd>1,443</dd></div>
-                <div><dt>Detail matching</dt><dd>Spatial</dd></div>
+                <div><dt>Indexed cards</dt><dd>54,091</dd></div>
+                <div><dt>Card art</dt><dd>Scryfall</dd></div>
+                <div><dt>Detail matching</dt><dd>Base</dd></div>
               </dl>
             </div>
             <div>
               <div class="pack-actions">
-                <a class="btn primary" href="/studio/?game=riftbound">Test in Studio</a>
-                <button type="button" class="btn pack-install-btn" data-pack-key="riftbound">Copy pack URL</button>
+                <a class="btn primary" href="/studio/?game=mtg">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="mtg">Copy pack URL</button>
               </div>
               <p class="pack-status" role="status" aria-live="polite" hidden></p>
             </div>
           </article>
 
-          <article class="pack-card" data-pack-id="onepiece">
+          <article class="pack-card" data-pack-id="pokemon">
             <div>
               <div class="pack-head">
-                <h3>One Piece</h3>
+                <h3>Pokémon TCG</h3>
                 <span class="pack-badge">Community</span>
               </div>
-              <p>Names-only reference pack covering One Piece Card Game with fine-detail matching.</p>
+              <p>Reference pack covering Pokémon TCG cards with attributed TCGdex artwork links.</p>
               <dl class="pack-facts">
-                <div><dt>Indexed cards</dt><dd>4,995</dd></div>
-                <div><dt>Detail matching</dt><dd>Spatial</dd></div>
+                <div><dt>Indexed cards</dt><dd>19,800</dd></div>
+                <div><dt>Card art</dt><dd>TCGdex</dd></div>
+                <div><dt>Detail matching</dt><dd>Base</dd></div>
               </dl>
             </div>
             <div>
               <div class="pack-actions">
-                <a class="btn primary" href="/studio/?game=onepiece">Test in Studio</a>
-                <button type="button" class="btn pack-install-btn" data-pack-key="onepiece">Copy pack URL</button>
+                <a class="btn primary" href="/studio/?game=pokemon">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="pokemon">Copy pack URL</button>
               </div>
               <p class="pack-status" role="status" aria-live="polite" hidden></p>
             </div>
@@ -155,7 +160,8 @@
               </div>
               <p>Names-only reference pack covering Yu-Gi-Oh! printings for local replay and webcam recognition.</p>
               <dl class="pack-facts">
-                <div><dt>Indexed cards</dt><dd>14,606</dd></div>
+                <div><dt>Indexed cards</dt><dd>14,639</dd></div>
+                <div><dt>Card art</dt><dd>Names only</dd></div>
                 <div><dt>Detail matching</dt><dd>Base</dd></div>
               </dl>
             </div>
@@ -167,12 +173,79 @@
               <p class="pack-status" role="status" aria-live="polite" hidden></p>
             </div>
           </article>
+
+          <article class="pack-card" data-pack-id="onepiece">
+            <div>
+              <div class="pack-head">
+                <h3>One Piece</h3>
+                <span class="pack-badge">Community</span>
+              </div>
+              <p>Names-only reference pack covering One Piece Card Game with fine-detail matching.</p>
+              <dl class="pack-facts">
+                <div><dt>Indexed cards</dt><dd>5,316</dd></div>
+                <div><dt>Card art</dt><dd>Names only</dd></div>
+                <div><dt>Detail matching</dt><dd>Spatial</dd></div>
+              </dl>
+            </div>
+            <div>
+              <div class="pack-actions">
+                <a class="btn primary" href="/studio/?game=onepiece">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="onepiece">Copy pack URL</button>
+              </div>
+              <p class="pack-status" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
+
+          <article class="pack-card" data-pack-id="lorcana">
+            <div>
+              <div class="pack-head">
+                <h3>Disney Lorcana</h3>
+                <span class="pack-badge">Community</span>
+              </div>
+              <p>Reference pack covering Disney Lorcana cards with attributed Lorcast artwork links.</p>
+              <dl class="pack-facts">
+                <div><dt>Indexed cards</dt><dd>3,515</dd></div>
+                <div><dt>Card art</dt><dd>Lorcast</dd></div>
+                <div><dt>Detail matching</dt><dd>Base</dd></div>
+              </dl>
+            </div>
+            <div>
+              <div class="pack-actions">
+                <a class="btn primary" href="/studio/?game=lorcana">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="lorcana">Copy pack URL</button>
+              </div>
+              <p class="pack-status" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
+
+          <article class="pack-card" data-pack-id="riftbound">
+            <div>
+              <div class="pack-head">
+                <h3>Riftbound</h3>
+                <span class="pack-badge">Community</span>
+              </div>
+              <p>Reference pack with fine-detail matching and attributed RiftSight artwork links.</p>
+              <dl class="pack-facts">
+                <div><dt>Indexed cards</dt><dd>1,534</dd></div>
+                <div><dt>Card art</dt><dd>RiftSight</dd></div>
+                <div><dt>Detail matching</dt><dd>Spatial</dd></div>
+              </dl>
+            </div>
+            <div>
+              <div class="pack-actions">
+                <a class="btn primary" href="/studio/?game=riftbound">Test in Studio</a>
+                <button type="button" class="btn pack-install-btn" data-pack-key="riftbound">Copy pack URL</button>
+              </div>
+              <p class="pack-status" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
         </div>
 
         <p class="pack-disclaimer">
-          Community packs carry card names and numeric index data only (zero copyrighted card
-          images). Independent fan and developer indexes, not affiliated with or endorsed by Riot
-          Games, Bandai, Konami, The Pokémon Company, or Bushiroad.
+          Community packs carry card names, numeric index data, and optional links to attributed
+          open APIs (zero card images stored or redistributed by TabletopCV). Independent fan and
+          developer indexes, not affiliated with or endorsed by Wizards of the Coast, The Pokémon
+          Company, Konami, Bandai, Ravensburger, Disney, Riot Games, or Bushiroad.
         </p>
       </div>
     </section>
@@ -298,8 +371,9 @@ tabletopcv pack verify https://tabletop.cv/packs/toy/tabletopcv-pack.json</code>
         <a href="mailto:support@tabletop.cv">support@tabletop.cv</a>
       </nav>
       <p class="footer-note">
-        Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Riot Games,
-        The Pokémon Company, Bandai, Konami, or Bushiroad.
+        Apache-2.0 open source. Independent fan and developer toolkit; not endorsed by Wizards
+        of the Coast, The Pokémon Company, Konami, Bandai, Ravensburger, Disney, Riot Games, or
+        Bushiroad.
       </p>
     </div>
   </footer>
