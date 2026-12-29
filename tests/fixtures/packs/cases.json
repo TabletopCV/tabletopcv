@@ -700,6 +700,45 @@
           "urlTemplate": "https://cards.example.com/{cardId}.jpg"
         }
       }
+    },
+    {
+      "id": "hostile-art-template-empty-userinfo",
+      "expect": "invalid",
+      "expectedErrorCode": "UNSAFE_URL",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://@cards.example.com/{cardId}.jpg",
+          "attribution": "Empty Userinfo"
+        }
+      }
+    },
+    {
+      "id": "hostile-art-template-pct-encoded-host",
+      "expect": "invalid",
+      "expectedErrorCode": "UNSAFE_URL",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://cards.example.com%2f/{cardId}.jpg",
+          "attribution": "Encoded Host"
+        }
+      }
+    },
+    {
+      "id": "valid-art-template-idn-punycode",
+      "expect": "valid",
+      "expectedMode": "remote",
+      "base": "valid-starforge-remote-japanese-pack",
+      "patch": {
+        "art": {
+          "mode": "template",
+          "urlTemplate": "https://bücher.example/{cardId}.jpg",
+          "attribution": "IDN Host"
+        }
+      }
     }
   ]
 }

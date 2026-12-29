@@ -325,6 +325,7 @@ def test_import_catalog_tcgdex_and_lorcast_json_and_csv(tmp_path: Path) -> None:
                     {
                         "id": "crd_1111222233334444",
                         "name": "Mickey Mouse",
+                        "type": ["Character"],
                         "tcgplayer_id": 555666,
                         "image_uris": {
                             "digital": {
@@ -335,6 +336,7 @@ def test_import_catalog_tcgdex_and_lorcast_json_and_csv(tmp_path: Path) -> None:
                     {
                         "id": "crd_9999888877776666",
                         "name": "Donald Duck",
+                        "type": ["Action", "Song"],
                         "tcgplayer_id": "",
                         "image_uris": {
                             "digital": {
@@ -350,15 +352,26 @@ def test_import_catalog_tcgdex_and_lorcast_json_and_csv(tmp_path: Path) -> None:
     lorcast_out = tmp_path / "lorcast-catalog.json"
     rep_l = import_catalog(lorcast_src, lorcast_out, ImportOptions(game="lorcana"))
     assert rep_l.written == str(lorcast_out)
+    assert rep_l.errors == []
     cat_l = load_catalog(lorcast_out)
     mickey = cat_l.card("crd_1111222233334444")
+    assert mickey.kind == "Character"
     assert mickey.art == "https://cards.lorcast.io/card/digital/normal/crd_1111222233334444.avif"
     assert mickey.external_ids == {
         "lorcastId": "crd_1111222233334444",
         "tcgplayerId": "555666",
     }
     donald = cat_l.card("crd_9999888877776666")
+    assert donald.kind == "Action / Song"
     assert donald.external_ids == {"lorcastId": "crd_9999888877776666"}
+
+    # Empty or non-string list entries in kind are rejected cleanly.
+    for bad_kind in ([], [123], ["  "]):
+        bad_src = tmp_path / "bad-kind.json"
+        bad_src.write_text(json.dumps([{"id": "K-1", "name": "Bad", "type": bad_kind}]), encoding="utf-8")
+        bad_rep = import_catalog(bad_src, tmp_path / "bad-kind-out.json", ImportOptions(game="lorcana"))
+        assert bad_rep.written is None
+        assert bad_rep.errors
 
     # 3. CSV headers tcgdex_id, tcgdex_path, lorcast_id.
     csv_src = tmp_path / "ext_providers.csv"

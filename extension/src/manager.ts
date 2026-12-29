@@ -457,6 +457,7 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
       expectedMode: "local",
       modelProfile: SUPPORTED_MODEL_PROFILE,
       allowOptInArt: false,
+      allowArtTemplate: false,
     });
     if (!validated.ok || !validated.manifest) {
       setStatus("error", `Local pack manifest rejected: ${formatIssues(validated.issues)}`);

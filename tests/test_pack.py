@@ -695,3 +695,19 @@ def test_pack_art_templates_resolution_origins_and_cli_providers(tmp_path: Path,
         "https://huggingface.co",
     )
 
+    # 6. IDN punycode origin parity, allow_art_template=False gate, and trailing newline rejection.
+    idn_case = next(c for c in ALL_CASES if c["id"] == "valid-art-template-idn-punycode")
+    assert pack_art_origin(idn_case["manifest"]) == "https://xn--bcher-kva.example"
+    assert (
+        resolve_pack_card_art_url(idn_case["manifest"]["art"], "C-1")
+        == "https://xn--bcher-kva.example/C-1.jpg"
+        or resolve_pack_card_art_url(idn_case["manifest"]["art"], "C-1")
+        == "https://bücher.example/C-1.jpg"
+    )
+    disallowed = validate_pack_manifest(remote_scry["manifest"], allow_art_template=False)
+    assert disallowed.ok is False
+    assert "UNSUPPORTED_ART_MODE" in disallowed.codes
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["riftsight"], "OGN-001\n") is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["tcgdex"], "x", {"tcgdexPath": "swsh/swsh3/136\n"}) is None
+    assert resolve_pack_card_art_url(PACK_ART_PROVIDERS["scryfall"], "x", {"scryfallId": "e8d3e4f1\n"}) is None
+

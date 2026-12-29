@@ -410,6 +410,13 @@ describe("Pack v1 shared valid + hostile parity fixture suite", () => {
     const localWithArt = structuredClone(cases.find((c) => c.id === "valid-toy-local-pack")!.manifest);
     localWithArt.art = riftsight;
     expect(packOrigins(localWithArt as unknown as PackManifestV1)).toEqual(["https://assets.riftsight.gg"]);
+
+    const idnCase = cases.find((c) => c.id === "valid-art-template-idn-punycode")!;
+    expect(packArtOrigin(idnCase.manifest as unknown as PackManifestV1)).toBe("https://xn--bcher-kva.example");
+    const disallowed = validatePackManifest(remoteScry.manifest, { allowArtTemplate: false });
+    expect(disallowed.ok).toBe(false);
+    expect(disallowed.issues.map((i) => i.code)).toContain("UNSUPPORTED_ART_MODE");
+    expect(resolvePackCardArtUrl(riftsight, { id: "OGN-001\n" })).toBeNull();
   });
 });
 

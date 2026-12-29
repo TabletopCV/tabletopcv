@@ -158,6 +158,7 @@ export async function validateUntrustedPackPayload(req: ParseWorkerRequest): Pro
     expectedMode: req.expectedMode,
     modelProfile: SUPPORTED_MODEL_PROFILE,
     allowOptInArt: false,
+    allowArtTemplate: false,
   });
   if (!manifestRes.ok || !manifestRes.manifest) {
     return { id: req.id, ok: false, issues: manifestRes.issues };

@@ -96,6 +96,8 @@ Built-in `tabletopcv pack build --art-provider` presets:
 | `tcgdex` | `https://assets.tcgdex.net/en/{ext.tcgdexPath}/high.webp` | `Card art via TCGdex` | `https://tcgdex.dev` |
 | `lorcast` | `https://cards.lorcast.io/card/digital/normal/{ext.lorcastId}.avif` | `Card art via Lorcast` | `https://lorcast.com` |
 
+Note: `--art-provider tcgdex` uses `/en/`. For non-English TCGdex packs, pass `--art-template https://assets.tcgdex.net/<lang>/{ext.tcgdexPath}/high.webp` along with `--art-attribution "Card art via TCGdex"` and `--art-attribution-url https://tcgdex.dev`.
+
 ## CLI commands
 
 Build a portable local pack from a `tabletopcv try` or `release/` folder:

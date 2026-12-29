@@ -874,7 +874,19 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
         for name, column in columns.items():
             value = row.get(column)
             try:
-                fields[name] = None if _empty(value) else _text(value, f"row {number}: {column!r}")
+                if name == "kind" and isinstance(value, list):
+                    if not value:
+                        raise ValueError(f"row {number}: {column!r} must be a non-empty list of strings, not []")
+                    cleaned: list[str] = []
+                    for item in value:
+                        if not isinstance(item, str) or not item.strip():
+                            raise ValueError(
+                                f"row {number}: {column!r} list entries must be non-empty strings, not {json.dumps(item)}"
+                            )
+                        cleaned.append(item.strip())
+                    fields[name] = " / ".join(cleaned)
+                else:
+                    fields[name] = None if _empty(value) else _text(value, f"row {number}: {column!r}")
             except ValueError as error:
                 report.errors.append(str(error))
                 bad = True

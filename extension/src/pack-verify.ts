@@ -344,6 +344,7 @@ export async function preflightRemotePack(
     expectedMode: "remote",
     modelProfile: SUPPORTED_MODEL_PROFILE,
     allowOptInArt: false,
+    allowArtTemplate: false,
   });
   if (!validated.ok || !validated.manifest) {
     return { ok: false, issues: validated.issues };

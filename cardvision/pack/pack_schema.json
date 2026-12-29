@@ -215,7 +215,7 @@
               "type": "string",
               "minLength": 10,
               "maxLength": 512,
-              "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s{}]+/[^?#\\s]*$"
+              "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#\\s{}]+/[^?#\\s]*\\{[^/?#\\s{}]+\\}[^?#\\s]*$"
             },
             "attribution": {
               "type": "string",

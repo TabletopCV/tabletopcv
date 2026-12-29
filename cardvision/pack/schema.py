@@ -282,6 +282,16 @@ def validate_pack_https_url(
         return PackIssue("UNSAFE_URL", path, f"URL must use https: (got {parsed.scheme!r})")
     if parsed.username is not None or parsed.password is not None:
         return PackIssue("UNSAFE_URL", path, "URL must not embed credentials")
+    scheme_end = url.find("://")
+    if scheme_end >= 0:
+        after_scheme = url[scheme_end + 3 :]
+        raw_authority = re.split(r"[/?#]", after_scheme, maxsplit=1)[0]
+        if "@" in raw_authority:
+            return PackIssue("UNSAFE_URL", path, "URL must not embed credentials")
+    try:
+        _ = parsed.port
+    except ValueError:
+        return PackIssue("UNSAFE_URL", path, "malformed URL port")
     if not parsed.netloc or not parsed.hostname:
         return PackIssue("UNSAFE_URL", path, "URL must include a hostname")
 
@@ -293,6 +303,12 @@ def validate_pack_https_url(
     host = parsed.hostname.lower().rstrip(".")
     if not host:
         return PackIssue("UNSAFE_URL", path, "URL hostname is empty")
+    if "%" in host:
+        return PackIssue("UNSAFE_URL", path, "percent-encoded characters are forbidden in URL hostname")
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        return PackIssue("UNSAFE_URL", path, "malformed internationalized URL hostname")
     try:
         ipaddress.ip_address(host)
         return PackIssue("UNSAFE_URL", path, "raw IP literal hosts are forbidden")
@@ -348,15 +364,19 @@ def _normalized_https_origin(url: str) -> str | None:
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         return None
     host = parsed.hostname.lower()
-    if ":" in host:
+    if ":" in host or "%" in host:
+        return None
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
         return None
     try:
         port = parsed.port
     except ValueError:
         return None
     if port is None or port == 443:
-        return f"https://{host}"
-    return f"https://{host}:{port}"
+        return f"https://{ascii_host}"
+    return f"https://{ascii_host}:{port}"
 
 
 _ArtTemplatePart = tuple[Literal["lit", "cardId", "ext"], Any]
@@ -386,8 +406,8 @@ def _parse_art_template_parts(url_template: str, *, path: str) -> tuple[list[_Ar
             parts.append(("cardId", None))
             placeholder_count += 1
         else:
-            m_plain = _ART_EXT_PLAIN_RE.match(token)
-            m_slice = _ART_EXT_SLICE_RE.match(token) if m_plain is None else None
+            m_plain = _ART_EXT_PLAIN_RE.fullmatch(token)
+            m_slice = _ART_EXT_SLICE_RE.fullmatch(token) if m_plain is None else None
             if m_plain is not None:
                 key = m_plain.group(1)
                 if key in _ART_RESERVED_EXT_KEYS:
@@ -484,11 +504,11 @@ def validate_pack_art_template(url_template: Any, *, path: str = "art.urlTemplat
 
 
 def _is_safe_art_segment(value: Any) -> bool:
-    return isinstance(value, str) and bool(_ART_SEGMENT_RE.match(value)) and value not in (".", "..")
+    return isinstance(value, str) and bool(_ART_SEGMENT_RE.fullmatch(value)) and value not in (".", "..")
 
 
 def _is_safe_art_path(value: Any) -> bool:
-    if not isinstance(value, str) or not _ART_PATH_RE.match(value):
+    if not isinstance(value, str) or not _ART_PATH_RE.fullmatch(value):
         return False
     return all(seg not in (".", "..") for seg in value.split("/"))
 
@@ -628,6 +648,7 @@ def validate_pack_manifest(
     expected_mode: Literal["remote", "local"] | None = None,
     model_profile: str | None = None,
     allow_opt_in_art: bool = False,
+    allow_art_template: bool = True,
 ) -> PackValidationResult:
     """Validate a parsed ``tabletopcv-pack.json`` object against Pack v1 schema and security rules."""
     issues: list[PackIssue] = []
@@ -862,30 +883,39 @@ def validate_pack_manifest(
                     )
                 )
         elif art_mode == "template":
-            _check_unknown_keys(art, _ART_KEYS_TEMPLATE, "art", issues)
-            tpl_err = validate_pack_art_template(art.get("urlTemplate"), path="art.urlTemplate")
-            if tpl_err is not None:
-                issues.append(tpl_err)
-            if "attribution" not in art:
-                issues.append(PackIssue("INVALID_SCHEMA", "art.attribution", 'missing required field "attribution"'))
+            if not allow_art_template:
+                issues.append(
+                    PackIssue(
+                        "UNSUPPORTED_ART_MODE",
+                        "art.mode",
+                        'art.mode "template" is not allowed by this client (expected "namesOnly")',
+                    )
+                )
             else:
-                attr_err = _check_safe_text(
-                    art["attribution"],
-                    path="art.attribution",
-                    min_len=1,
-                    max_len=PACK_MAX_ART_ATTRIBUTION_LENGTH,
-                )
-                if attr_err is not None:
-                    issues.append(attr_err)
-            if "attributionUrl" in art and art["attributionUrl"] is not None:
-                attr_url_err = validate_pack_https_url(
-                    art["attributionUrl"],
-                    path="art.attributionUrl",
-                    max_length=PACK_MAX_ART_ATTRIBUTION_URL_LENGTH,
-                    forbid_onnx=False,
-                )
-                if attr_url_err is not None:
-                    issues.append(attr_url_err)
+                _check_unknown_keys(art, _ART_KEYS_TEMPLATE, "art", issues)
+                tpl_err = validate_pack_art_template(art.get("urlTemplate"), path="art.urlTemplate")
+                if tpl_err is not None:
+                    issues.append(tpl_err)
+                if "attribution" not in art:
+                    issues.append(PackIssue("INVALID_SCHEMA", "art.attribution", 'missing required field "attribution"'))
+                else:
+                    attr_err = _check_safe_text(
+                        art["attribution"],
+                        path="art.attribution",
+                        min_len=1,
+                        max_len=PACK_MAX_ART_ATTRIBUTION_LENGTH,
+                    )
+                    if attr_err is not None:
+                        issues.append(attr_err)
+                if "attributionUrl" in art and art["attributionUrl"] is not None:
+                    attr_url_err = validate_pack_https_url(
+                        art["attributionUrl"],
+                        path="art.attributionUrl",
+                        max_length=PACK_MAX_ART_ATTRIBUTION_URL_LENGTH,
+                        forbid_onnx=False,
+                    )
+                    if attr_url_err is not None:
+                        issues.append(attr_url_err)
         else:
             _check_unknown_keys(art, _ART_KEYS_MINIMAL, "art", issues)
             issues.append(

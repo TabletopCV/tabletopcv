@@ -153,6 +153,7 @@ export interface PackValidateOptions {
   readonly expectedMode?: PackMode;
   readonly modelProfile?: string;
   readonly allowOptInArt?: boolean;
+  readonly allowArtTemplate?: boolean;
 }
 
 export interface PackValidationResult {
@@ -320,9 +321,20 @@ export function validatePackHttpsUrl(
   if (parsed.username !== "" || parsed.password !== "") {
     return { code: "UNSAFE_URL", path, message: "URL must not embed credentials" };
   }
+  const schemeEnd = url.indexOf("://");
+  if (schemeEnd >= 0) {
+    const afterScheme = url.slice(schemeEnd + 3);
+    const rawAuthority = afterScheme.split(/[/?#]/, 1)[0] ?? "";
+    if (rawAuthority.includes("@")) {
+      return { code: "UNSAFE_URL", path, message: "URL must not embed credentials" };
+    }
+  }
   const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   if (!host) {
     return { code: "UNSAFE_URL", path, message: "URL must include a hostname" };
+  }
+  if (host.includes("%")) {
+    return { code: "UNSAFE_URL", path, message: "percent-encoded characters are forbidden in URL hostname" };
   }
   if (host.startsWith("[") || host.includes(":")) {
     return { code: "UNSAFE_URL", path, message: "raw IPv6 hosts are forbidden" };
@@ -957,21 +969,29 @@ export function validatePackManifest(raw: unknown, opts: PackValidateOptions = {
         });
       }
     } else if (artMode === "template") {
-      checkUnknownKeys(raw.art, ART_KEYS_TEMPLATE, "art", issues);
-      const tplErr = validatePackArtTemplate(raw.art.urlTemplate, "art.urlTemplate");
-      if (tplErr !== null) issues.push(tplErr);
-      if (!Object.hasOwn(raw.art, "attribution")) {
-        issues.push({ code: "INVALID_SCHEMA", path: "art.attribution", message: 'missing required field "attribution"' });
-      } else {
-        const attrErr = checkSafeText(raw.art.attribution, "art.attribution", 1, PACK_MAX_ART_ATTRIBUTION_LENGTH);
-        if (attrErr !== null) issues.push(attrErr);
-      }
-      if (Object.hasOwn(raw.art, "attributionUrl") && raw.art.attributionUrl !== null) {
-        const attrUrlErr = validatePackHttpsUrl(raw.art.attributionUrl, "art.attributionUrl", {
-          maxLength: PACK_MAX_ART_ATTRIBUTION_URL_LENGTH,
-          forbidOnnx: false,
+      if (opts.allowArtTemplate === false) {
+        issues.push({
+          code: "UNSUPPORTED_ART_MODE",
+          path: "art.mode",
+          message: 'art.mode "template" is not allowed by this client (expected "namesOnly")',
         });
-        if (attrUrlErr !== null) issues.push(attrUrlErr);
+      } else {
+        checkUnknownKeys(raw.art, ART_KEYS_TEMPLATE, "art", issues);
+        const tplErr = validatePackArtTemplate(raw.art.urlTemplate, "art.urlTemplate");
+        if (tplErr !== null) issues.push(tplErr);
+        if (!Object.hasOwn(raw.art, "attribution")) {
+          issues.push({ code: "INVALID_SCHEMA", path: "art.attribution", message: 'missing required field "attribution"' });
+        } else {
+          const attrErr = checkSafeText(raw.art.attribution, "art.attribution", 1, PACK_MAX_ART_ATTRIBUTION_LENGTH);
+          if (attrErr !== null) issues.push(attrErr);
+        }
+        if (Object.hasOwn(raw.art, "attributionUrl") && raw.art.attributionUrl !== null) {
+          const attrUrlErr = validatePackHttpsUrl(raw.art.attributionUrl, "art.attributionUrl", {
+            maxLength: PACK_MAX_ART_ATTRIBUTION_URL_LENGTH,
+            forbidOnnx: false,
+          });
+          if (attrUrlErr !== null) issues.push(attrUrlErr);
+        }
       }
     } else {
       checkUnknownKeys(raw.art, ART_KEYS_MINIMAL, "art", issues);

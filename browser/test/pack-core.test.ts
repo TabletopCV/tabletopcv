@@ -31,18 +31,26 @@ const consumerSource = `import {
   loadRelease,
   loadSpatial,
   ortWebVersion,
+  packArtOrigin,
   packOrigins,
   Pipeline,
   recognizeImage,
+  resolvePackCardArtUrl,
   scanVideo,
   TileMadGate,
   toFrameEvidence,
+  validatePackArtTemplate,
   validatePackManifest,
   type AllowlistOptions,
   type CardAppearance,
   type FrameEvidenceV1,
   type LoadOptions,
   type NormalizedRect,
+  type PackArt,
+  type PackArtNamesOnly,
+  type PackArtOptIn,
+  type PackArtTemplate,
+  type PackCardArtRef,
   type PackManifestV1,
   type ReleaseCalibration,
   type ScannerOptions,
@@ -103,9 +111,16 @@ export async function smoke(pipeline: Pipeline, candidate: TopKCandidate, appear
   void analyzeFrame;
   void recognizeImage;
   void validatePackManifest;
+  void validatePackArtTemplate;
+  void packArtOrigin;
+  void resolvePackCardArtUrl;
   void packOrigins;
   const _packType: PackManifestV1 | null = null;
+  const _artType: PackArt | PackArtNamesOnly | PackArtOptIn | PackArtTemplate | null = null;
+  const _cardArtRef: PackCardArtRef | null = null;
   void _packType;
+  void _artType;
+  void _cardArtRef;
   void scanVideo;
   void hoverAt;
   void EmbeddingRecognizer;
@@ -294,7 +309,7 @@ describe("@tabletopcv/core npm package", () => {
           'const jspi = await import("@tabletopcv/core/jspi");',
           'const exp = await import("@tabletopcv/core/experimental");',
           'const internal = await import("@tabletopcv/core/internal");',
-          'const required = ["loadRelease", "analyzeFrame", "recognizeImage", "loadSpatial", "validatePackManifest", "packOrigins", "fetchVerifiedPackBytes", "encodeBankBinary", "buildZipBytes", "buildBrowserPack", "Pipeline", "EmbeddingRecognizer", "CardAppearanceScanner", "scanVideo", "TileMadGate", "CropDiffCache", "configureOrt", "ortWebVersion", "hoverAt", "toFrameEvidence"];',
+          'const required = ["loadRelease", "analyzeFrame", "recognizeImage", "loadSpatial", "validatePackManifest", "validatePackArtTemplate", "packArtOrigin", "resolvePackCardArtUrl", "packOrigins", "fetchVerifiedPackBytes", "encodeBankBinary", "buildZipBytes", "buildBrowserPack", "Pipeline", "EmbeddingRecognizer", "CardAppearanceScanner", "scanVideo", "TileMadGate", "CropDiffCache", "configureOrt", "ortWebVersion", "hoverAt", "toFrameEvidence"];',
           'for (const name of required) {',
           '  if (typeof core[name] !== "function") throw new Error("core missing " + name);',
           '  if (typeof wasm[name] !== "function") throw new Error("wasm missing " + name);',
@@ -319,6 +334,6 @@ describe("@tabletopcv/core npm package", () => {
     expect(versions.coreOrt).toBe(expectedOrt);
     expect(versions.wasmOrt).toBe(expectedOrt);
     expect(versions.jspiOrt).toBe(expectedOrt);
-    expect(versions.coreKeys).toBeLessThanOrEqual(48);
+    expect(versions.coreKeys).toBeLessThanOrEqual(51);
   }, 30_000);
 });
