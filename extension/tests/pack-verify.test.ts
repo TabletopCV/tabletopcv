@@ -312,6 +312,50 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
       "https://packs.example.com",
     ]);
     expect(res.consent.origins).not.toContain("https://cards.scryfall.io");
+
+    // Download fetches only catalog + selected bank and never contacts the art host.
+    const fetchedUrls: string[] = [];
+    const dl = await downloadRemotePackAssets(res.manifest, res.bank, {
+      fetchFn: async (input) => {
+        const u = String(input);
+        fetchedUrls.push(u);
+        return makeStreamingResponse([u.includes("catalog.json") ? catBytes : bankBytes], { url: u, acao: "*" });
+      },
+    });
+    expect(dl.ok).toBe(true);
+    expect(fetchedUrls.some((u) => u.includes("cards.scryfall.io"))).toBe(false);
+    if (dl.ok) {
+      expect(dl.assets.finalOrigins).not.toContain("https://cards.scryfall.io");
+    }
+  });
+
+  it("collects consent origins only for the selected universal-v0.24 bank on multi-bank manifests", async () => {
+    const catBytes = new TextEncoder().encode("{}");
+    const bankBytes = new Uint8Array(8);
+    const base = makeValidRemoteManifest(catBytes, bankBytes);
+    const manifest = {
+      ...base,
+      banks: [
+        {
+          ...base.banks[0]!,
+          modelProfile: "universal-v0.20",
+          url: "https://legacy-host.example.com/old-bank.bin",
+        },
+        base.banks[0]!,
+      ],
+    };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+    const res = await preflightRemotePack("https://packs.example.com/demo/tabletopcv-pack.json", {
+      fetchFn: async () => makeStreamingResponse([manifestBytes], { url: "https://packs.example.com/demo/tabletopcv-pack.json", acao: "*" }),
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.consent.origins).not.toContain("https://legacy-host.example.com");
+    expect(res.consent.origins).toEqual([
+      "https://cdn.example.com",
+      "https://huggingface.co",
+      "https://packs.example.com",
+    ]);
   });
 
   it("still rejects hostile or malformed template art manifests in Mode A v0.1 remote preflight", async () => {

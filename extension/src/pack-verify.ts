@@ -95,9 +95,14 @@ export function safeHomepageHref(homepage: string | null | undefined): string | 
   }
 }
 
-/** All distinct HTTPS origins Mode A actually fetches (manifest, catalog, banks, spatial, redirects).
- *  Excludes `art.urlTemplate` because Mode A v0.1 renders names only and never requests card art. */
-export function collectConsentOrigins(manifest: PackManifestV1, manifestUrl: string | null, extraUrls: readonly string[] = []): string[] {
+/** All distinct HTTPS origins Mode A actually fetches (manifest, catalog, selected bank/spatial, redirects).
+ *  Excludes `art.urlTemplate` and unselected banks because Mode A v0.1 renders names only and fetches only the active profile. */
+export function collectConsentOrigins(
+  manifest: PackManifestV1,
+  manifestUrl: string | null,
+  extraUrls: readonly string[] = [],
+  selectedBank?: PackBankEntry,
+): string[] {
   const set = new Set<string>();
   const add = (url: string | null | undefined): void => {
     if (!url) return;
@@ -110,7 +115,8 @@ export function collectConsentOrigins(manifest: PackManifestV1, manifestUrl: str
   };
   add(manifestUrl);
   add(manifest.catalog.url);
-  for (const bank of manifest.banks) {
+  const banks = selectedBank ? [selectedBank] : manifest.banks;
+  for (const bank of banks) {
     add(bank.url);
     add(bank.spatialUrl);
   }
@@ -132,7 +138,7 @@ export function buildConsentSummary(
   bank: PackBankEntry,
   opts: { packKey: string; source: "remote" | "local"; canonicalUrl: string | null; extraUrls?: readonly string[] },
 ): ConsentSummary {
-  const origins = opts.source === "remote" ? collectConsentOrigins(manifest, opts.canonicalUrl, opts.extraUrls) : [];
+  const origins = opts.source === "remote" ? collectConsentOrigins(manifest, opts.canonicalUrl, opts.extraUrls, bank) : [];
   const twitchCategories = normalizeTwitchMatchers(manifest.streamMatchers.twitchCategories);
   const declaredTotalBytes = manifest.catalog.bytes + bank.bytes + (bank.spatialBytes ?? 0);
   return {
@@ -451,7 +457,7 @@ export async function downloadRemotePackAssets(
     assetRedirects.push({ sourceOrigin: originOf(bank.spatialUrl), finalOrigin: originOf(spRes.finalUrl) });
   }
 
-  const finalOrigins = collectConsentOrigins(manifest, null, finalUrls);
+  const finalOrigins = collectConsentOrigins(manifest, null, finalUrls, bank);
   return {
     ok: true,
     assets: {

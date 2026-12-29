@@ -73,8 +73,9 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
   `yolox_s_quad_v3_960x544-int8w.onnx`, `yolox_nano_quad_v3_640x384-fp16w.onnx`) is bundled inside
   the uploaded `.zip` package.
 - User-added Game Packs contain **static data only** (a JSON card-name catalog and fp16 numerical
-  embedding vectors). Packs cannot include JavaScript, WebAssembly, custom ONNX models, HTML, or
-  remote card images in `v0.1`.
+  embedding vectors). Packs cannot include JavaScript, WebAssembly, custom ONNX models, or HTML;
+  Mode A `v0.1` ignores any card art URL templates declared for web viewers and never fetches or
+  renders remote card images.
 
 ## 3. Pre-Submission Checklist (Maintainer Sign-Off Required)
 
