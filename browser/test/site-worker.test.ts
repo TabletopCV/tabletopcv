@@ -654,7 +654,18 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioTs).toContain("sampleClip");
     expect(studioTs).toContain("allowlistMode: \"boost\"");
     expect(studioTs).toContain("!resolvedGameParam && activeSampleGames.has(\"riftbound\")");
+    expect(studioTs).toContain("detectorInFlight");
+    expect(studioTs).toContain("embedderInFlight");
+    expect(studioTs).toContain("remoteBundleInFlight");
+    expect(studioTs).toContain("engineLoadToken");
+    expect(studioTs).toContain("lazy.totalBytes !== bundle.spatialBytes");
+    expect(studioTs).toContain("validatePackCatalog(catBytes, manifest.catalog)");
+    expect(studioTs).toContain("validatePackBankBytes(bankBytes, bankRef");
+    expect(studioTs).toContain("analyzeVideo.onerror = () =>");
     expect(studioTs).not.toContain("loadRelease(");
+    const siteCssCheck = readFileSync(join(publicDir, "site.css"), "utf-8");
+    expect(siteCssCheck).toContain("grid-template-columns: repeat(3, minmax(0, 1fr));");
+    expect(siteCssCheck).toContain("@container (max-width: 260px)");
     const siteJsCheck = readFileSync(join(publicDir, "site.js"), "utf-8");
     expect(siteJsCheck).not.toContain("EXT_ID_STORE");
     expect(siteJsCheck).toContain("Object.hasOwn(PACK_DIRECTORY");
