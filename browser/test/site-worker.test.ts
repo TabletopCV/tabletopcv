@@ -244,7 +244,7 @@ describe("tabletop.cv Cloudflare Worker", () => {
     expect(studioCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(studioCsp).toContain("worker-src 'self' blob:");
     expect(studioCsp).toContain("https://huggingface.co/");
-    expect(studioCsp).toContain("https://api.scryfall.com");
+    expect(studioCsp).not.toContain("https://api.scryfall.com");
     expect(studioCsp).not.toContain("https://api.tcgdex.net");
     expect(studioCsp).not.toContain("https://api.lorcast.com");
     expect(studioCsp).toContain("img-src 'self' blob: data: https://assets.riftsight.gg https://cards.scryfall.io https://assets.tcgdex.net https://cards.lorcast.io");
@@ -307,6 +307,93 @@ describe("tabletop.cv Cloudflare Worker", () => {
 
     const mediaVideoRes = await handleRequest(new Request("https://tabletop.cv/media/reel-web.mp4"), { ASSETS: assets }, ctx);
     expect(mediaVideoRes.headers.get("Cache-Control")).toBe("public, max-age=86400");
+    expect(mediaVideoRes.headers.get("Accept-Ranges")).toBe("bytes");
+  });
+
+  it("serves RFC 9110 byte ranges (206/416) and Accept-Ranges for seekable video assets", async () => {
+    const payload = "0123456789abcdef";
+    const assets = makeMemoryAssets({
+      "/media/games/riftbound/sample-clip.mp4": { body: payload, contentType: "video/mp4" },
+    });
+    const { ctx } = makeCtx();
+
+    const fullRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4"),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(await fullRes.text()).toBe(payload);
+
+    const partRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=4-9" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(partRes.status).toBe(206);
+    expect(partRes.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(partRes.headers.get("Content-Range")).toBe("bytes 4-9/16");
+    expect(partRes.headers.get("Content-Length")).toBe("6");
+    expect(await partRes.text()).toBe("456789");
+
+    const openRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=12-" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(openRes.status).toBe(206);
+    expect(openRes.headers.get("Content-Range")).toBe("bytes 12-15/16");
+    expect(await openRes.text()).toBe("cdef");
+
+    const suffixRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=-4" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(suffixRes.status).toBe(206);
+    expect(suffixRes.headers.get("Content-Range")).toBe("bytes 12-15/16");
+    expect(await suffixRes.text()).toBe("cdef");
+
+    // Simulate real Cloudflare Workers Assets returning an empty body for HEAD requests.
+    const emptyHeadAssets = {
+      async fetch(input: Request | URL | string) {
+        const req = input instanceof Request ? input : new Request(String(input));
+        const res = await assets.fetch(req);
+        if (req.method === "HEAD") {
+          return new Response(null, { status: res.status, headers: res.headers });
+        }
+        return res;
+      },
+    };
+    const headRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        method: "HEAD",
+        headers: { Range: "bytes=0-3" },
+      }),
+      { ASSETS: emptyHeadAssets },
+      ctx,
+    );
+    expect(headRes.status).toBe(206);
+    expect(headRes.headers.get("Content-Range")).toBe("bytes 0-3/16");
+    expect(headRes.headers.get("Content-Length")).toBe("4");
+    expect(await headRes.text()).toBe("");
+
+    const oobRes = await handleRequest(
+      new Request("https://tabletop.cv/media/games/riftbound/sample-clip.mp4", {
+        headers: { Range: "bytes=999-1024" },
+      }),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(oobRes.status).toBe(416);
+    expect(oobRes.headers.get("Content-Range")).toBe("bytes */16");
   });
 });
 
@@ -612,32 +699,38 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
 
     const studioHtml = readFileSync(join(out, "studio", "index.html"), "utf-8");
     expect(studioHtml).toContain("<title>Studio | TabletopCV</title>");
-    expect(studioHtml).toContain("Recognize cards right in your");
+    expect(studioHtml).toContain("Every card in your match, named and timestamped.");
     expect(studioHtml).toContain("Runs on your device");
-    expect(studioHtml).toContain("Build a Game Pack");
-    expect(studioHtml).toContain("Start Webcam");
-    expect(studioHtml).toContain("Try sample");
-    expect(studioHtml).toContain("Play sample clip");
-    expect(studioHtml).toContain("btn-play-sample-clip");
-    expect(studioHtml).toContain("btn-play-sample-clip-empty");
-    expect(studioHtml).toContain("Run live in browser");
+    expect(studioHtml).toContain("Sample match");
+    expect(studioHtml).toContain("Your clip or photo");
+    expect(studioHtml).toContain("Webcam");
+    expect(studioHtml).toContain("Add <span class=\"studio-lg-only\">your own card</span><span class=\"studio-sm-only\">a</span> game");
+    expect(studioHtml).toContain("Your own game: open its folder");
+    expect(studioHtml).toContain('id="stage-scrubber"');
+    expect(studioHtml).toContain('id="stage-loading"');
+    expect(studioHtml).toContain('id="what-you-get-panel"');
+    expect(studioHtml).toContain("Vision debugger");
+    expect(studioHtml).not.toContain("Run live in browser");
+    expect(studioHtml).not.toContain("Play sample clip");
+    expect(studioHtml).not.toContain("Try sample");
     expect(studioHtml).toContain('value="mtg"');
     expect(studioHtml).toContain('value="pokemon"');
     expect(studioHtml).toContain('value="lorcana"');
     expect(studioHtml).toContain('value="riftbound"');
     expect(studioHtml).toContain('value="onepiece"');
     expect(studioHtml).toContain('value="yugioh"');
-    expect(studioHtml).toContain("Decklist boost (optional)");
+    expect(studioHtml).toContain("Know the decks? Paste a list to sharpen matching");
     expect(studioHtml).toContain('id="decklist-boost-input"');
     expect(studioHtml).toContain("Apply boost");
-    expect(studioHtml).toContain("Selected card");
-    expect(studioHtml).toContain("Match replay");
     expect(studioHtml).toContain("Timeline");
     expect(studioHtml).toContain("Decklist");
-    expect(studioHtml).toContain("Copy YouTube Chapters");
-    expect(studioHtml).toContain("Export Decklist CSV");
-    expect(studioHtml).toContain("Download Replay JSON");
-    expect(studioHtml).toContain("Import card list");
+    expect(studioHtml).toContain("On screen");
+    expect(studioHtml).toContain("Copy YouTube timestamps");
+    expect(studioHtml).toContain("Download decklist CSV");
+    expect(studioHtml).toContain("Download replay JSON");
+    expect(studioHtml).toContain("Import CSV card list");
+    expect(studioHtml).toContain("Import JSON catalog");
+    expect(studioHtml).not.toContain("Scryfall");
     expect(studioHtml).toContain("Pack size");
     expect(studioHtml).toContain("<details");
     expect(studioHtml).not.toContain("$0 server cost");
@@ -653,7 +746,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const twDescMatch = studioHtml.match(/<meta name="twitter:description" content="([^"]+)">/);
     expect(twDescMatch?.[1]).toBe(descMatch?.[1]);
     expect(ogDescMatch?.[1]).toBe(descMatch?.[1]);
-    expect(studioHtml).toContain("Test in Analyze");
+    expect(studioHtml).toContain("Test in Studio");
     expect(studioHtml).toContain("Download Pack (.zip)");
     expect(studioHtml).not.toMatch(/\sstyle="/i);
     expect(studioHtml).not.toMatch(/\sonclick="/i);
@@ -672,7 +765,7 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const studioCss = readFileSync(join(out, "studio", "studio.css"), "utf-8");
     expect(studioCss).toContain("width: fit-content");
     expect(studioCss).toContain("--error-fg");
-    expect(studioCss).toContain(".studio-rail-section,\n.studio-card,\n.studio-card-preview {\n  padding: 18px;\n}");
+    expect(studioCss).toContain(".studio-card,\n.studio-card-preview {\n  padding: 18px;");
     expect(studioCss).toContain(".studio-art-frame--landscape");
     expect(studioCss).toContain("max-height: 170px;");
     expect(studioCss).toContain("pointer-events: none;");
@@ -687,11 +780,14 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioTs).toContain("hoverPill.offsetWidth");
     expect(studioTs).toContain("canonicalStateLabel");
     expect(studioTs).toContain("sampleClip");
+    expect(studioTs).toContain("sampleReplay");
     expect(studioTs).toContain("studio-worker.js");
-    expect(studioTs).toContain("isInVideoControlsBand");
+    expect(studioTs).toContain("groupTimelineEntries");
+    expect(studioTs).toContain("formatYoutubeTimestamps");
+    expect(studioTs).toContain("stageScrubber");
+    expect(studioTs).toContain("analyzeVideo.controls = false");
     expect(studioTs).toContain("reconcileSelectedBoxIndex");
     expect(studioTs).toContain("messageerror");
-    expect(studioTs).toContain("dblclick");
     expect(studioTs).toContain("adaptiveLoopDelayMs");
     expect(studioTs).toContain("requestAnimationFrame");
     expect(studioTs).toContain("scheduler.yield");
@@ -1063,6 +1159,54 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     // @ts-expect-error: plain .mjs build script without declarations
     const { bundleDeployMedia } = await import("../../site/build.mjs");
     expect(() => bundleDeployMedia(badMediaDir, badOut)).toThrow(/escapes --media directory/);
+
+    // Verify bundleDeployMedia copies safe sample-replay thumbs and rejects thumb traversal.
+    const thumbMediaDir = join(work, "media-replay-thumbs");
+    const thumbOut = join(work, "dist-replay-thumbs");
+    mkdirSync(join(thumbMediaDir, "games", "yugioh", "thumbs"), { recursive: true });
+    writeFileSync(join(thumbMediaDir, "games", "yugioh", "still.webp"), Buffer.from("ok"));
+    writeFileSync(join(thumbMediaDir, "games", "yugioh", "thumbs", "81196066.webp"), Buffer.from("webp"));
+    writeFileSync(
+      join(thumbMediaDir, "games", "yugioh", "sample-replay.json"),
+      JSON.stringify({
+        version: 1,
+        game: "yugioh",
+        thumbs: { "81196066": "/media/games/yugioh/thumbs/81196066.webp" },
+        appearances: [],
+        frames: [],
+      }),
+    );
+    writeFileSync(
+      join(thumbMediaDir, "manifest.json"),
+      JSON.stringify({
+        defaultGame: "yugioh",
+        games: [
+          {
+            id: "yugioh",
+            label: "Yu-Gi-Oh!",
+            still: "games/yugioh/still.webp",
+            sampleReplay: "games/yugioh/sample-replay.json",
+            cards: [],
+          },
+        ],
+      }),
+    );
+    bundleDeployMedia(thumbMediaDir, thumbOut);
+    expect(existsSync(join(thumbOut, "media", "games", "yugioh", "thumbs", "81196066.webp"))).toBe(true);
+
+    writeFileSync(
+      join(thumbMediaDir, "games", "yugioh", "sample-replay.json"),
+      JSON.stringify({
+        version: 1,
+        game: "yugioh",
+        thumbs: { BAD: "../../escape.mp4" },
+        appearances: [],
+        frames: [],
+      }),
+    );
+    expect(() => bundleDeployMedia(thumbMediaDir, join(work, "dist-replay-thumbs-bad"))).toThrow(
+      /escapes --media directory/,
+    );
   }, 30_000);
 
   it("strips nested tags and style elements to a fixed point in docs helpers", async () => {

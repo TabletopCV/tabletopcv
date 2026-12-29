@@ -70,7 +70,7 @@ export function cspForPath(pathname: string): string {
       "default-src 'none'",
       "script-src 'self' 'wasm-unsafe-eval'",
       "worker-src 'self' blob:",
-      "connect-src 'self' https://huggingface.co/ https://*.hf.co https://api.scryfall.com",
+      "connect-src 'self' https://huggingface.co/ https://*.hf.co",
       "img-src 'self' blob: data: https://assets.riftsight.gg https://cards.scryfall.io https://assets.tcgdex.net https://cards.lorcast.io",
       "media-src 'self' blob:",
       "style-src 'self'",
@@ -101,6 +101,119 @@ export function isPublicPackPath(pathname: string): boolean {
 
 function isStudioPath(pathname: string): boolean {
   return pathname === "/studio" || pathname.startsWith("/studio/");
+}
+
+function isSeekableVideoPath(pathname: string): boolean {
+  return /\.(?:mp4|webm|mov)$/i.test(pathname);
+}
+
+interface ByteRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+function parseSingleByteRange(header: string, totalBytes: number): ByteRange | "unsatisfiable" | null {
+  if (totalBytes <= 0) return "unsatisfiable";
+  const trimmed = header.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=")) return null;
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(",")) return null;
+  const dash = spec.indexOf("-");
+  if (dash < 0) return null;
+  const startRaw = spec.slice(0, dash).trim();
+  const endRaw = spec.slice(dash + 1).trim();
+
+  if (startRaw === "") {
+    if (!/^\d+$/.test(endRaw)) return null;
+    const suffix = Number.parseInt(endRaw, 10);
+    if (!(suffix > 0)) return "unsatisfiable";
+    const start = Math.max(0, totalBytes - suffix);
+    return { start, end: totalBytes - 1 };
+  }
+
+  if (!/^\d+$/.test(startRaw)) return null;
+  const start = Number.parseInt(startRaw, 10);
+  if (start >= totalBytes) return "unsatisfiable";
+  if (endRaw === "") {
+    return { start, end: totalBytes - 1 };
+  }
+  if (!/^\d+$/.test(endRaw)) return null;
+  const end = Math.min(totalBytes - 1, Number.parseInt(endRaw, 10));
+  if (end < start) return "unsatisfiable";
+  return { start, end };
+}
+
+async function applyVideoRangeSupport(
+  request: Request,
+  assets: AssetsBinding,
+  assetResponse: Response,
+  pathname: string,
+): Promise<Response> {
+  if (!isSeekableVideoPath(pathname) || (request.method !== "GET" && request.method !== "HEAD")) {
+    return assetResponse;
+  }
+  if (assetResponse.status !== 200) {
+    return assetResponse;
+  }
+  const rangeHeader = request.headers.get("range");
+  if (!rangeHeader) {
+    const headers = new Headers(assetResponse.headers);
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("Vary", "Range");
+    return new Response(assetResponse.body, {
+      status: assetResponse.status,
+      statusText: assetResponse.statusText,
+      headers,
+    });
+  }
+
+  // Workers Static Assets can return 200 without Range slicing on cached video files, and returns
+  // an empty body for HEAD requests. Fetch the full GET representation when needed so both GET
+  // and HEAD Range requests compute the exact byte length and 206 slice cleanly.
+  const sourceRes =
+    request.method === "HEAD"
+      ? await assets.fetch(new Request(request.url, { method: "GET" }))
+      : assetResponse;
+  if (!sourceRes.ok) {
+    return assetResponse;
+  }
+  const fullBytes = new Uint8Array(await sourceRes.arrayBuffer());
+  const parsed = parseSingleByteRange(rangeHeader, fullBytes.byteLength);
+  if (parsed === null) {
+    const headers = new Headers(sourceRes.headers);
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("Vary", "Range");
+    headers.set("Content-Length", String(fullBytes.byteLength));
+    return new Response(request.method === "HEAD" ? null : fullBytes, {
+      status: 200,
+      statusText: "OK",
+      headers,
+    });
+  }
+  if (parsed === "unsatisfiable") {
+    const headers = new Headers(sourceRes.headers);
+    headers.delete("Content-Length");
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("Vary", "Range");
+    headers.set("Content-Range", `bytes */${fullBytes.byteLength}`);
+    return new Response(null, {
+      status: 416,
+      statusText: "Range Not Satisfiable",
+      headers,
+    });
+  }
+
+  const slice = fullBytes.subarray(parsed.start, parsed.end + 1);
+  const headers = new Headers(sourceRes.headers);
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Vary", "Range");
+  headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${fullBytes.byteLength}`);
+  headers.set("Content-Length", String(slice.byteLength));
+  return new Response(request.method === "HEAD" ? null : slice, {
+    status: 206,
+    statusText: "Partial Content",
+    headers,
+  });
 }
 
 function withSecurityHeaders(response: Response, pathname: string, hostname: string): Response {
@@ -285,7 +398,8 @@ export async function handleRequest(
     }
   }
 
-  // 4. Serve static assets with route-scoped security headers.
-  const assetResponse = await env.ASSETS.fetch(request);
+  // 4. Serve static assets with route-scoped security headers and byte-range video seeking.
+  const rawAssetResponse = await env.ASSETS.fetch(request);
+  const assetResponse = await applyVideoRangeSupport(request, env.ASSETS, rawAssetResponse, url.pathname);
   return withSecurityHeaders(assetResponse, url.pathname, url.hostname);
 }

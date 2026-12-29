@@ -195,10 +195,71 @@ let lastBoostSummary: BoostSummary = { totalLines: 0, matchedLines: 0, boostedCo
 let sentMetadataKey: string | null = null;
 
 let latestSessionToken = 0;
+let activeEngineAbort: AbortController | null = null;
 let activeBuildToken = 0;
 let activeBuildAbort: AbortController | null = null;
 const pendingPixels = new Map<string, PendingPixels>();
 let workQueue: Promise<void> = Promise.resolve();
+// ONNX Runtime Web JSEP cannot initialize two WebGPU sessions concurrently (throws "Session
+// mismatch" / "Session already started" and falls back to single-threaded CPU WASM). Serialize
+// session creation while keeping network downloads parallel.
+let sessionInitQueue: Promise<void> = Promise.resolve();
+const STUDIO_CACHE_NAME = "tabletopcv-studio-v1";
+
+function withSerializedSessionInit<T>(fn: () => Promise<T>): Promise<T> {
+  const run = sessionInitQueue.then(fn, fn);
+  sessionInitQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function readCachedBytes(url: string, expectedBytes?: number): Promise<Uint8Array | null> {
+  if (typeof caches === "undefined") return null;
+  try {
+    const cache = await caches.open(STUDIO_CACHE_NAME);
+    const hit = await cache.match(url);
+    if (!hit || !hit.ok) return null;
+    const bytes = new Uint8Array(await hit.arrayBuffer());
+    if (expectedBytes !== undefined && bytes.byteLength !== expectedBytes) {
+      await cache.delete(url).catch(() => undefined);
+      return null;
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedBytes(url: string, bytes: Uint8Array): Promise<void> {
+  if (typeof caches === "undefined") return;
+  try {
+    const cache = await caches.open(STUDIO_CACHE_NAME);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    await cache.put(
+      url,
+      new Response(copy.buffer, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream", "Content-Length": String(copy.byteLength) },
+      }),
+    );
+  } catch {
+    // Ignore cache storage quota or private-browsing errors.
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+function abortActiveEngine(): void {
+  if (activeEngineAbort) {
+    activeEngineAbort.abort();
+    activeEngineAbort = null;
+  }
+}
 
 function post(msg: WorkerToMainMessage, transfer: Transferable[] = []): void {
   ctx.postMessage(msg, transfer);
@@ -272,34 +333,61 @@ async function switchToWasmFallback(): Promise<void> {
   await releaseSessions();
 }
 
+type ByteProgressCb = (loadedBytes: number, totalBytes: number) => void;
+
 async function fetchCappedBytes(
   url: string,
   maxBytes: number,
   expectedBytes: number | undefined,
   label: string,
+  onBytes?: ByteProgressCb,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const resp = await fetch(url, { mode: "cors", credentials: "omit", referrerPolicy: "no-referrer" });
+  if (signal?.aborted) {
+    throw new DOMException(`${label}: aborted`, "AbortError");
+  }
+  const resp = await fetch(url, {
+    mode: "cors",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    ...(signal ? { signal } : {}),
+  });
   if (!resp.ok) throw new Error(`${label}: HTTP ${resp.status}`);
   const hardLimit = expectedBytes !== undefined ? Math.min(maxBytes, expectedBytes) : maxBytes;
   const rawCl = resp.headers.get("content-length");
+  let declaredTotal = expectedBytes ?? 0;
   if (rawCl !== null) {
     const parsedCl = Number.parseInt(rawCl.trim(), 10);
-    if (Number.isFinite(parsedCl) && parsedCl > hardLimit) {
-      try {
-        await resp.body?.cancel();
-      } catch {
-        // Ignore cancel errors.
+    if (Number.isFinite(parsedCl) && parsedCl > 0) {
+      if (parsedCl > hardLimit) {
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // Ignore cancel errors.
+        }
+        throw new Error(`${label}: declared ${parsedCl} bytes exceeds limit ${hardLimit}`);
       }
-      throw new Error(`${label}: declared ${parsedCl} bytes exceeds limit ${hardLimit}`);
+      if (!declaredTotal) declaredTotal = parsedCl;
     }
   }
   if (resp.body && typeof resp.body.getReader === "function") {
     const reader = resp.body.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
+    let lastReportAt = 0;
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (true) {
+        if (signal?.aborted) {
+          throw new DOMException(`${label}: aborted`, "AbortError");
+        }
         const { done, value } = await reader.read();
+        if (signal?.aborted) {
+          throw new DOMException(`${label}: aborted`, "AbortError");
+        }
         if (done) break;
         if (!value) continue;
         total += value.byteLength;
@@ -308,10 +396,19 @@ async function fetchCappedBytes(
           throw new Error(`${label}: streamed size exceeded limit ${hardLimit} bytes`);
         }
         chunks.push(value);
+        if (onBytes) {
+          const now = performance.now();
+          if (now - lastReportAt >= 90) {
+            lastReportAt = now;
+            onBytes(total, Math.max(declaredTotal, total));
+          }
+        }
       }
     } finally {
+      signal?.removeEventListener("abort", onAbort);
       reader.releaseLock();
     }
+    if (onBytes) onBytes(total, Math.max(declaredTotal, total));
     const out = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {
@@ -321,9 +418,13 @@ async function fetchCappedBytes(
     return out;
   }
   const buf = await resp.arrayBuffer();
+  if (signal?.aborted) {
+    throw new DOMException(`${label}: aborted`, "AbortError");
+  }
   if (buf.byteLength > hardLimit) {
     throw new Error(`${label}: received ${buf.byteLength} bytes, exceeds limit ${hardLimit}`);
   }
+  if (onBytes) onBytes(buf.byteLength, Math.max(declaredTotal, buf.byteLength));
   return new Uint8Array(buf);
 }
 
@@ -332,10 +433,29 @@ async function fetchPinnedBytes(
   expectedBytes: number,
   expectedSha256: string,
   label: string,
+  onBytes?: ByteProgressCb,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const cached = modelBytesCache.get(expectedSha256);
-  if (cached) return cached;
-  const bytes = await fetchCappedBytes(url, expectedBytes, expectedBytes, label);
+  if (cached) {
+    onBytes?.(expectedBytes, expectedBytes);
+    return cached;
+  }
+  const diskCached = await readCachedBytes(url, expectedBytes);
+  if (diskCached) {
+    const copy = new Uint8Array(diskCached.byteLength);
+    copy.set(diskCached);
+    const actualSha = await sha256HexWebCrypto(copy.buffer);
+    if (actualSha === expectedSha256) {
+      modelBytesCache.set(expectedSha256, diskCached);
+      onBytes?.(expectedBytes, expectedBytes);
+      return diskCached;
+    }
+  }
+  const bytes = await fetchCappedBytes(url, expectedBytes, expectedBytes, label, onBytes, signal);
+  if (signal?.aborted) {
+    throw new DOMException(`${label}: aborted`, "AbortError");
+  }
   if (bytes.byteLength !== expectedBytes) {
     throw new Error(`${label}: received ${bytes.byteLength} bytes, expected ${expectedBytes}`);
   }
@@ -346,12 +466,15 @@ async function fetchPinnedBytes(
     throw new Error(`${label}: SHA-256 verification failed`);
   }
   modelBytesCache.set(expectedSha256, bytes);
+  void writeCachedBytes(url, bytes);
   return bytes;
 }
 
 async function ensureEmbedder(
   modelProfile: string = V024_MODEL_PROFILE,
   onProgress?: (text: string) => void,
+  onBytes?: ByteProgressCb,
+  signal?: AbortSignal,
 ): Promise<Embedder> {
   const spec = Object.hasOwn(RECOGNIZERS_BY_PROFILE, modelProfile)
     ? RECOGNIZERS_BY_PROFILE[modelProfile]!
@@ -360,31 +483,42 @@ async function ensureEmbedder(
     throw new Error(`Unsupported pack modelProfile ${JSON.stringify(modelProfile)}.`);
   }
   const existing = cachedEmbedders.get(spec.profile);
-  if (existing) return existing;
+  if (existing) {
+    onBytes?.(spec.bytes, spec.bytes);
+    return existing;
+  }
   const cachedBySha = modelCache.embedders.get(spec.sha256);
   if (cachedBySha instanceof Embedder) {
     cachedEmbedders.set(spec.profile, cachedBySha);
+    onBytes?.(spec.bytes, spec.bytes);
     return cachedBySha;
   }
   const inFlight = embedderInFlight.get(spec.sha256);
   if (inFlight) return inFlight;
 
   const task = (async () => {
-    onProgress?.("Downloading universal recognizer (~22 MB, cached in session)...");
+    onProgress?.("Downloading card recognizer (~22 MB, cached on device)...");
     const bytes = await fetchPinnedBytes(
       spec.url,
       spec.bytes,
       spec.sha256,
       `recognizer (${spec.profile})`,
+      onBytes,
+      signal,
     );
-    const providers = await probeExecutionProviders();
-    onProgress?.(
-      providers[0] === "webgpu"
-        ? "Starting local recognizer (WebGPU / WASM)..."
-        : "Starting local recognizer (WASM)...",
-    );
-    const emb = await Embedder.create(bytes, spec.settings, providers);
-    if (!emb) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
+    if (signal?.aborted) throw new DOMException("Recognizer load aborted", "AbortError");
+    const emb = await withSerializedSessionInit(async () => {
+      if (signal?.aborted) throw new DOMException("Recognizer load aborted", "AbortError");
+      const providers = await probeExecutionProviders();
+      onProgress?.(
+        providers[0] === "webgpu"
+          ? "Starting local recognizer (WebGPU)..."
+          : "Starting local recognizer (CPU)...",
+      );
+      const created = await Embedder.create(bytes, spec.settings, providers);
+      if (!created) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
+      return created;
+    });
     cachedEmbedders.set(spec.profile, emb);
     modelCache.embedders.set(spec.sha256, emb);
     return emb;
@@ -395,11 +529,19 @@ async function ensureEmbedder(
   return task;
 }
 
-async function ensureDetector(onProgress?: (text: string) => void): Promise<Detector> {
-  if (cachedDetector) return cachedDetector;
+async function ensureDetector(
+  onProgress?: (text: string) => void,
+  onBytes?: ByteProgressCb,
+  signal?: AbortSignal,
+): Promise<Detector> {
+  if (cachedDetector) {
+    onBytes?.(PINNED_DETECTOR.bytes, PINNED_DETECTOR.bytes);
+    return cachedDetector;
+  }
   for (const cached of modelCache.detectors.values()) {
     if (cached instanceof Detector) {
       cachedDetector = cached;
+      onBytes?.(PINNED_DETECTOR.bytes, PINNED_DETECTOR.bytes);
       return cached;
     }
   }
@@ -407,16 +549,23 @@ async function ensureDetector(onProgress?: (text: string) => void): Promise<Dete
   if (inFlight) return inFlight;
 
   const task = (async () => {
-    onProgress?.("Downloading card detector (~9 MB, cached across games)...");
+    onProgress?.("Downloading card detector (~9 MB, cached on device)...");
     const bytes = await fetchPinnedBytes(
       PINNED_DETECTOR.url,
       PINNED_DETECTOR.bytes,
       PINNED_DETECTOR.sha256,
       "detector",
+      onBytes,
+      signal,
     );
-    const providers = await probeExecutionProviders();
-    const det = await Detector.create(bytes, PINNED_DETECTOR.settings, providers);
-    if (!det) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
+    if (signal?.aborted) throw new DOMException("Detector load aborted", "AbortError");
+    const det = await withSerializedSessionInit(async () => {
+      if (signal?.aborted) throw new DOMException("Detector load aborted", "AbortError");
+      const providers = await probeExecutionProviders();
+      const created = await Detector.create(bytes, PINNED_DETECTOR.settings, providers);
+      if (!created) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
+      return created;
+    });
     cachedDetector = det;
     modelCache.detectors.set(PINNED_DETECTOR.sha256, det);
     return det;
@@ -442,6 +591,8 @@ function validatedArtTemplate(manifest: { art: PackArtTemplate | { mode: string 
 async function loadRemotePack(
   key: RemoteGameKey,
   onProgress?: (text: string) => void,
+  onBytes?: ByteProgressCb,
+  signal?: AbortSignal,
 ): Promise<CustomPackBundle> {
   const cached = remoteBundleCache.get(key);
   if (cached) return cached;
@@ -450,12 +601,14 @@ async function loadRemotePack(
 
   const task = (async () => {
     const cfg = REMOTE_GAMES[key];
-    onProgress?.(`Fetching ${cfg.label} pack manifest...`);
+    onProgress?.(`Fetching ${cfg.label} card list...`);
     const manifestBytes = await fetchCappedBytes(
       cfg.packUrl,
       PACK_LIMITS.manifestBytes,
       undefined,
       `${cfg.label} manifest`,
+      undefined,
+      signal,
     );
     const manifestRaw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes)) as unknown;
     const val = validatePackManifest(manifestRaw, {
@@ -471,12 +624,36 @@ async function loadRemotePack(
       throw new Error(`${cfg.label} pack is missing a remote ${V024_MODEL_PROFILE} bank.`);
     }
     const artTemplate = validatedArtTemplate(manifest);
-    const totalMb = ((manifest.catalog.bytes + bankRef.bytes) / (1024 * 1024)).toFixed(1);
+    const packTotal = manifest.catalog.bytes + bankRef.bytes;
+    const totalMb = (packTotal / (1024 * 1024)).toFixed(1);
     onProgress?.(`Downloading ${cfg.label} index (${totalMb} MB)...`);
+    let catLoaded = 0;
+    let bankLoaded = 0;
+    const reportPack = () => onBytes?.(catLoaded + bankLoaded, packTotal);
 
     const [catBytes, bankBytes] = await Promise.all([
-      fetchCappedBytes(manifest.catalog.url, PACK_LIMITS.catalogBytes, manifest.catalog.bytes, `${cfg.label} catalog`),
-      fetchCappedBytes(bankRef.url, PACK_LIMITS.bankBytes, bankRef.bytes, `${cfg.label} bank`),
+      fetchCappedBytes(
+        manifest.catalog.url,
+        PACK_LIMITS.catalogBytes,
+        manifest.catalog.bytes,
+        `${cfg.label} catalog`,
+        (loaded) => {
+          catLoaded = loaded;
+          reportPack();
+        },
+        signal,
+      ),
+      fetchCappedBytes(
+        bankRef.url,
+        PACK_LIMITS.bankBytes,
+        bankRef.bytes,
+        `${cfg.label} bank`,
+        (loaded) => {
+          bankLoaded = loaded;
+          reportPack();
+        },
+        signal,
+      ),
     ]);
 
     const catCheck = await validatePackCatalog(catBytes, manifest.catalog);
@@ -697,52 +874,99 @@ async function ensureEngine(
 
   clearActiveScanner();
   sentMetadataKey = null;
-  const onProgress = (message: string) => {
-    if (!isStale(sessionToken)) {
-      post({ type: "progress", requestId, sessionToken, message });
-    }
+  const targetProfile =
+    target.kind === "built"
+      ? (customBuiltBundle?.modelProfile ?? V024_MODEL_PROFILE)
+      : target.kind === "local-pack"
+        ? (customLocalBundle?.modelProfile ?? V024_MODEL_PROFILE)
+        : V024_MODEL_PROFILE;
+  const targetEmbBytes = Object.hasOwn(RECOGNIZERS_BY_PROFILE, targetProfile)
+    ? RECOGNIZERS_BY_PROFILE[targetProfile]!.bytes
+    : PINNED_RECOGNIZER.bytes;
+  const partLoaded = { det: 0, emb: 0, pack: 0 };
+  const partTotal = { det: PINNED_DETECTOR.bytes, emb: targetEmbBytes, pack: 0 };
+  let lastMsg = "Getting the card recognizer...";
+  const ac = new AbortController();
+  abortActiveEngine();
+  activeEngineAbort = ac;
+
+  const emitProgress = (message?: string) => {
+    if (message) lastMsg = message;
+    if (isStale(sessionToken) || ac.signal.aborted) return;
+    const loadedBytes = partLoaded.det + partLoaded.emb + partLoaded.pack;
+    const totalBytes = partTotal.det + partTotal.emb + partTotal.pack;
+    post({
+      type: "progress",
+      requestId,
+      sessionToken,
+      message: lastMsg,
+      ...(totalBytes > 0 ? { loadedBytes, totalBytes } : {}),
+    });
+  };
+  const onProgress = (message: string) => emitProgress(message);
+  const onDetBytes: ByteProgressCb = (loaded, total) => {
+    partLoaded.det = loaded;
+    if (total > 0) partTotal.det = total;
+    emitProgress();
+  };
+  const onEmbBytes: ByteProgressCb = (loaded, total) => {
+    partLoaded.emb = loaded;
+    if (total > 0) partTotal.emb = total;
+    emitProgress();
+  };
+  const onPackBytes: ByteProgressCb = (loaded, total) => {
+    partLoaded.pack = loaded;
+    if (total > 0) partTotal.pack = total;
+    emitProgress();
   };
 
-  if (target.kind === "built") {
-    if (!customBuiltBundle) throw new Error("No in-memory built pack is available.");
-    onProgress(`Preparing ${customBuiltBundle.label}...`);
-    const [detector, embedder] = await Promise.all([
-      ensureDetector(onProgress),
-      ensureEmbedder(customBuiltBundle.modelProfile, onProgress),
-    ]);
-    if (isStale(sessionToken)) return null;
-    activeEngine = buildPipelineFromBundle("built", customBuiltBundle, detector, embedder);
-    lastBoostKey = "";
-    return activeEngine;
-  }
+  try {
+    if (target.kind === "built") {
+      if (!customBuiltBundle) throw new Error("No in-memory built pack is available.");
+      onProgress(`Preparing ${customBuiltBundle.label}...`);
+      const [detector, embedder] = await Promise.all([
+        ensureDetector(onProgress, onDetBytes, ac.signal),
+        ensureEmbedder(customBuiltBundle.modelProfile, onProgress, onEmbBytes, ac.signal),
+      ]);
+      if (isStale(sessionToken) || ac.signal.aborted) return null;
+      activeEngine = buildPipelineFromBundle("built", customBuiltBundle, detector, embedder);
+      lastBoostKey = "";
+      return activeEngine;
+    }
 
-  if (target.kind === "local-pack") {
-    if (!customLocalBundle) throw new Error("No local pack folder has been loaded.");
-    onProgress(`Preparing ${customLocalBundle.label}...`);
-    const [detector, embedder] = await Promise.all([
-      ensureDetector(onProgress),
-      ensureEmbedder(customLocalBundle.modelProfile, onProgress),
-    ]);
-    if (isStale(sessionToken)) return null;
-    activeEngine = buildPipelineFromBundle("local-pack", customLocalBundle, detector, embedder);
-    lastBoostKey = "";
-    return activeEngine;
-  }
+    if (target.kind === "local-pack") {
+      if (!customLocalBundle) throw new Error("No local pack folder has been loaded.");
+      onProgress(`Preparing ${customLocalBundle.label}...`);
+      const [detector, embedder] = await Promise.all([
+        ensureDetector(onProgress, onDetBytes, ac.signal),
+        ensureEmbedder(customLocalBundle.modelProfile, onProgress, onEmbBytes, ac.signal),
+      ]);
+      if (isStale(sessionToken) || ac.signal.aborted) return null;
+      activeEngine = buildPipelineFromBundle("local-pack", customLocalBundle, detector, embedder);
+      lastBoostKey = "";
+      return activeEngine;
+    }
 
-  const cfg = REMOTE_GAMES[target.key];
-  onProgress(`Loading ${cfg.label} pack & shared models (cached across games)...`);
-  const [bundle, detector, embedder] = await Promise.all([
-    loadRemotePack(target.key, onProgress),
-    ensureDetector(onProgress),
-    ensureEmbedder(V024_MODEL_PROFILE, onProgress),
-  ]);
-  if (isStale(sessionToken)) return null;
-  const engine = buildPipelineFromBundle(target.key, bundle, detector, embedder);
-  await attachRemoteSpatial(engine, bundle, embedder);
-  if (isStale(sessionToken)) return null;
-  activeEngine = engine;
-  lastBoostKey = "";
-  return engine;
+    const cfg = REMOTE_GAMES[target.key];
+    onProgress(`Getting the card recognizer & ${cfg.label} index...`);
+    const [bundle, detector, embedder] = await Promise.all([
+      loadRemotePack(target.key, onProgress, onPackBytes, ac.signal),
+      ensureDetector(onProgress, onDetBytes, ac.signal),
+      ensureEmbedder(V024_MODEL_PROFILE, onProgress, onEmbBytes, ac.signal),
+    ]);
+    if (isStale(sessionToken) || ac.signal.aborted) return null;
+    const engine = buildPipelineFromBundle(target.key, bundle, detector, embedder);
+    await attachRemoteSpatial(engine, bundle, embedder);
+    if (isStale(sessionToken) || ac.signal.aborted) return null;
+    activeEngine = engine;
+    lastBoostKey = "";
+    return engine;
+  } catch (err) {
+    if (ac.signal.aborted || isStale(sessionToken) || isAbortError(err)) return null;
+    throw err;
+  } finally {
+    if (activeEngineAbort === ac) activeEngineAbort = null;
+  }
 }
 
 function rawQuadForBox(box: BoxResult): Quad {
@@ -773,7 +997,10 @@ function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepRe
     const snap: TrackSnapshot | undefined =
       box.cls !== HAND_CLASS ? boardStep?.byDetIndex.get(detIndex) : undefined;
     if (snap && snap.confirmed && snap.lockedCardId) {
-      const state: "lock" | "rot" = tiltDeg >= 12 ? "rot" : "lock";
+      const isHandCovered =
+        snap.state === "OCCLUDED_BY" && snap.occlusionReasons.includes("HAND");
+      const state: "lock" | "rot" | "hold" =
+        isHandCovered ? "hold" : tiltDeg >= 12 ? "rot" : "lock";
       const useRawSim = rawAccepted && box.face?.cardId === snap.lockedCardId;
       const pct = Math.round((useRawSim ? box.face!.similarity : snap.lockConfidence) * 100);
       return {
@@ -781,11 +1008,9 @@ function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepRe
         state,
         cardId: snap.lockedCardId,
         name: snap.lockedName ?? snap.lockedCardId,
-        confidenceLabel: `${pct}%`,
-        metaLine:
-          tiltDeg >= 12
-            ? `${snap.lockedCardId} · ${pct}% · ${Math.round(tiltDeg)}°`
-            : `${snap.lockedCardId} · ${pct}%`,
+        confidenceLabel: state === "hold" ? "Covered" : state === "rot" ? "Rotated" : "Locked",
+        confidencePct: pct,
+        metaLine: snap.lockedCardId,
         tiltDeg,
       };
     }
@@ -797,11 +1022,9 @@ function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepRe
         state,
         cardId: box.face.cardId,
         name: box.face.name ?? box.face.cardId,
-        confidenceLabel: `${pct}%`,
-        metaLine:
-          tiltDeg >= 12
-            ? `${box.face.cardId} · ${pct}% · ${Math.round(tiltDeg)}°`
-            : `${box.face.cardId} · ${pct}%`,
+        confidenceLabel: state === "rot" ? "Rotated" : "Locked",
+        confidencePct: pct,
+        metaLine: box.face.cardId,
         tiltDeg,
       };
     }
@@ -811,6 +1034,7 @@ function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepRe
       cardId: null,
       name: state === "hand" ? "Hand" : "Unrecognized card",
       confidenceLabel: `${Math.round(box.score * 100)}%`,
+      confidencePct: null,
       metaLine: `${Math.round(box.score * 100)}% detect`,
       tiltDeg,
     };
@@ -956,6 +1180,15 @@ async function handleAnalyzeImage(
   const runOnce = async () => {
     const engine = await ensureEngine(target, requestId, sessionToken);
     if (!engine || isStale(sessionToken)) return null;
+    post({
+      type: "progress",
+      requestId,
+      sessionToken,
+      message:
+        engine.ep === "webgpu"
+          ? "Recognizing cards (WebGPU)..."
+          : "Recognizing cards on your device...",
+    });
     const boost = applyBoostLines(engine, boostLines);
     const result = await engine.pipeline.analyze(
       { data: frameData, width, height },
@@ -1084,9 +1317,14 @@ async function handleBuildPack(
   }
   const abortController = activeBuildAbort!;
   try {
-    const embedder = await ensureEmbedder(V024_MODEL_PROFILE, (message) => {
-      if (buildToken === activeBuildToken) post({ type: "buildPackStatus", buildToken, message });
-    });
+    const embedder = await ensureEmbedder(
+      V024_MODEL_PROFILE,
+      (message) => {
+        if (buildToken === activeBuildToken) post({ type: "buildPackStatus", buildToken, message });
+      },
+      undefined,
+      abortController.signal,
+    );
     if (abortController.signal.aborted || buildToken !== activeBuildToken) {
       post({ type: "buildPackCancelled", requestId, buildToken });
       return;
@@ -1224,6 +1462,7 @@ ctx.addEventListener("message", (event: MessageEvent<MainToWorkerMessage>) => {
     case "resetScanner": {
       if (msg.sessionToken >= latestSessionToken) {
         latestSessionToken = msg.sessionToken;
+        abortActiveEngine();
       }
       clearActiveScanner();
       if (msg.clearEngine) {
@@ -1288,6 +1527,7 @@ ctx.addEventListener("message", (event: MessageEvent<MainToWorkerMessage>) => {
     case "ensureEngine": {
       if (msg.sessionToken > latestSessionToken) {
         latestSessionToken = msg.sessionToken;
+        abortActiveEngine();
       }
       enqueue(
         async () => {
@@ -1311,14 +1551,16 @@ ctx.addEventListener("message", (event: MessageEvent<MainToWorkerMessage>) => {
           });
         },
         (err) => {
-          if (!isStale(msg.sessionToken)) {
-            post({
-              type: "error",
-              requestId: msg.requestId,
-              sessionToken: msg.sessionToken,
-              message: err instanceof Error ? err.message : String(err),
-            });
+          if (isStale(msg.sessionToken) || isAbortError(err)) {
+            post({ type: "stale", requestId: msg.requestId, sessionToken: msg.sessionToken });
+            return;
           }
+          post({
+            type: "error",
+            requestId: msg.requestId,
+            sessionToken: msg.sessionToken,
+            message: err instanceof Error ? err.message : String(err),
+          });
         },
       );
       return;
@@ -1327,6 +1569,7 @@ ctx.addEventListener("message", (event: MessageEvent<MainToWorkerMessage>) => {
     case "registerLocalPack": {
       if (msg.sessionToken > latestSessionToken) {
         latestSessionToken = msg.sessionToken;
+        abortActiveEngine();
       }
       enqueue(
         () =>
@@ -1339,14 +1582,16 @@ ctx.addEventListener("message", (event: MessageEvent<MainToWorkerMessage>) => {
             msg.boostLines,
           ),
         (err) => {
-          if (!isStale(msg.sessionToken)) {
-            post({
-              type: "error",
-              requestId: msg.requestId,
-              sessionToken: msg.sessionToken,
-              message: err instanceof Error ? err.message : String(err),
-            });
+          if (isStale(msg.sessionToken) || isAbortError(err)) {
+            post({ type: "stale", requestId: msg.requestId, sessionToken: msg.sessionToken });
+            return;
           }
+          post({
+            type: "error",
+            requestId: msg.requestId,
+            sessionToken: msg.sessionToken,
+            message: err instanceof Error ? err.message : String(err),
+          });
         },
       );
       return;
@@ -1436,6 +1681,7 @@ ctx.addEventListener("message", (event: MessageEvent<MainToWorkerMessage>) => {
     }
 
     case "release": {
+      abortActiveEngine();
       activeBuildAbort?.abort();
       rejectAllPendingPixels(new DOMException("Worker releasing", "AbortError"));
       enqueue(

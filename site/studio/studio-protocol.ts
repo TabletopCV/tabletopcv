@@ -44,6 +44,7 @@ export interface WorkerStageBox {
   readonly cardId: string | null;
   readonly name: string | null;
   readonly confidenceLabel: string;
+  readonly confidencePct?: number | null;
   readonly metaLine: string;
   readonly tiltDeg: number;
 }
@@ -146,6 +147,8 @@ export type WorkerToMainMessage =
       readonly requestId: number;
       readonly sessionToken: number;
       readonly message: string;
+      readonly loadedBytes?: number;
+      readonly totalBytes?: number;
     }
   | {
       readonly type: "engineReady";
