@@ -29,6 +29,21 @@ tabletopcv bridge \
 Load a release folder instead of a pack with `--release ./release`. Omit `--camera` and `--video`
 to drive the bridge via `POST /v1/frame` or the **Start Browser Camera** button in `/desk`.
 
+## Docker
+
+The repository `Dockerfile` and `docker-compose.yml` support `tabletopcv bridge` with the same
+image (no local Python setup required). Start the optional `bridge` profile with host port
+`127.0.0.1:8788`:
+
+```sh
+TABLETOPCV_WEIGHTS=~/Downloads/tabletopcv-weights \
+TABLETOPCV_PACK=~/Downloads/my-game-pack \
+docker compose --profile bridge up --build bridge
+```
+
+Then open `http://127.0.0.1:8788/desk` and drive frames using **Start Browser Camera** or
+`POST /v1/frame`, and add `http://127.0.0.1:8788/overlay` as an OBS Browser Source.
+
 ## CLI flags
 
 | Flag | Default | Purpose |
