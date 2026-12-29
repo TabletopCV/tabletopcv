@@ -16,11 +16,7 @@ import { Detector, type DetectorSettings, type Frame } from "../../browser/src/d
 import { pointInQuad, quadTiltDeg } from "../../browser/src/detector/quad.js";
 import { Embedder, type EmbedderSettings } from "../../browser/src/embedder.js";
 import { groupsByKey } from "../../browser/src/identity.js";
-import {
-  createModelSessionCache,
-  loadRelease,
-  loadSpatial,
-} from "../../browser/src/load.js";
+import { createModelSessionCache } from "../../browser/src/load.js";
 import { configureOrt } from "../../browser/src/ort.js";
 import {
   PACK_LIMITS,
@@ -40,33 +36,64 @@ import {
   sha256HexWebCrypto,
 } from "../../browser/src/release.js";
 import { type CardAppearance, CardAppearanceScanner } from "../../browser/src/scanner.js";
+import { spatialShapeMismatch } from "../../browser/src/spatial/index.js";
+import { LazyRangeSpatialIndex } from "../../browser/src/spatial/range-index.js";
+import { DEFAULT_SPATIAL_CONFIG, SpatialStage } from "../../browser/src/spatial/stage.js";
 
-// Pinned Hugging Face revision matching browser/scripts/pages.mjs and site/worker/handler.ts.
+// Pinned Hugging Face revisions for Pack v1 manifests and shared universal v0.24 weights.
+const DEMO_V024_PACKS_BASE =
+  "https://huggingface.co/ryangdev/tabletopcv-demo-v024/resolve/de6086b95bb3ae8a9694f13c9f06a671f8488b65";
+const DEMO_V024_DATA_BASE =
+  "https://huggingface.co/ryangdev/tabletopcv-demo-v024/resolve/40a58427f550b7c4d24fb1046281cca4423d9730";
 const DEMO_V020_BASE =
   "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/12628bdd2afaabbb43f75ffc53c80ad9a2af3928";
+
+const V024_MODEL_PROFILE = "universal-v0.24" as const;
+const DECKLIST_BOOST_DELTA = 0.06;
 
 const REMOTE_GAMES = {
   riftbound: {
     label: "Riftbound",
-    releaseUrl: `${DEMO_V020_BASE}/riftbound-release.json`,
-    spatialUrl: `${DEMO_V020_BASE}/riftbound-spatial.json`,
+    packUrl: `${DEMO_V024_PACKS_BASE}/riftbound-pack.json`,
+  },
+  pokemon: {
+    label: "Pokémon TCG",
+    packUrl: `${DEMO_V024_PACKS_BASE}/pokemon-pack.json`,
+  },
+  mtg: {
+    label: "Magic: The Gathering",
+    packUrl: `${DEMO_V024_PACKS_BASE}/mtg-pack.json`,
+  },
+  lorcana: {
+    label: "Disney Lorcana",
+    packUrl: `${DEMO_V024_PACKS_BASE}/lorcana-pack.json`,
   },
   onepiece: {
     label: "One Piece",
-    releaseUrl: `${DEMO_V020_BASE}/onepiece-release.json`,
-    spatialUrl: `${DEMO_V020_BASE}/onepiece-spatial.json`,
+    packUrl: `${DEMO_V024_PACKS_BASE}/onepiece-pack.json`,
   },
   yugioh: {
     label: "Yu-Gi-Oh!",
-    releaseUrl: `${DEMO_V020_BASE}/yugioh-release.json`,
-    spatialUrl: `${DEMO_V020_BASE}/yugioh-spatial.json`,
+    packUrl: `${DEMO_V024_PACKS_BASE}/yugioh-pack.json`,
   },
 } as const;
 
 type RemoteGameKey = keyof typeof REMOTE_GAMES;
 
+const GAME_ALIASES: Readonly<Record<string, RemoteGameKey>> = {
+  riftbound: "riftbound",
+  pokemon: "pokemon",
+  mtg: "mtg",
+  magic: "mtg",
+  lorcana: "lorcana",
+  onepiece: "onepiece",
+  "one-piece": "onepiece",
+  yugioh: "yugioh",
+  "yu-gi-oh": "yugioh",
+};
+
 const PINNED_DETECTOR = {
-  url: `${DEMO_V020_BASE}/detector.onnx`,
+  url: `${DEMO_V024_DATA_BASE}/detector.onnx`,
   sha256: "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03",
   bytes: 9_117_668,
   settings: {
@@ -83,7 +110,31 @@ const PINNED_DETECTOR = {
   } satisfies DetectorSettings,
 };
 
-const PINNED_RECOGNIZER = {
+interface RecognizerSpec {
+  readonly profile: string;
+  readonly url: string;
+  readonly id: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly settings: EmbedderSettings;
+}
+
+const PINNED_RECOGNIZER: RecognizerSpec = {
+  profile: V024_MODEL_PROFILE,
+  url: `${DEMO_V024_DATA_BASE}/recognizer.onnx`,
+  id: "univ-occ-v4b-soup50-dinov2-s",
+  sha256: "705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8",
+  bytes: 22_331_558,
+  settings: {
+    inputName: "image",
+    outputName: "embedding",
+    inputSize: 224,
+    dim: 256,
+  },
+};
+
+const LEGACY_RECOGNIZER_V020: RecognizerSpec = {
+  profile: UNIVERSAL_MODEL_PROFILE,
   url: `${DEMO_V020_BASE}/recognizer.onnx`,
   id: "univ-occ-v2-dinov2-s",
   sha256: "bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06",
@@ -93,7 +144,12 @@ const PINNED_RECOGNIZER = {
     outputName: "embedding",
     inputSize: 224,
     dim: 256,
-  } satisfies EmbedderSettings,
+  },
+};
+
+const RECOGNIZERS_BY_PROFILE: Readonly<Record<string, RecognizerSpec>> = {
+  [V024_MODEL_PROFILE]: PINNED_RECOGNIZER,
+  [UNIVERSAL_MODEL_PROFILE]: LEGACY_RECOGNIZER_V020,
 };
 
 const RESERVED_IDS = new Set([
@@ -139,6 +195,7 @@ interface SampleGameEntry {
   id: RemoteGameKey;
   label: string;
   still: string;
+  sampleClip: string | null;
   width: number;
   height: number;
   defaultCard: number;
@@ -172,12 +229,17 @@ interface ActiveEngine {
 interface CustomPackBundle {
   label: string;
   packId: string;
+  modelProfile: string;
+  bankSha256: string;
   bank: EmbeddingBank;
   cards: CatalogCard[];
   artTemplate: PackArtTemplate | null;
   acceptTau: number;
   acceptDelta: number;
   rotationRetry: boolean;
+  spatialUrl?: string | null;
+  spatialSha256?: string | null;
+  spatialBytes?: number | null;
 }
 
 interface QueuedCard {
@@ -215,6 +277,8 @@ const btnWebcamStartEmpty = byId<HTMLButtonElement>("btn-webcam-start-empty");
 const btnLoadSample = byId<HTMLButtonElement>("btn-load-sample");
 const btnLoadSampleEmpty = byId<HTMLButtonElement>("btn-load-sample-empty");
 const btnRunLiveSample = byId<HTMLButtonElement>("btn-run-live-sample");
+const btnPlaySampleClip = byId<HTMLButtonElement>("btn-play-sample-clip");
+const btnPlaySampleClipEmpty = byId<HTMLButtonElement>("btn-play-sample-clip-empty");
 const analyzeMediaWrap = byId<HTMLDivElement>("analyze-media-wrap");
 const analyzeImg = byId<HTMLImageElement>("analyze-img");
 const analyzeVideo = byId<HTMLVideoElement>("analyze-video");
@@ -260,6 +324,11 @@ const btnCopyChapters = byId<HTMLButtonElement>("btn-copy-chapters");
 const btnExportCsv = byId<HTMLButtonElement>("btn-export-csv");
 const btnExportJson = byId<HTMLButtonElement>("btn-export-json");
 const exportNote = byId<HTMLParagraphElement>("export-note");
+const decklistBoostBadge = byId<HTMLSpanElement>("decklist-boost-badge");
+const decklistBoostInput = byId<HTMLTextAreaElement>("decklist-boost-input");
+const btnBoostApply = byId<HTMLButtonElement>("btn-boost-apply");
+const btnBoostClear = byId<HTMLButtonElement>("btn-boost-clear");
+const decklistBoostStatus = byId<HTMLParagraphElement>("decklist-boost-status");
 
 // Build DOM.
 const buildDrop = byId<HTMLDivElement>("build-drop");
@@ -296,11 +365,18 @@ const btnDownloadZip = byId<HTMLButtonElement>("btn-download-zip");
 configureOrt({ wasmPaths: "/lib/", wasmThreads: 1 });
 const modelCache = createModelSessionCache();
 let cachedCustomDetector: Detector | null = null;
-let cachedCustomEmbedder: Embedder | null = null;
+const cachedCustomEmbedders = new Map<string, Embedder>();
+const detectorInFlight = new Map<string, Promise<Detector>>();
+const embedderInFlight = new Map<string, Promise<Embedder>>();
+const remoteBundleCache = new Map<RemoteGameKey, CustomPackBundle>();
+const remoteBundleInFlight = new Map<RemoteGameKey, Promise<CustomPackBundle>>();
+let engineLoadToken = 0;
 let activeEngine: ActiveEngine | null = null;
 let activeScanner: CardAppearanceScanner | null = null;
 let customBuiltBundle: CustomPackBundle | null = null;
 let customLocalBundle: CustomPackBundle | null = null;
+let boostRawLines: string[] = [];
+let boostedCardIds = new Set<string>();
 let lastBuiltPack: BuiltBrowserPack | null = null;
 let lastAnalysis: FrameAnalysis | null = null;
 let lastStageBoxes: StageBox[] = [];
@@ -492,10 +568,14 @@ function resolveCardArt(cardId: string | null, sampleHint?: { thumb: string | nu
 
 function syncSampleButtons(): void {
   const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : null;
-  const hasSample = key !== null && activeSampleGames.has(key);
+  const sample = key ? activeSampleGames.get(key) : undefined;
+  const hasSample = sample !== undefined;
+  const hasSampleClip = Boolean(sample?.sampleClip);
   btnLoadSample.hidden = !hasSample || mediaMode === "sample";
   btnLoadSampleEmpty.hidden = !hasSample;
   btnRunLiveSample.hidden = mediaMode !== "sample";
+  btnPlaySampleClip.hidden = !hasSampleClip;
+  btnPlaySampleClipEmpty.hidden = !hasSampleClip;
 }
 
 function downloadBlob(blob: Blob, filename: string): void {
@@ -568,11 +648,13 @@ window.addEventListener("pagehide", () => {
   stopMedia();
   buildAbort?.abort();
   const seenEmb = new Set<unknown>();
-  if (cachedCustomEmbedder) {
-    seenEmb.add(cachedCustomEmbedder);
-    void cachedCustomEmbedder.release();
-    cachedCustomEmbedder = null;
+  for (const emb of cachedCustomEmbedders.values()) {
+    if (!seenEmb.has(emb)) {
+      seenEmb.add(emb);
+      void emb.release();
+    }
   }
+  cachedCustomEmbedders.clear();
   for (const emb of modelCache.embedders.values()) {
     if (!seenEmb.has(emb)) {
       seenEmb.add(emb);
@@ -597,44 +679,117 @@ window.addEventListener("pagehide", () => {
 
 // ---- Model fetching & caching ------------------------------------------------
 
-async function fetchPinnedBytes(url: string, expectedBytes: number, expectedSha256: string, label: string): Promise<Uint8Array> {
+async function fetchCappedBytes(
+  url: string,
+  maxBytes: number,
+  expectedBytes: number | undefined,
+  label: string,
+): Promise<Uint8Array> {
   const resp = await fetch(url, { mode: "cors", credentials: "omit", referrerPolicy: "no-referrer" });
   if (!resp.ok) throw new Error(`${label}: HTTP ${resp.status}`);
-  const buf = await resp.arrayBuffer();
-  if (buf.byteLength !== expectedBytes) {
-    throw new Error(`${label}: received ${buf.byteLength} bytes, expected ${expectedBytes}`);
+  const hardLimit = expectedBytes !== undefined ? Math.min(maxBytes, expectedBytes) : maxBytes;
+  const rawCl = resp.headers.get("content-length");
+  if (rawCl !== null) {
+    const parsedCl = Number.parseInt(rawCl.trim(), 10);
+    if (Number.isFinite(parsedCl) && parsedCl > hardLimit) {
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // Ignore cancel errors.
+      }
+      throw new Error(`${label}: declared ${parsedCl} bytes exceeds limit ${hardLimit}`);
+    }
   }
-  const actualSha = await sha256HexWebCrypto(buf);
-  if (actualSha !== expectedSha256) {
-    throw new Error(`${label}: SHA-256 verification failed`);
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > hardLimit) {
+          await reader.cancel();
+          throw new Error(`${label}: streamed size exceeded limit ${hardLimit} bytes`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  }
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength > hardLimit) {
+    throw new Error(`${label}: received ${buf.byteLength} bytes, exceeds limit ${hardLimit}`);
   }
   return new Uint8Array(buf);
 }
 
-async function ensureCustomEmbedder(): Promise<Embedder> {
-  if (cachedCustomEmbedder) return cachedCustomEmbedder;
-  for (const cached of modelCache.embedders.values()) {
-    if (cached instanceof Embedder) {
-      cachedCustomEmbedder = cached;
-      return cached;
-    }
+async function fetchPinnedBytes(url: string, expectedBytes: number, expectedSha256: string, label: string): Promise<Uint8Array> {
+  const bytes = await fetchCappedBytes(url, expectedBytes, expectedBytes, label);
+  if (bytes.byteLength !== expectedBytes) {
+    throw new Error(`${label}: received ${bytes.byteLength} bytes, expected ${expectedBytes}`);
   }
-  buildProgressText.textContent = "Downloading universal recognizer (~22 MB, cached in session)...";
-  const bytes = await fetchPinnedBytes(
-    PINNED_RECOGNIZER.url,
-    PINNED_RECOGNIZER.bytes,
-    PINNED_RECOGNIZER.sha256,
-    "recognizer",
-  );
-  buildProgressText.textContent = "Starting local recognizer (WebGPU / WASM)...";
-  const emb = await Embedder.create(bytes, PINNED_RECOGNIZER.settings, ["webgpu", "wasm"]);
-  if (!emb) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
-  cachedCustomEmbedder = emb;
-  modelCache.embedders.set(PINNED_RECOGNIZER.sha256, emb);
-  return emb;
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const actualSha = await sha256HexWebCrypto(copy.buffer);
+  if (actualSha !== expectedSha256) {
+    throw new Error(`${label}: SHA-256 verification failed`);
+  }
+  return bytes;
 }
 
-async function ensureCustomDetector(): Promise<Detector> {
+async function ensureCustomEmbedder(
+  modelProfile: string = V024_MODEL_PROFILE,
+  onProgress?: (text: string) => void,
+): Promise<Embedder> {
+  const spec = Object.hasOwn(RECOGNIZERS_BY_PROFILE, modelProfile)
+    ? RECOGNIZERS_BY_PROFILE[modelProfile]!
+    : null;
+  if (!spec) {
+    throw new Error(`Unsupported pack modelProfile ${JSON.stringify(modelProfile)}.`);
+  }
+  const existing = cachedCustomEmbedders.get(spec.profile);
+  if (existing) return existing;
+  const cachedBySha = modelCache.embedders.get(spec.sha256);
+  if (cachedBySha instanceof Embedder) {
+    cachedCustomEmbedders.set(spec.profile, cachedBySha);
+    return cachedBySha;
+  }
+  const inFlight = embedderInFlight.get(spec.sha256);
+  if (inFlight) return inFlight;
+
+  const task = (async () => {
+    onProgress?.("Downloading universal recognizer (~22 MB, cached in session)...");
+    const bytes = await fetchPinnedBytes(
+      spec.url,
+      spec.bytes,
+      spec.sha256,
+      `recognizer (${spec.profile})`,
+    );
+    onProgress?.("Starting local recognizer (WebGPU / WASM)...");
+    const emb = await Embedder.create(bytes, spec.settings, ["webgpu", "wasm"]);
+    if (!emb) throw new Error("Could not initialize the local recognizer on WebGPU or WASM.");
+    cachedCustomEmbedders.set(spec.profile, emb);
+    modelCache.embedders.set(spec.sha256, emb);
+    return emb;
+  })().finally(() => {
+    embedderInFlight.delete(spec.sha256);
+  });
+  embedderInFlight.set(spec.sha256, task);
+  return task;
+}
+
+async function ensureCustomDetector(onProgress?: (text: string) => void): Promise<Detector> {
   if (cachedCustomDetector) return cachedCustomDetector;
   for (const cached of modelCache.detectors.values()) {
     if (cached instanceof Detector) {
@@ -642,18 +797,142 @@ async function ensureCustomDetector(): Promise<Detector> {
       return cached;
     }
   }
-  setStatus("busy", "Downloading card detector (~9 MB, cached across games)...");
-  const bytes = await fetchPinnedBytes(
-    PINNED_DETECTOR.url,
-    PINNED_DETECTOR.bytes,
-    PINNED_DETECTOR.sha256,
-    "detector",
-  );
-  const det = await Detector.create(bytes, PINNED_DETECTOR.settings, ["webgpu", "wasm"]);
-  if (!det) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
-  cachedCustomDetector = det;
-  modelCache.detectors.set(PINNED_DETECTOR.sha256, det);
-  return det;
+  const inFlight = detectorInFlight.get(PINNED_DETECTOR.sha256);
+  if (inFlight) return inFlight;
+
+  const task = (async () => {
+    onProgress?.("Downloading card detector (~9 MB, cached across games)...");
+    const bytes = await fetchPinnedBytes(
+      PINNED_DETECTOR.url,
+      PINNED_DETECTOR.bytes,
+      PINNED_DETECTOR.sha256,
+      "detector",
+    );
+    const det = await Detector.create(bytes, PINNED_DETECTOR.settings, ["webgpu", "wasm"]);
+    if (!det) throw new Error("Could not initialize the local detector on WebGPU or WASM.");
+    cachedCustomDetector = det;
+    modelCache.detectors.set(PINNED_DETECTOR.sha256, det);
+    return det;
+  })().finally(() => {
+    detectorInFlight.delete(PINNED_DETECTOR.sha256);
+  });
+  detectorInFlight.set(PINNED_DETECTOR.sha256, task);
+  return task;
+}
+
+function validatedArtTemplate(manifest: { art: PackArtTemplate | { mode: string } }): PackArtTemplate | null {
+  if (manifest.art.mode !== "template") return null;
+  const origin = packArtOrigin(manifest as Parameters<typeof packArtOrigin>[0]);
+  if (!origin) return null;
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    return ALLOWED_ART_HOSTS.has(host) ? (manifest.art as PackArtTemplate) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadRemotePack(
+  key: RemoteGameKey,
+  onProgress?: (text: string) => void,
+): Promise<CustomPackBundle> {
+  const cached = remoteBundleCache.get(key);
+  if (cached) return cached;
+  const inFlight = remoteBundleInFlight.get(key);
+  if (inFlight) return inFlight;
+
+  const task = (async () => {
+    const cfg = REMOTE_GAMES[key];
+    onProgress?.(`Fetching ${cfg.label} pack manifest...`);
+    const manifestBytes = await fetchCappedBytes(
+      cfg.packUrl,
+      PACK_LIMITS.manifestBytes,
+      undefined,
+      `${cfg.label} manifest`,
+    );
+    const manifestRaw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes)) as unknown;
+    const val = validatePackManifest(manifestRaw, {
+      expectedMode: "remote",
+      modelProfile: V024_MODEL_PROFILE,
+    });
+    if (!val.ok || !val.manifest) {
+      throw new Error(val.issues.map((i) => i.message).join("; "));
+    }
+    const manifest = val.manifest;
+    const bankRef = manifest.banks.find((b) => b.modelProfile === V024_MODEL_PROFILE);
+    if (!bankRef || !manifest.catalog.url || !bankRef.url) {
+      throw new Error(`${cfg.label} pack is missing a remote ${V024_MODEL_PROFILE} bank.`);
+    }
+    const artTemplate = validatedArtTemplate(manifest);
+    const totalMb = ((manifest.catalog.bytes + bankRef.bytes) / (1024 * 1024)).toFixed(1);
+    onProgress?.(`Downloading ${cfg.label} index (${totalMb} MB)...`);
+
+    const [catBytes, bankBytes] = await Promise.all([
+      fetchCappedBytes(manifest.catalog.url, PACK_LIMITS.catalogBytes, manifest.catalog.bytes, `${cfg.label} catalog`),
+      fetchCappedBytes(bankRef.url, PACK_LIMITS.bankBytes, bankRef.bytes, `${cfg.label} bank`),
+    ]);
+
+    const catCheck = await validatePackCatalog(catBytes, manifest.catalog);
+    const bankIssues = await validatePackBankBytes(bankBytes, bankRef, {
+      ...(catCheck.cardIds ? { catalogCardIds: catCheck.cardIds } : {}),
+    });
+    const allIssues = [...catCheck.issues, ...bankIssues];
+    if (allIssues.length > 0) {
+      throw new Error(allIssues.map((i) => i.message).join("; "));
+    }
+
+    const parsedCat = parseCatalog(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(catBytes)));
+    if (typeof parsedCat === "string") throw new Error(parsedCat);
+    const parsedBank = parseBankBinary(bankBytes);
+    if (!parsedBank) throw new Error(`Could not parse ${cfg.label} bank (expected binary CVBANK v1).`);
+
+    const bundle: CustomPackBundle = {
+      label: cfg.label,
+      packId: manifest.packId,
+      modelProfile: bankRef.modelProfile,
+      bankSha256: bankRef.sha256,
+      bank: parsedBank,
+      cards: parsedCat.cards,
+      artTemplate,
+      acceptTau: bankRef.acceptTau,
+      acceptDelta: bankRef.acceptDelta,
+      rotationRetry: bankRef.rotationRetry ?? true,
+      spatialUrl: bankRef.spatialUrl ?? null,
+      spatialSha256: bankRef.spatialSha256 ?? null,
+      spatialBytes: bankRef.spatialBytes ?? null,
+    };
+    remoteBundleCache.set(key, bundle);
+    return bundle;
+  })().finally(() => {
+    remoteBundleInFlight.delete(key);
+  });
+  remoteBundleInFlight.set(key, task);
+  return task;
+}
+
+async function attachRemoteSpatial(
+  engine: ActiveEngine,
+  bundle: CustomPackBundle,
+  embedder: Embedder,
+): Promise<void> {
+  if (!bundle.spatialUrl || !bundle.spatialSha256 || !bundle.spatialBytes || !embedder.spatialShape) {
+    return;
+  }
+  try {
+    const lazy = await LazyRangeSpatialIndex.open(bundle.spatialUrl, {
+      expectedSha256: bundle.spatialSha256,
+      bankSha256: bundle.bankSha256,
+      bankIds: [...new Set(bundle.bank.ids)],
+    });
+    if (lazy.totalBytes !== bundle.spatialBytes) {
+      throw new Error(`spatial index byte size ${lazy.totalBytes} != manifest ${bundle.spatialBytes}`);
+    }
+    const shapeProblem = spatialShapeMismatch(lazy, embedder.spatialShape);
+    if (shapeProblem) throw new Error(shapeProblem);
+    engine.pipeline.setSpatial(new SpatialStage(lazy, DEFAULT_SPATIAL_CONFIG));
+  } catch {
+    // Spatial reranking is optional; continue with base vector matching.
+  }
 }
 
 function buildPipelineFromBundle(bundle: CustomPackBundle, detector: Detector, embedder: Embedder): ActiveEngine {
@@ -699,67 +978,74 @@ function buildPipelineFromBundle(bundle: CustomPackBundle, detector: Detector, e
   };
 }
 
-async function ensureActiveEngine(): Promise<ActiveEngine> {
+async function ensureActiveEngine(): Promise<ActiveEngine | null> {
+  const token = engineLoadToken;
   const choice = gameSelect.value;
+  const isCurrent = () => token === engineLoadToken && gameSelect.value === choice;
   if (activeEngine && activeEngine.key === choice) return activeEngine;
 
   showError(analyzeError, null);
   activeScanner = null;
   resetTimelineUi();
+  const statusProgress = (msg: string) => {
+    if (isCurrent()) setStatus("busy", msg);
+  };
 
   if (choice === "built" && customBuiltBundle) {
-    setStatus("busy", `Preparing ${customBuiltBundle.label}...`);
-    const [detector, embedder] = await Promise.all([ensureCustomDetector(), ensureCustomEmbedder()]);
-    activeEngine = buildPipelineFromBundle(customBuiltBundle, detector, embedder);
-    activeEngine.key = "built";
-    setStatus("ready", `${customBuiltBundle.label} ready (${customBuiltBundle.bank.ids.length} cards, ${detector.ep}).`);
-    return activeEngine;
+    const builtBundle = customBuiltBundle;
+    setStatus("busy", `Preparing ${builtBundle.label}...`);
+    const [detector, embedder] = await Promise.all([
+      ensureCustomDetector(statusProgress),
+      ensureCustomEmbedder(builtBundle.modelProfile, statusProgress),
+    ]);
+    if (!isCurrent()) return null;
+    const engine = buildPipelineFromBundle(builtBundle, detector, embedder);
+    engine.key = "built";
+    activeEngine = engine;
+    resolveDecklistBoost(activeEngine);
+    setStatus("ready", `${builtBundle.label} ready (${builtBundle.bank.ids.length} cards, ${detector.ep}).`);
+    return engine;
   }
 
   if (choice === "local-pack" && customLocalBundle) {
-    setStatus("busy", `Preparing ${customLocalBundle.label}...`);
-    const [detector, embedder] = await Promise.all([ensureCustomDetector(), ensureCustomEmbedder()]);
-    activeEngine = buildPipelineFromBundle(customLocalBundle, detector, embedder);
-    activeEngine.key = "local-pack";
-    setStatus("ready", `${customLocalBundle.label} ready (${customLocalBundle.bank.ids.length} cards, ${detector.ep}).`);
-    return activeEngine;
+    const localBundle = customLocalBundle;
+    setStatus("busy", `Preparing ${localBundle.label}...`);
+    const [detector, embedder] = await Promise.all([
+      ensureCustomDetector(statusProgress),
+      ensureCustomEmbedder(localBundle.modelProfile, statusProgress),
+    ]);
+    if (!isCurrent()) return null;
+    const engine = buildPipelineFromBundle(localBundle, detector, embedder);
+    engine.key = "local-pack";
+    activeEngine = engine;
+    resolveDecklistBoost(activeEngine);
+    setStatus("ready", `${localBundle.label} ready (${localBundle.bank.ids.length} cards, ${detector.ep}).`);
+    return engine;
   }
 
   const key: RemoteGameKey = choice in REMOTE_GAMES ? (choice as RemoteGameKey) : "riftbound";
   const cfg = REMOTE_GAMES[key];
-  setStatus("busy", `Loading ${cfg.label} models (~32 MB once, cached across games)...`);
-  const loaded = await loadRelease(cfg.releaseUrl, {
-    wasmPaths: "/lib/",
-    modelCache,
-    onProgress: (p) => {
-      if (p.phase === "downloading" && p.bytes) {
-        setStatus("busy", `Downloading ${cfg.label} (${formatBytes(p.bytes)})...`);
-      } else if (p.phase === "preparing") {
-        setStatus("busy", `Preparing ${cfg.label} on your device...`);
-      }
-    },
-  });
-  try {
-    const sp = await loadSpatial(loaded, cfg.spatialUrl, { lazy: true });
-    loaded.pipeline.setSpatial(sp.stage);
-  } catch {
-    // Spatial reranking is optional; continue with base vector matching.
-  }
+  setStatus("busy", `Loading ${cfg.label} pack & shared models (cached across games)...`);
+  const [bundle, detector, embedder] = await Promise.all([
+    loadRemotePack(key, statusProgress),
+    ensureCustomDetector(statusProgress),
+    ensureCustomEmbedder(V024_MODEL_PROFILE, statusProgress),
+  ]);
+  if (!isCurrent()) return null;
+  const engine = buildPipelineFromBundle(bundle, detector, embedder);
+  engine.key = key;
+  await attachRemoteSpatial(engine, bundle, embedder);
+  if (!isCurrent()) return null;
 
-  activeEngine = {
-    key,
-    label: cfg.label,
-    pipeline: loaded.pipeline,
-    names: loaded.names,
-    externalIdsById: new Map(),
-    artTemplate: null,
-    analysisWidth: loaded.release.runtime.analysisWidth,
-  };
-  setStatus("ready", `${cfg.label} ready (${loaded.release.bank.cardCount.toLocaleString()} cards, ${loaded.backend.detector}).`);
-  return activeEngine;
+  activeEngine = engine;
+  resolveDecklistBoost(activeEngine);
+  setStatus("ready", `${cfg.label} ready (${bundle.cards.length.toLocaleString()} cards, ${detector.ep}).`);
+  return engine;
 }
 
 gameSelect.addEventListener("change", () => {
+  engineLoadToken += 1;
+  const token = engineLoadToken;
   activeEngine = null;
   lastAnalysis = null;
   lastStageBoxes = [];
@@ -770,6 +1056,7 @@ gameSelect.addEventListener("change", () => {
   selectedCardId = null;
   seekHighlight = null;
   activeScanner = null;
+  resetDecklistBoost();
   resetTimelineUi();
   clearCanvas();
   renderDetectedList([]);
@@ -777,11 +1064,12 @@ gameSelect.addEventListener("change", () => {
 
   const choice = gameSelect.value;
   const sampleKey = choice in REMOTE_GAMES ? (choice as RemoteGameKey) : null;
-  if ((mediaMode === "sample" || mediaMode === "none") && sampleKey && activeSampleGames.has(sampleKey)) {
+  const isSampleMedia = mediaMode === "sample" || (mediaMode === "video" && activeSampleKey !== null);
+  if ((isSampleMedia || mediaMode === "none") && sampleKey && activeSampleGames.has(sampleKey)) {
     openSampleGame(sampleKey);
     return;
   }
-  if (mediaMode === "sample") {
+  if (isSampleMedia) {
     stopMedia();
     syncSampleButtons();
     setStatus("idle", "Choose a photo, clip, or webcam to analyze with this pack.");
@@ -789,9 +1077,11 @@ gameSelect.addEventListener("change", () => {
   }
   syncSampleButtons();
   if (mediaMode !== "none") {
-    void ensureActiveEngine().then(() => {
+    void ensureActiveEngine().then((engine) => {
+      if (!engine || token !== engineLoadToken || gameSelect.value !== choice) return;
       if (mediaMode === "image") void analyzeCurrentImage();
     }).catch((err) => {
+      if (token !== engineLoadToken || gameSelect.value !== choice) return;
       setStatus("error", "Could not load selected game.");
       showError(analyzeError, err instanceof Error ? err.message : String(err));
     });
@@ -818,20 +1108,19 @@ localPackInput.addEventListener("change", async () => {
       throw new Error(`tabletopcv-pack.json exceeds ${formatBytes(PACK_LIMITS.manifestBytes)} cap.`);
     }
     const manifestRaw = JSON.parse(await manifestFile.text()) as Record<string, unknown>;
-    const val = validatePackManifest(manifestRaw, { expectedMode: "local", modelProfile: UNIVERSAL_MODEL_PROFILE });
+    const val = validatePackManifest(manifestRaw, { expectedMode: "local" });
     if (!val.ok || !val.manifest) {
       throw new Error(val.issues.map((i) => i.message).join("; "));
     }
-    let artTemplate: PackArtTemplate | null = null;
-    if (val.manifest.art.mode === "template") {
-      const origin = packArtOrigin(val.manifest);
-      const host = origin ? new URL(origin).hostname.toLowerCase() : "";
-      if (ALLOWED_ART_HOSTS.has(host)) {
-        artTemplate = val.manifest.art;
-      }
-    }
+    const artTemplate = validatedArtTemplate(val.manifest);
     const catPath = val.manifest.catalog.path!;
-    const bankRef = val.manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE) ?? val.manifest.banks[0]!;
+    const bankRef =
+      val.manifest.banks.find((b) => b.modelProfile === V024_MODEL_PROFILE) ??
+      val.manifest.banks.find((b) => b.modelProfile === UNIVERSAL_MODEL_PROFILE);
+    if (!bankRef) {
+      const avail = val.manifest.banks.map((b) => b.modelProfile).join(", ") || "none";
+      throw new Error(`Unsupported pack modelProfile (available: ${avail}; supported: ${V024_MODEL_PROFILE}, ${UNIVERSAL_MODEL_PROFILE}).`);
+    }
     const bankPath = bankRef.path!;
     const catFile = byName.get(catPath);
     const bankFile = byName.get(bankPath);
@@ -860,6 +1149,8 @@ localPackInput.addEventListener("change", async () => {
     customLocalBundle = {
       label: val.manifest.displayName,
       packId: val.manifest.packId,
+      modelProfile: bankRef.modelProfile,
+      bankSha256: bankRef.sha256,
       bank: parsedBank,
       cards: parsedCat.cards,
       artTemplate,
@@ -868,7 +1159,7 @@ localPackInput.addEventListener("change", async () => {
       rotationRetry: bankRef.rotationRetry ?? true,
     };
 
-    if (mediaMode === "sample") {
+    if (mediaMode === "sample" || (mediaMode === "video" && activeSampleKey !== null)) {
       stopMedia();
     }
     let opt = document.getElementById("opt-local-pack") as HTMLOptionElement | null;
@@ -879,9 +1170,13 @@ localPackInput.addEventListener("change", async () => {
       gameSelect.append(opt);
     }
     opt.textContent = `${val.manifest.displayName} (local folder)`;
+    engineLoadToken += 1;
+    const token = engineLoadToken;
     gameSelect.value = "local-pack";
     activeEngine = null;
-    await ensureActiveEngine();
+    resetDecklistBoost();
+    const engine = await ensureActiveEngine();
+    if (!engine || token !== engineLoadToken || gameSelect.value !== "local-pack") return;
     if (mediaMode === "image") await analyzeCurrentImage();
   } catch (err) {
     setStatus("error", "Local pack rejected.");
@@ -1632,6 +1927,7 @@ analyzeVideo.addEventListener("play", () => {
 // ---- Media lifecycle (image, video, webcam) ----------------------------------
 
 function stopMedia(): void {
+  engineLoadToken += 1;
   webcamStartToken += 1;
   if (loopTimer !== null) {
     window.clearInterval(loopTimer);
@@ -1641,9 +1937,11 @@ function stopMedia(): void {
     for (const track of webcamStream.getTracks()) track.stop();
     webcamStream = null;
   }
+  analyzeVideo.onerror = null;
   analyzeVideo.pause();
   analyzeVideo.srcObject = null;
   analyzeVideo.removeAttribute("src");
+  analyzeVideo.load();
   analyzeVideo.hidden = true;
   analyzeImg.onload = null;
   analyzeImg.onerror = null;
@@ -1739,12 +2037,91 @@ function openSampleGame(key: RemoteGameKey): void {
   if (analyzeImg.complete && analyzeImg.naturalWidth > 0) renderSample();
 }
 
+function playSampleClip(key: RemoteGameKey): void {
+  const sample = activeSampleGames.get(key);
+  const clipUrl = sample?.sampleClip ? safeMediaUrl(sample.sampleClip) : null;
+  if (!sample || !clipUrl) return;
+  showError(analyzeError, null);
+  stopMedia();
+  const token = engineLoadToken;
+  let clipFailed = false;
+  mediaMode = "video";
+  activeSampleKey = key;
+  gameSelect.value = key;
+  mediaLabel.textContent = `Sample clip: ${sample.label}`;
+  analyzeDrop.hidden = true;
+  analyzeMediaWrap.hidden = false;
+  analyzeStageBar.hidden = false;
+  analyzeStage.dataset.empty = "false";
+  syncSampleButtons();
+
+  const isClipActive = () =>
+    !clipFailed &&
+    token === engineLoadToken &&
+    mediaMode === "video" &&
+    activeSampleKey === key &&
+    gameSelect.value === key;
+
+  analyzeVideo.onerror = () => {
+    if (token !== engineLoadToken || mediaMode !== "video" || activeSampleKey !== key) return;
+    clipFailed = true;
+    engineLoadToken += 1;
+    if (loopTimer !== null) {
+      window.clearInterval(loopTimer);
+      loopTimer = null;
+    }
+    setStatus("error", "Sample clip unavailable.");
+    showError(analyzeError, "Could not load or decode the sample video clip.");
+  };
+
+  analyzeVideo.addEventListener(
+    "loadedmetadata",
+    () => {
+      if (!isClipActive()) return;
+      loopTimer = window.setInterval(() => void analyzeVideoStep(), 400);
+      void ensureActiveEngine()
+        .then((engine) => {
+          if (!engine || !isClipActive()) return;
+          void analyzeVideo.play().catch(() => {
+            if (!isClipActive()) return;
+            setStatus("ready", `${sample.label} clip ready. Press play to analyze.`);
+          });
+        })
+        .catch((err) => {
+          if (!isClipActive()) return;
+          setStatus("error", "Could not load models for sample clip.");
+          showError(analyzeError, err instanceof Error ? err.message : String(err));
+        });
+    },
+    { once: true },
+  );
+
+  analyzeVideo.preload = "auto";
+  analyzeVideo.src = clipUrl;
+  analyzeVideo.controls = true;
+  analyzeVideo.muted = true;
+  analyzeVideo.playsInline = true;
+  analyzeVideo.loop = false;
+  analyzeVideo.dataset.mirror = "false";
+  analyzeVideo.hidden = false;
+}
+
 btnRunLiveSample.addEventListener("click", () => {
   if (mediaMode !== "sample" || !analyzeImg.naturalWidth) return;
   mediaMode = "image";
   mediaLabel.textContent = `Live check: ${REMOTE_GAMES[activeSampleKey ?? "riftbound"].label} sample`;
   syncSampleButtons();
   void analyzeCurrentImage();
+});
+
+btnPlaySampleClip.addEventListener("click", () => {
+  const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
+  playSampleClip(key);
+});
+
+btnPlaySampleClipEmpty.addEventListener("click", () => {
+  const key = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
+  playSampleClip(key);
 });
 
 btnLoadSample.addEventListener("click", () => {
@@ -1757,19 +2134,158 @@ btnLoadSampleEmpty.addEventListener("click", () => {
   if (activeSampleGames.has(key)) openSampleGame(key);
 });
 
+// ---- Optional decklist boost (Lever 4 soft prior) ---------------------------
+
+function isAllAsciiDigits(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
+function stripQtyPrefix(rawLine: string): string {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(/\s+/);
+  if (parts.length >= 2) {
+    const head = parts[0]!;
+    const hasX = head.endsWith("x") || head.endsWith("X");
+    const digits = hasX ? head.slice(0, -1) : head;
+    if (digits.length >= 1 && digits.length <= 3 && isAllAsciiDigits(digits)) {
+      if (!hasX && (parts[1] === "x" || parts[1] === "X")) {
+        if (parts.length >= 3) {
+          const tail = parts.slice(2).join(" ").trim();
+          if (tail) return tail;
+        }
+        return trimmed;
+      }
+      const rest = parts.slice(1).join(" ").trim();
+      if (rest) return rest;
+    }
+  }
+  return trimmed;
+}
+
+function parseDecklistBoostLines(rawText: string): string[] {
+  const lines: string[] = [];
+  for (const raw of rawText.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+    const token = stripQtyPrefix(trimmed);
+    if (token) lines.push(token);
+  }
+  return lines;
+}
+
+function currentAllowlistOpts() {
+  if (boostedCardIds.size === 0) return {};
+  return {
+    allowlist: boostedCardIds,
+    allowlistMode: "boost" as const,
+    allowlistBoost: DECKLIST_BOOST_DELTA,
+  };
+}
+
+function resolveDecklistBoost(engine: ActiveEngine | null): void {
+  boostedCardIds = new Set();
+  if (boostRawLines.length === 0) {
+    decklistBoostBadge.hidden = true;
+    decklistBoostStatus.hidden = true;
+    decklistBoostStatus.textContent = "";
+    activeScanner?.setAllowlist({});
+    return;
+  }
+  if (!engine) {
+    decklistBoostBadge.hidden = true;
+    decklistBoostStatus.textContent = `${boostRawLines.length} line${boostRawLines.length === 1 ? "" : "s"} queued · applies once game loads.`;
+    decklistBoostStatus.hidden = false;
+    return;
+  }
+
+  const idLookup = new Map<string, string>();
+  const nameLookup = new Map<string, string[]>();
+  for (const [id, name] of engine.names) {
+    idLookup.set(id.toLowerCase(), id);
+    const key = name.trim().toLowerCase();
+    if (key) {
+      const list = nameLookup.get(key);
+      if (list) list.push(id);
+      else nameLookup.set(key, [id]);
+    }
+  }
+
+  let matchedLines = 0;
+  for (const line of boostRawLines) {
+    const key = line.toLowerCase();
+    const idHit = idLookup.get(key);
+    if (idHit) {
+      boostedCardIds.add(idHit);
+      matchedLines += 1;
+      continue;
+    }
+    const nameHits = nameLookup.get(key);
+    if (nameHits && nameHits.length > 0) {
+      for (const hitId of nameHits) boostedCardIds.add(hitId);
+      matchedLines += 1;
+    }
+  }
+
+  if (boostedCardIds.size > 0) {
+    decklistBoostBadge.textContent = `${boostedCardIds.size} boosted`;
+    decklistBoostBadge.hidden = false;
+    decklistBoostStatus.textContent = `Matched ${matchedLines} of ${boostRawLines.length} lines · +${DECKLIST_BOOST_DELTA.toFixed(2)} soft boost active`;
+  } else {
+    decklistBoostBadge.hidden = true;
+    decklistBoostStatus.textContent = `Matched 0 of ${boostRawLines.length} lines in ${engine.label}.`;
+  }
+  decklistBoostStatus.hidden = false;
+  activeScanner?.setAllowlist(currentAllowlistOpts());
+}
+
+function resetDecklistBoost(): void {
+  boostRawLines = [];
+  boostedCardIds = new Set();
+  decklistBoostInput.value = "";
+  decklistBoostBadge.hidden = true;
+  decklistBoostStatus.hidden = true;
+  decklistBoostStatus.textContent = "";
+  activeScanner?.setAllowlist({});
+}
+
+btnBoostApply.addEventListener("click", () => {
+  boostRawLines = parseDecklistBoostLines(decklistBoostInput.value);
+  resolveDecklistBoost(activeEngine);
+  if (mediaMode === "image") void analyzeCurrentImage();
+});
+
+btnBoostClear.addEventListener("click", () => {
+  resetDecklistBoost();
+  if (mediaMode === "image") void analyzeCurrentImage();
+});
+
 async function analyzeCurrentImage(): Promise<void> {
   if (mediaMode !== "image" || !analyzeImg.naturalWidth) return;
+  const token = engineLoadToken;
+  const choice = gameSelect.value;
   hoveredBoxIdx = null;
   selectedBoxIdx = null;
   selectedCardId = null;
   seekHighlight = null;
   try {
     const engine = await ensureActiveEngine();
+    if (!engine || token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== "image") return;
     const target = analysisSize(analyzeImg.naturalWidth, analyzeImg.naturalHeight, engine.analysisWidth);
     const frame = captureSourceFrame(analyzeImg, target);
     if (!frame) return;
     setStatus("busy", `Analyzing frame with ${engine.label}...`);
-    const result = await engine.pipeline.analyze(frame, 0, { tracks: false, reuseCropDiff: false });
+    const result = await engine.pipeline.analyze(frame, 0, {
+      tracks: false,
+      reuseCropDiff: false,
+      ...currentAllowlistOpts(),
+    });
+    if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== "image") return;
     lastAnalysis = result;
     drawAnalysis(result);
     const firstAcceptedIdx = lastStageBoxes.findIndex((b) => b.cardId !== null);
@@ -1791,6 +2307,7 @@ async function analyzeCurrentImage(): Promise<void> {
     const hits = result.boxes.filter((b) => b.face?.accepted).length;
     setStatus("ready", `${hits} card${hits === 1 ? "" : "s"} recognized in ${Math.round(result.timings.analyzeMs)} ms.`);
   } catch (err) {
+    if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== "image") return;
     setStatus("error", "Analysis failed.");
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   }
@@ -1802,23 +2319,30 @@ async function analyzeVideoStep(): Promise<void> {
   if (mediaMode === "video" && (analyzeVideo.paused || analyzeVideo.ended)) return;
   if (!(analyzeVideo.videoWidth > 0 && analyzeVideo.videoHeight > 0)) return;
 
+  const token = engineLoadToken;
+  const choice = gameSelect.value;
+  const modeAtStart = mediaMode;
   analyzeInFlight = true;
   try {
     const engine = await ensureActiveEngine();
+    if (!engine || token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== modeAtStart) return;
     if (!activeScanner) {
       activeScanner = new CardAppearanceScanner(engine.pipeline, {
-        confirmFrames: 2,
+        confirmFrames: activeSampleKey !== null ? 1 : 2,
         confirmWindowSec: 3.0,
         disappearAfterSec: 4.0,
+        ...currentAllowlistOpts(),
       });
     }
+    const scanner = activeScanner;
     const target = analysisSize(analyzeVideo.videoWidth, analyzeVideo.videoHeight, engine.analysisWidth);
     const frame = captureSourceFrame(analyzeVideo, target);
     if (!frame) return;
     const tSec = mediaMode === "webcam"
       ? (performance.now() - lastWebcamStartMs) / 1000
       : analyzeVideo.currentTime;
-    const step = await activeScanner.push(frame, tSec);
+    const step = await scanner.push(frame, tSec);
+    if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== modeAtStart || activeScanner !== scanner) return;
     if (step.analysis) {
       seekHighlight = null;
       lastAnalysis = step.analysis;
@@ -1829,9 +2353,22 @@ async function analyzeVideoStep(): Promise<void> {
         }
       }
       renderDetectedList(step.analysis.boxes);
+      if (activeSampleKey !== null && selectedBoxIdx === null && hoveredBoxIdx === null && selectedCardId === null) {
+        const firstRecognized = lastStageBoxes.find((b) => b.cardId !== null);
+        if (firstRecognized) {
+          showSelectedCardInfo({
+            name: firstRecognized.name ?? firstRecognized.cardId!,
+            cardId: firstRecognized.cardId,
+            metaLine: firstRecognized.metaLine,
+            state: firstRecognized.state,
+            tiltDeg: firstRecognized.tiltDeg,
+          });
+        }
+      }
     }
-    renderTimeline(activeScanner.appearances());
+    renderTimeline(scanner.appearances());
   } catch (err) {
+    if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== modeAtStart) return;
     setStatus("error", "Frame analysis interrupted.");
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   } finally {
@@ -1898,17 +2435,22 @@ function openMediaFile(file: File): void {
   analyzeStage.dataset.empty = "false";
 
   if (resolved.kind === "video") {
+    const token = engineLoadToken;
     mediaMode = "video";
     syncSampleButtons();
     analyzeVideo.src = mediaObjectUrl;
     analyzeVideo.controls = true;
     analyzeVideo.muted = true;
+    analyzeVideo.playsInline = true;
+    analyzeVideo.loop = false;
     analyzeVideo.hidden = false;
     analyzeVideo.dataset.mirror = "false";
     analyzeVideo.addEventListener(
       "loadedmetadata",
       () => {
+        if (token !== engineLoadToken || mediaMode !== "video") return;
         void ensureActiveEngine().catch((err) => {
+          if (token !== engineLoadToken || mediaMode !== "video") return;
           setStatus("error", "Could not load models.");
           showError(analyzeError, err instanceof Error ? err.message : String(err));
         });
@@ -1974,8 +2516,8 @@ async function startWebcam(): Promise<void> {
     btnWebcamMirror.setAttribute("aria-pressed", "false");
     btnWebcamStop.hidden = false;
     syncSampleButtons();
-    await ensureActiveEngine();
-    if (startToken !== webcamStartToken || panelAnalyze.hidden) return;
+    const engine = await ensureActiveEngine();
+    if (!engine || startToken !== webcamStartToken || panelAnalyze.hidden) return;
     setStatus("ready", "Webcam active (local only).");
     loopTimer = window.setInterval(() => void analyzeVideoStep(), 500);
   } catch (err) {
@@ -2470,7 +3012,9 @@ btnBuildPack.addEventListener("click", async () => {
   btnBuildCancel.hidden = false;
 
   try {
-    const embedder = await ensureCustomEmbedder();
+    const embedder = await ensureCustomEmbedder(V024_MODEL_PROFILE, (msg) => {
+      buildProgressText.textContent = msg;
+    });
     const total = queuedCards.length;
     const items: BrowserPackItem[] = queuedCards.map((q) => ({
       id: q.id,
@@ -2490,7 +3034,7 @@ btnBuildPack.addEventListener("click", async () => {
       cardFormat,
       languages: ["en"],
       license: "Apache-2.0",
-      modelProfile: UNIVERSAL_MODEL_PROFILE,
+      modelProfile: V024_MODEL_PROFILE,
       recognizerId: PINNED_RECOGNIZER.id,
       dim: PINNED_RECOGNIZER.settings.dim,
       preprocessing: "dinov2_224",
@@ -2516,6 +3060,8 @@ btnBuildPack.addEventListener("click", async () => {
     customBuiltBundle = {
       label: displayName,
       packId,
+      modelProfile: V024_MODEL_PROFILE,
+      bankSha256: built.manifest.banks[0]!.sha256,
       bank: parsedBank,
       cards: parsedCat.cards,
       artTemplate: null,
@@ -2562,13 +3108,18 @@ btnDownloadZip.addEventListener("click", () => {
 
 btnTestAnalyze.addEventListener("click", async () => {
   if (!customBuiltBundle) return;
+  engineLoadToken += 1;
+  const token = engineLoadToken;
   gameSelect.value = "built";
   activeEngine = null;
+  resetDecklistBoost();
   setStudioMode("analyze", true, { suppressAutoSample: true });
   try {
-    await ensureActiveEngine();
+    const engine = await ensureActiveEngine();
+    if (!engine || token !== engineLoadToken || gameSelect.value !== "built") return;
     if (mediaMode === "image") await analyzeCurrentImage();
   } catch (err) {
+    if (token !== engineLoadToken || gameSelect.value !== "built") return;
     setStatus("error", "Could not initialize built pack in Analyze.");
     showError(analyzeError, err instanceof Error ? err.message : String(err));
   }
@@ -2659,6 +3210,7 @@ async function loadSampleManifest(): Promise<void> {
         id: key,
         label: typeof g.label === "string" && g.label.trim() ? g.label.trim() : REMOTE_GAMES[key].label,
         still,
+        sampleClip: safeMediaUrl(g.sampleClip),
         width: typeof g.width === "number" && g.width > 0 ? g.width : 1600,
         height: typeof g.height === "number" && g.height > 0 ? g.height : 900,
         defaultCard: typeof g.defaultCard === "number" ? g.defaultCard : 0,
@@ -2671,19 +3223,22 @@ async function loadSampleManifest(): Promise<void> {
     syncSampleButtons();
     if (!panelAnalyze.hidden && mediaMode === "none") {
       const requested = gameSelect.value in REMOTE_GAMES ? (gameSelect.value as RemoteGameKey) : "riftbound";
-      if (activeSampleGames.has(requested)) openSampleGame(requested);
-      else if (activeSampleGames.has("riftbound")) openSampleGame("riftbound");
+      if (activeSampleGames.has(requested)) {
+        openSampleGame(requested);
+      } else if (!resolvedGameParam && activeSampleGames.has("riftbound")) {
+        openSampleGame("riftbound");
+      }
     }
   } catch {
     // No deployed sample manifest; keep clean empty upload stage.
   }
 }
 
-// Apply initial ?game= query parameter (accepting legacy "one-piece" alias) and #build deep-link.
+// Apply initial ?game= query parameter aliases and #build deep-link.
 const initialGameParam = new URLSearchParams(window.location.search).get("game")?.trim().toLowerCase() ?? "";
-const normalizedGameParam = initialGameParam === "one-piece" ? "onepiece" : initialGameParam;
-if (normalizedGameParam in REMOTE_GAMES) {
-  gameSelect.value = normalizedGameParam;
+const resolvedGameParam = Object.hasOwn(GAME_ALIASES, initialGameParam) ? GAME_ALIASES[initialGameParam] : undefined;
+if (resolvedGameParam) {
+  gameSelect.value = resolvedGameParam;
 }
 if (location.hash === "#build") {
   setStudioMode("build", false);
