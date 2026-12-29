@@ -15,7 +15,7 @@ These are the public surface: changed only as [versioning](#versioning) and
   `convert-release`, `make-composites`, `fetch-textures`, `train-recognizer`, `train-detector`,
   `export`, `evaluate`, `calibrate`, `check-refresh`, `build-features`, `pack-features`,
   `validate-manifest`, `fetch`, `record-reachable` and `assign-roles`. `cdn`, `refresh`,
-  `build-spatial`, `pack` and `serve` are [experimental](#experimental) and not part of this promise. Report text meant for
+  `build-spatial`, `pack`, `serve` and `bridge` are [experimental](#experimental) and not part of this promise. Report text meant for
   people may be reworded; the object `next --json` prints keeps its fields and ids, and changes
   its `schemaVersion` when its shape changes.
 - **The files a release is made of:**
@@ -99,6 +99,8 @@ a minor release** (0.X.0), not only at 1.0. The changelog names each change.
   (`tabletopcv-pack.json`, [pack-spec.md](pack-spec.md)).
 - **`tabletopcv serve`** (zero-extra-dependency local HTTP and OpenAPI 3.1 inference server,
   [serve.md](serve.md)).
+- **`tabletopcv bridge`** (zero-extra-dependency local OBS broadcast overlay, producer desk, live
+  digital table, and `BridgeEventV1` SSE server, [bridge.md](bridge.md)).
 - **4-corner quad detector contract (`13 + C` rows under `arm: "yolox"`):** optional `cls_hand`,
   `nms.polygon: true`, pure-NumPy/TS Polygon NMS and projective homography rectification
   (`cardvision/detect/quad.py`, `browser/src/detector/quad.ts`), `dinov2_224` preprocessing,

@@ -1,0 +1,926 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for ``tabletopcv bridge`` (art resolver, state machine, HTTP/SSE server, framing, and UIs)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from cardvision import cli
+from cardvision.bridge import (
+    BridgeConfig,
+    BridgeState,
+    art_origin,
+    clamp_fps,
+    create_bridge_server,
+    resolve_card_art,
+    validate_art_url,
+)
+from cardvision.bridge.art import _resolve_art_url
+from cardvision.bridge.state import parse_decklist_file, parse_decklist_lines, validate_exclude_rects
+from cardvision.bridge.ui import DESK_CSS, DESK_JS, OVERLAY_CSS, OVERLAY_JS, render_desk_html, render_overlay_html
+from cardvision.core.catalog import parse_catalog
+from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS
+from cardvision.infer.pipeline import Card as DetectedCard
+from cardvision.infer.pipeline import FrameResult
+from cardvision.recognize.recognizer import Candidate, Recognition
+from cardvision.serve.loader import GameSlot
+
+
+def _sharp_frame(width: int = 640, height: int = 360) -> np.ndarray:
+    """Deterministic textured RGB frame that satisfies BoardGraph sharpness and haze checks."""
+    rng = np.random.default_rng(7)
+    arr = rng.integers(30, 200, size=(height, width, 3), dtype=np.uint8)
+    # Paint a checkerboard inside the typical card zone for high Laplacian variance and contrast.
+    yy, xx = np.indices((height, width))
+    checker = ((xx // 8) + (yy // 8)) % 2
+    arr[40:300, 80:560] = np.where(checker[40:300, 80:560, None] == 0, 25, 205).astype(np.uint8)
+    return arr
+
+
+def _png_bytes(rgb: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _http_request(
+    base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(base_url + path, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read()
+        err_headers = {k.lower(): v for k, v in exc.headers.items()}
+        exc.close()
+        return exc.code, err_headers, err_body
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _raw_http(host: str, port: int, payload: bytes) -> tuple[int, dict[str, Any]]:
+    with socket.create_connection((host, port), timeout=5) as sock:
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            chunks.append(piece)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii")
+    code = int(status_line.split(" ", 2)[1])
+    return code, json.loads(body.decode("utf-8"))
+
+
+class _ScriptedPipeline:
+    """Pipeline double driven by a caller-supplied list of ``DetectedCard`` tuples per frame."""
+
+    def __init__(self, *, tau: float = 0.62, delta: float = 0.05) -> None:
+        self.tau = tau
+        self.delta = delta
+        self.next_cards: tuple[DetectedCard, ...] = ()
+        self.last_kwargs: dict[str, Any] = {}
+
+        class _Rule:
+            def __init__(inner_self) -> None:
+                inner_self.tau = tau
+                inner_self.delta = delta
+
+            def to_json(inner_self) -> dict[str, Any]:
+                return {"tau": tau, "delta": delta, "rotationRetry": True}
+
+        class _Rec:
+            rule = _Rule()
+
+        self.recognizer = _Rec()
+
+    def analyze(self, rgb: np.ndarray, **kwargs: Any) -> FrameResult:
+        self.last_kwargs = dict(kwargs)
+        h, w = rgb.shape[:2]
+        return FrameResult(
+            name="bridge-frame",
+            source="test",
+            t=0.0,
+            frame_width=w,
+            frame_height=h,
+            analysis_width=w,
+            analysis_height=h,
+            cards=self.next_cards,
+            ms=1.5,
+        )
+
+
+def _make_card(
+    index: int,
+    card_id: str,
+    name: str,
+    *,
+    box: tuple[float, float, float, float] = (80.0, 50.0, 140.0, 200.0),
+    quad: tuple[tuple[float, float], ...] | None = None,
+    sim: float = 0.91,
+    margin: float = 0.24,
+    look: int = 0,
+    accepted: bool = True,
+) -> DetectedCard:
+    x, y, w, h = box
+    q = quad or ((x, y), (x + w, y), (x + w, y + h), (x, y + h))
+    rec = Recognition(
+        name=name if accepted else None,
+        card_id=card_id if accepted else None,
+        top_id=card_id,
+        top_name=name,
+        similarity=sim,
+        margin=margin,
+        look=look,
+        retried=look != 0,
+        tau_passed=sim >= 0.62,
+        accepted=accepted,
+        top_k=(
+            Candidate(card_id=card_id, name=name, similarity=sim, margin=margin),
+            Candidate(card_id="C-999", name="Other Card", similarity=max(0.0, sim - margin), margin=0.0),
+        ),
+    )
+    return DetectedCard(
+        index=index,
+        box=box,
+        score=0.95,
+        cls=DETECTOR_FACE_CLASS,
+        recognition=rec,
+        quad=q,  # type: ignore[arg-type]
+    )
+
+
+def _make_hand(index: int, box: tuple[float, float, float, float]) -> DetectedCard:
+    x, y, w, h = box
+    return DetectedCard(
+        index=index,
+        box=box,
+        score=0.88,
+        cls=DETECTOR_HAND_CLASS,
+        label="hand",
+        quad=((x, y), (x + w, y), (x + w, y + h), (x, y + h)),
+    )
+
+
+def _make_slot(pipeline: _ScriptedPipeline) -> GameSlot:
+    catalog = parse_catalog(
+        {
+            "game": "demo",
+            "locale": "en",
+            "kinds": {"landscape": ["battlefield"]},
+            "cards": [
+                {
+                    "id": "C-001",
+                    "name": "Amber Kite",
+                    "kind": "unit",
+                    "art": None,
+                    "externalIds": {"scryfallId": "abc12345-6789", "tcgId": "42"},
+                },
+                {
+                    "id": "C-002",
+                    "name": "Cobalt Ridge",
+                    "kind": "battlefield",
+                    "art": None,
+                    "externalIds": {"scryfallId": "def98765-4321"},
+                },
+                {
+                    "id": "C-003",
+                    "name": "Noisy Spark",
+                    "kind": "spell",
+                    "art": None,
+                },
+            ],
+        },
+        source="demo.json",
+    )
+    return GameSlot(
+        game="demo",
+        display_name="Demo TCG",
+        source_kind="pack",
+        catalog=catalog,
+        pipeline=pipeline,  # type: ignore[arg-type]
+        lock=threading.Lock(),
+        detector_name="det.onnx",
+        recognizer_name="rec.onnx",
+    )
+
+
+def _template_art_cfg() -> dict[str, Any]:
+    return {
+        "mode": "template",
+        "urlTemplate": "https://cards.example.com/art/{ext.scryfallId:0:1}/{ext.scryfallId}.jpg",
+        "attribution": "Art by Example",
+        "attributionUrl": "https://example.com/credits",
+    }
+
+
+def _read_sse_event(sock_file: Any) -> tuple[str, int, dict[str, Any]]:
+    event_name = ""
+    event_id = 0
+    data_lines: list[str] = []
+    while True:
+        line = sock_file.readline()
+        if not line:
+            raise EOFError("SSE stream closed")
+        text = line.decode("utf-8").rstrip("\r\n")
+        if text.startswith(":"):
+            continue
+        if text == "":
+            if data_lines:
+                return event_name, event_id, json.loads("\n".join(data_lines))
+            continue
+        if text.startswith("event:"):
+            event_name = text[6:].strip()
+        elif text.startswith("id:"):
+            event_id = int(text[3:].strip())
+        elif text.startswith("data:"):
+            data_lines.append(text[5:].strip())
+
+
+def test_art_template_resolution_and_origin_safety() -> None:
+    cfg = _template_art_cfg()
+    assert art_origin(cfg) == "https://cards.example.com"
+    assert (
+        _resolve_art_url(cfg, "C-001", {"scryfallId": "abc12345"})
+        == "https://cards.example.com/art/a/abc12345.jpg"
+    )
+    assert resolve_card_art(cfg, "C-001", {"scryfallId": "abc12345"}) == (
+        "https://cards.example.com/art/a/abc12345.jpg",
+        "Art by Example",
+        "https://example.com/credits",
+    )
+
+    # Missing external ID or namesOnly pack returns None cleanly.
+    assert _resolve_art_url(cfg, "C-001", {}) is None
+    assert resolve_card_art({"mode": "namesOnly"}, "C-001", {"scryfallId": "abc"}) == (None, None, None)
+
+    # {cardId} token works when safe.
+    by_id = {"mode": "template", "urlTemplate": "https://cards.example.com/id/{cardId}.webp"}
+    assert _resolve_art_url(by_id, "OGN-001", None) == "https://cards.example.com/id/OGN-001.webp"
+
+    # Unsafe segments, traversal, origin changes, http, localhost, and .onnx are rejected.
+    assert _resolve_art_url(by_id, "../secret", None) is None
+    assert _resolve_art_url(by_id, "a/b", None) is None
+    assert _resolve_art_url(by_id, "a?x=1", None) is None
+    assert _resolve_art_url({"mode": "template", "urlTemplate": "http://cards.example.com/{cardId}.jpg"}, "A-1") is None
+    assert _resolve_art_url({"mode": "template", "urlTemplate": "https://localhost/{cardId}.jpg"}, "A-1") is None
+    assert _resolve_art_url({"mode": "template", "urlTemplate": "https://{cardId}.example.com/a.jpg"}, "evil") is None
+    assert _resolve_art_url({"mode": "template", "urlTemplate": "https://cards.example.com/{cardId}.onnx"}, "A-1") is None
+
+    # Slice bounds check.
+    assert _resolve_art_url(cfg, "C-001", {"scryfallId": ""}) is None
+    bad_slice = {"mode": "template", "urlTemplate": "https://cards.example.com/{ext.scryfallId:2:1}.jpg"}
+    assert _resolve_art_url(bad_slice, "C-001", {"scryfallId": "abcd"}) is None
+
+    # Explicit operator artUrl validation enforces matching origin.
+    assert validate_art_url("https://cards.example.com/art/a/x.jpg", "https://cards.example.com")
+    with pytest.raises(ValueError):
+        validate_art_url("https://evil.example.org/x.jpg", "https://cards.example.com")
+    with pytest.raises(ValueError):
+        validate_art_url("javascript:alert(1)", "https://cards.example.com")
+    with pytest.raises(ValueError):
+        validate_art_url("https://cards.example.com/x.jpg", None)
+
+
+def test_state_machine_lifecycle_held_tapped_debounce_and_controls(tmp_path: Path) -> None:
+    pipe = _ScriptedPipeline()
+    slot = _make_slot(pipe)
+    deck_file = tmp_path / "deck.txt"
+    deck_file.write_text("# comment\n3x Amber Kite\nC-002\n", encoding="utf-8")
+    deck_ids = parse_decklist_file(deck_file, slot.catalog)
+    assert deck_ids == ["C-001", "C-002"]
+    assert parse_decklist_lines(["  ", "# skip", "2 Cobalt Ridge"], slot.catalog) == ["C-002"]
+
+    state = BridgeState(
+        slot,
+        art_cfg=_template_art_cfg(),
+        config=BridgeConfig(fps=2.0, empty_remove_sec=1.5, auto_spotlight=False),
+        deck_prior=deck_ids,
+    )
+    sub_q = state.subscribe()
+    rgb = _sharp_frame()
+
+    # 1. Clean single frame locks C-001 immediately with artUrl and externalIds.
+    pipe.next_cards = (_make_card(0, "C-001", "Amber Kite"),)
+    snap = state.process_frame(rgb, t_sec=0.0, source="test")
+    assert pipe.last_kwargs["allowlist"] == ("C-001", "C-002")
+    assert pipe.last_kwargs["allowlist_mode"] == "boost"
+    assert len(snap.payload["cards"]) == 1
+    card = snap.payload["cards"][0]
+    assert card["cardId"] == "C-001"
+    assert card["held"] is False
+    assert card["tapped"] is False
+    assert card["artUrl"] == "https://cards.example.com/art/a/abc12345-6789.jpg"
+    assert card["externalIds"] == {"scryfallId": "abc12345-6789", "tcgId": "42"}
+
+    ev1 = sub_q.get_nowait()
+    ev2 = sub_q.get_nowait()
+    assert ev1 is not None and ev1.kind == "card.entered" and ev1.payload["cardId"] == "C-001"
+    assert ev2 is not None and ev2.kind == "table.snapshot"
+    assert ev1.seq < ev2.seq
+
+    # 2. Occluding hand keeps card retained as held=True.
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", accepted=False, sim=0.45, margin=0.02),
+        _make_hand(1, (70.0, 40.0, 160.0, 220.0)),
+    )
+    snap = state.process_frame(rgb, t_sec=0.5)
+    assert len(snap.payload["cards"]) == 1
+    assert snap.payload["cards"][0]["held"] is True
+    assert len(snap.payload["hands"]) == 1
+
+    # 3. Tapped portrait card reports rotated angleDeg and tapped=True.
+    #    Landscape battlefield card stays tapped=False when horizontal.
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(80.0, 80.0, 200.0, 140.0), look=1),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0), look=0),
+    )
+    snap = state.process_frame(rgb, t_sec=1.0)
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert by_id["C-001"]["tapped"] is True
+    assert abs(by_id["C-001"]["angleDeg"]) == 90.0
+    assert by_id["C-002"]["tapped"] is False
+
+    # 4. Noisy single-frame blip stays unconfirmed (debounced).
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(80.0, 80.0, 200.0, 140.0), look=1),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0), look=0),
+        _make_card(2, "C-003", "Noisy Spark", box=(240.0, 200.0, 90.0, 130.0), sim=0.58, margin=0.06, accepted=False),
+    )
+    snap = state.process_frame(rgb, t_sec=1.5)
+    assert "C-003" not in {c["cardId"] for c in snap.payload["cards"]}
+
+    # Two more consistent sightings lock C-003 via consensus.
+    state.process_frame(rgb, t_sec=2.0)
+    snap = state.process_frame(rgb, t_sec=2.5)
+    assert "C-003" in {c["cardId"] for c in snap.payload["cards"]}
+
+    # 5. Blink retention keeps cards as MISSING when pixels stay unchanged briefly;
+    #    a cleared table frame removes cards and emits card.left after empty_remove_sec.
+    cleared_rgb = np.full_like(rgb, 20)
+    pipe.next_cards = ()
+    snap_blink = state.process_frame(rgb, t_sec=3.0)
+    assert len(snap_blink.payload["cards"]) == 3
+    assert all(c["held"] is True for c in snap_blink.payload["cards"])
+    state.process_frame(cleared_rgb, t_sec=3.5)
+    state.process_frame(cleared_rgb, t_sec=5.0)
+    snap = state.process_frame(cleared_rgb, t_sec=7.0)
+    assert snap.payload["cards"] == []
+    drained: list[str] = []
+    while not sub_q.empty():
+        ev = sub_q.get_nowait()
+        if ev is not None:
+            drained.append(ev.kind)
+    assert "card.left" in drained
+
+    # 6. Spotlight with TTL, auto-spotlight, suppression, and excludeRects.
+    spot_snap = state.spotlight("C-001", ttl_sec=0.05)
+    assert spot_snap.payload["spotlight"]["cardId"] == "C-001"
+    assert spot_snap.payload["spotlight"]["artUrl"] == "https://cards.example.com/art/a/abc12345-6789.jpg"
+    time.sleep(0.08)
+    expired_events = state.check_expirations()
+    assert any(ev.kind == "card.spotlight" and ev.payload["spotlight"] is None for ev in expired_events)
+
+    state.suppress("C-001")
+    state.set_auto_spotlight(True, ttl_sec=6.0, cooldown_sec=0.0)
+    state.set_exclude_rects([(0.78, 0.0, 0.22, 0.28)])
+    pipe.next_cards = (_make_card(0, "C-001", "Amber Kite"),)
+    snap = state.process_frame(rgb, t_sec=8.0)
+    assert pipe.last_kwargs["exclude_rects"] == ((0.78, 0.0, 0.22, 0.28),)
+    assert snap.payload["spotlight"] is None  # suppressed card blocked from auto-spotlight
+
+    state.unsuppress("C-001")
+    pipe.next_cards = (_make_card(0, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0)),)
+    snap = state.process_frame(rgb, t_sec=8.5)
+    assert snap.payload["spotlight"] is not None
+    assert snap.payload["spotlight"]["cardId"] == "C-002"
+    assert snap.payload["spotlight"]["source"] == "auto"
+
+    cleared = state.clear_spotlight()
+    assert cleared.payload["spotlight"] is None
+    state.unsubscribe(sub_q)
+
+
+def test_slow_sse_subscriber_queue_stays_bounded() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(subscriber_queue_size=4))
+    slow_q = state.subscribe()
+    for i in range(20):
+        state.spotlight(f"C-{i:03d}", name=f"Card {i}")
+    assert slow_q.qsize() <= 4
+    state.unsubscribe(slow_q)
+
+
+def test_exclude_rects_validation_and_fps_clamping() -> None:
+    assert clamp_fps(0.01) == 0.25
+    assert clamp_fps(99.0) == 10.0
+    assert clamp_fps(3.5) == 3.5
+    with pytest.raises(ValueError):
+        clamp_fps(float("nan"))
+
+    assert validate_exclude_rects([[0.75, 0.0, 0.25, 0.25]]) == ((0.75, 0.0, 0.25, 0.25),)
+    for bad in ([[0.0, 0.0, 0.0, 0.2]], [[1.1, 0.0, 0.2, 0.2]], [[0.0, 0.0, 0.5]]):
+        with pytest.raises(ValueError):
+            validate_exclude_rects(bad)
+
+
+def test_http_server_endpoints_sse_framing_and_security() -> None:
+    pipe = _ScriptedPipeline()
+    pipe.next_cards = (_make_card(0, "C-001", "Amber Kite"),)
+    state = BridgeState(_make_slot(pipe), art_cfg=_template_art_cfg(), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, max_image_bytes=1_000_000, quiet=True)
+    host, port = server.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        # 1. Health and initial state
+        st, hdrs, body = _http_request(base_url, "/v1/health")
+        assert st == 200 and hdrs["x-content-type-options"] == "nosniff"
+        health = json.loads(body)
+        assert health["status"] == "ok" and health["game"] == "demo" and health["artOrigin"] == "https://cards.example.com"
+
+        st, _hdrs, body = _http_request(base_url, "/v1/state")
+        assert st == 200
+        init_ev = json.loads(body)
+        assert init_ev["schemaVersion"] == 1 and init_ev["kind"] == "table.snapshot"
+
+        # 2. Root redirects to /desk
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with pytest.raises(urllib.error.HTTPError) as redir:
+            opener.open(base_url + "/", timeout=5)
+        assert redir.value.code == 302 and redir.value.headers["Location"] == "/desk"
+        redir.value.close()
+
+        # 3. Connect SSE client and verify immediate snapshot + live frame + spotlight + disconnect cleanup
+        sse_sock = socket.create_connection((host, port), timeout=5)
+        sse_sock.sendall(f"GET /events HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode("ascii"))
+        sse_file = sse_sock.makefile("rb")
+        status_line = sse_file.readline().decode("ascii")
+        assert "200" in status_line
+        sse_headers: dict[str, str] = {}
+        while True:
+            hline = sse_file.readline().decode("ascii").strip()
+            if not hline:
+                break
+            k, _, v = hline.partition(":")
+            sse_headers[k.lower()] = v.strip()
+        assert "text/event-stream" in sse_headers["content-type"]
+
+        ev_name, ev_seq, ev_doc = _read_sse_event(sse_file)
+        assert ev_name == "table.snapshot" and ev_seq >= 1 and ev_doc["schemaVersion"] == 1
+        assert state.subscriber_count == 1
+
+        # Push raw PNG frame
+        png = _png_bytes(_sharp_frame())
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/frame?tSec=1.0",
+            method="POST",
+            body=png,
+            headers={"Content-Type": "image/png"},
+        )
+        assert st == 200
+        frame_snap = json.loads(body)
+        assert frame_snap["payload"]["frameCount"] == 1
+        assert frame_snap["payload"]["cards"][0]["cardId"] == "C-001"
+
+        sse_ev1, _, sse_doc1 = _read_sse_event(sse_file)
+        sse_ev2, _, _sse_doc2 = _read_sse_event(sse_file)
+        assert sse_ev1 == "card.entered" and sse_doc1["payload"]["cardId"] == "C-001"
+        assert sse_ev2 == "table.snapshot"
+
+        # Push JSON base64 frame
+        b64 = base64.b64encode(png).decode("ascii")
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/frame",
+            method="POST",
+            body=json.dumps({"imageBase64": b64, "tSec": 1.5}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and json.loads(body)["payload"]["frameCount"] == 2
+        assert _read_sse_event(sse_file)[0] == "table.snapshot"
+
+        # Operator spotlight + suppress + config + clear
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/operator/spotlight",
+            method="POST",
+            body=json.dumps({"cardId": "C-001", "ttlSec": 10}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and json.loads(body)["payload"]["spotlight"]["cardId"] == "C-001"
+        assert _read_sse_event(sse_file)[0] == "card.spotlight"
+        assert _read_sse_event(sse_file)[0] == "table.snapshot"
+
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/operator/suppress",
+            method="POST",
+            body=json.dumps({"cardId": "C-001", "suppressed": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and "C-001" in json.loads(body)["payload"]["suppressed"]
+
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/operator/config",
+            method="POST",
+            body=json.dumps({"autoSpotlight": True, "deckPrior": ["C-001"], "excludeRects": [[0.78, 0.0, 0.22, 0.28]]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200
+        cfg_payload = json.loads(body)["payload"]
+        assert cfg_payload["autoSpotlight"] is True and cfg_payload["deckPrior"] == ["C-001"]
+
+        st, _hdrs, body = _http_request(base_url, "/v1/operator/clear", method="POST", body=b"{}")
+        assert st == 200 and json.loads(body)["payload"]["spotlight"] is None
+
+        sse_file.close()
+        sse_sock.close()
+        # Trigger write or short wait so server unsubscribes on disconnect.
+        deadline = time.monotonic() + 2.0
+        while state.subscriber_count > 0 and time.monotonic() < deadline:
+            state.clear_spotlight()
+            time.sleep(0.05)
+        assert state.subscriber_count == 0
+
+        # 4. Cross-origin POST rejected with 403
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/operator/clear",
+            method="POST",
+            body=b"{}",
+            headers={"Origin": "https://evil.example.org"},
+        )
+        assert st == 403 and json.loads(body)["error"]["code"] == "CROSS_ORIGIN_FORBIDDEN"
+
+        # 5. Built-in /overlay, /desk, and static assets CSP checks
+        for route, expected_ancestors in (("/overlay", "'self'"), ("/desk", "'none'")):
+            st, hdrs, html_bytes = _http_request(base_url, route)
+            assert st == 200 and "text/html" in hdrs["content-type"]
+            csp = hdrs["content-security-policy"]
+            assert "script-src 'self'" in csp and "style-src 'self'" in csp
+            assert "'unsafe-inline'" not in csp
+            assert "img-src 'self' data: https://cards.example.com" in csp
+            assert f"frame-ancestors {expected_ancestors}" in csp
+            assert html_bytes
+
+        for asset_name in ("overlay.css", "overlay.js", "desk.css", "desk.js"):
+            st, _hdrs, data = _http_request(base_url, f"/assets/{asset_name}")
+            assert st == 200 and len(data) > 50
+
+        st, _hdrs, _ = _http_request(base_url, "/assets/missing.js")
+        assert st == 404
+
+        # 6. HTTP/1.1 framing rejection
+        code, doc = _raw_http(
+            host,
+            port,
+            b"POST /v1/frame HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        assert code == 501 and doc["error"]["code"] == "TRANSFER_ENCODING_NOT_SUPPORTED"
+
+        code, doc = _raw_http(
+            host,
+            port,
+            b"POST /v1/frame HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        assert code == 400 and doc["error"]["code"] == "INVALID_FRAMING"
+
+        code, doc = _raw_http(
+            host,
+            port,
+            b"POST /v1/frame HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        assert code == 400 and doc["error"]["code"] == "INVALID_CONTENT_LENGTH"
+
+        for bad_cl in (b"2, 2", b"1_0", b"+2"):
+            code, doc = _raw_http(
+                host,
+                port,
+                b"POST /v1/frame HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + bad_cl + b"\r\n\r\n{}",
+            )
+            assert code == 400 and doc["error"]["code"] == "INVALID_CONTENT_LENGTH"
+
+        # 7. Body size cap, invalid image, unsupported media type, wrong methods
+        code, doc = _raw_http(
+            host,
+            port,
+            b"POST /v1/frame HTTP/1.1\r\nHost: localhost\r\nContent-Type: image/png\r\nContent-Length: 1000001\r\n\r\n",
+        )
+        assert code == 413 and doc["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+        bmp_buf = io.BytesIO()
+        Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(bmp_buf, format="BMP")
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/frame",
+            method="POST",
+            body=bmp_buf.getvalue(),
+            headers={"Content-Type": "image/png"},
+        )
+        assert st == 400 and json.loads(body)["error"]["code"] == "INVALID_IMAGE"
+
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/frame",
+            method="POST",
+            body=b"hello",
+            headers={"Content-Type": "text/plain"},
+        )
+        assert st == 415 and json.loads(body)["error"]["code"] == "UNSUPPORTED_MEDIA_TYPE"
+
+        for bad_method_path in ("/v1/health", "/events", "/overlay", "/desk"):
+            st, _hdrs, _ = _http_request(base_url, bad_method_path, method="POST", body=b"{}")
+            assert st == 405
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ui_palette_security_and_copy_invariants() -> None:
+    overlay_html = render_overlay_html("Demo <TCG>")
+    desk_html = render_desk_html("Demo <TCG>")
+    assert "Demo &lt;TCG&gt;" in overlay_html
+    assert "Demo &lt;TCG&gt;" in desk_html
+
+    for js_src in (OVERLAY_JS, DESK_JS):
+        assert "innerHTML" not in js_src
+        assert "outerHTML" not in js_src
+        assert "document.write" not in js_src
+
+    all_ui_text = "\n".join([overlay_html, desk_html, OVERLAY_CSS, DESK_CSS, OVERLAY_JS, DESK_JS])
+    assert "\u2014" not in all_ui_text
+    for forbidden in ("green", "emerald", "lime", "teal", "#22c55e", "#10b981", "#4ade80", "#0f0", "#00ff00"):
+        assert re.search(forbidden, all_ui_text, flags=re.IGNORECASE) is None, forbidden
+
+    doc_path = Path(__file__).resolve().parents[1] / "docs" / "bridge.md"
+    assert "\u2014" not in doc_path.read_text(encoding="utf-8")
+
+
+def test_bridge_cli_validation(capsys) -> None:
+    assert cli.main(["bridge", "--release", "missing", "--port", "99999"]) == 1
+    assert "--port" in capsys.readouterr().err
+
+    assert cli.main(["bridge", "--release", "missing", "--fps", "nan"]) == 1
+    assert "--fps" in capsys.readouterr().err
+
+    assert cli.main(["bridge", "--release", "missing", "--allowlist-boost", "0.9"]) == 1
+    assert "--allowlist-boost" in capsys.readouterr().err
+
+    assert cli.main(["bridge", "--release", "missing", "--loop"]) == 1
+    assert "--loop" in capsys.readouterr().err
+
+    assert cli.main(["bridge", "--release", "missing", "--camera", "-1"]) == 1
+    assert "--camera" in capsys.readouterr().err
+
+
+def _raw_http_bytes(host: str, port: int, payload: bytes, *, timeout: float = 5.0) -> tuple[int, bytes]:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            chunks.append(piece)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii")
+    return int(status_line.split(" ", 2)[1]), body
+
+
+def test_dns_rebinding_host_and_origin_enforcement() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Allowed loopback hosts with matching port succeed.
+        for ok_host in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            code, _ = _raw_http_bytes(
+                host,
+                port,
+                f"GET /v1/health HTTP/1.1\r\nHost: {ok_host}\r\n\r\n".encode("ascii"),
+            )
+            assert code == 200, ok_host
+
+        # Foreign Host (DNS rebinding) rejected on GET, /desk, /events, and POST.
+        for bad_req in (
+            f"GET /v1/health HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\n\r\n",
+            f"GET /desk HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\n\r\n",
+            f"GET /events HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\n\r\n",
+            f"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+            f"POST /v1/operator/clear HTTP/1.1\r\nHost: evil-rebind.example:{port}\r\nContent-Length: 2\r\n\r\n{{}}",
+        ):
+            code, _ = _raw_http_bytes(host, port, bad_req.encode("ascii"))
+            assert code == 403, (bad_req, code)
+
+        # Duplicate Host or Origin headers are rejected.
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            f"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"),
+        )
+        assert code in (400, 403)
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            (
+                f"POST /v1/operator/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n"
+                "Content-Length: 2\r\n\r\n{}"
+            ).encode("ascii"),
+        )
+        assert code in (400, 403)
+
+        # Origin scheme mismatch (https vs plaintext http) rejected; exact http match allowed.
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            (
+                f"POST /v1/operator/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Origin: https://127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ).encode("ascii"),
+        )
+        assert code == 403
+        code, _ = _raw_http_bytes(
+            host,
+            port,
+            (
+                f"POST /v1/operator/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ).encode("ascii"),
+        )
+        assert code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_art_origin_rejects_tokens_in_authority_and_proto_names() -> None:
+    assert art_origin({"mode": "template", "urlTemplate": "https://{ext.host}/card/{cardId}.jpg"}) is None
+    assert art_origin({"mode": "template", "urlTemplate": "https://{cardId}.example.com/a.jpg"}) is None
+    assert art_origin({"mode": "template", "urlTemplate": "https://cards.example.com?id={cardId}"}) is None
+
+    by_id = {"mode": "template", "urlTemplate": "https://cards.example.com/id/{cardId}.jpg"}
+    for reserved in ("__proto__", "constructor", "prototype"):
+        assert _resolve_art_url(by_id, reserved, None) is None
+
+
+def test_concurrent_sse_seq_strictly_monotonic() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(subscriber_queue_size=64))
+    sub_q = state.subscribe()
+
+    # Deterministic hook: pause the first caller right after it releases state._lock
+    # so a second caller runs to completion before an out-of-lock publish executes.
+    real_lock = state._lock
+    t1_id = threading.get_ident()
+    first_paused = threading.Event()
+    t2_done = threading.Event()
+    triggered = False
+
+    class _SpyLock:
+        def __enter__(self) -> None:
+            real_lock.acquire()
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            nonlocal triggered
+            real_lock.release()
+            if not triggered and threading.get_ident() == t1_id:
+                triggered = True
+                first_paused.set()
+                t2_done.wait(timeout=0.3)
+
+    state._lock = _SpyLock()  # type: ignore[assignment]
+
+    def _caller2() -> None:
+        assert first_paused.wait(timeout=0.5)
+        state.clear_spotlight()
+        t2_done.set()
+
+    t2 = threading.Thread(target=_caller2)
+    t2.start()
+    state.spotlight("C-001", name="Amber Kite")
+    t2.join(timeout=1.0)
+
+    seqs: list[int] = []
+    while not sub_q.empty():
+        ev = sub_q.get_nowait()
+        if ev is not None:
+            seqs.append(ev.seq)
+    assert len(seqs) == 4
+    assert seqs == sorted(seqs), f"out-of-order SSE seqs: {seqs}"
+    state.unsubscribe(sub_q)
+
+    assert "lastSeq" in OVERLAY_JS
+    assert "lastSeq" in DESK_JS
+
+
+def test_sse_handler_exits_promptly_on_shutdown() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    sse_sock = socket.create_connection((host, port), timeout=3)
+    sse_sock.settimeout(1.5)
+    # Explicit HTTP/1.1 connection without Connection: close (matches EventSource keep-alive).
+    sse_sock.sendall(
+        f"GET /events HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: keep-alive\r\n\r\n".encode("ascii")
+    )
+    sf = sse_sock.makefile("rb")
+    try:
+        assert b"200" in sf.readline()
+        while sf.readline().strip():
+            pass
+        ev_name, _, _ = _read_sse_event(sf)
+        assert ev_name == "table.snapshot"
+        assert state.subscriber_count == 1
+
+        server.shutdown()
+        # After shutdown, server must close the SSE socket promptly so the handler thread exits.
+        eof = sf.read(1)
+        assert eof == b"", f"expected EOF after shutdown, got {eof!r}"
+        assert state.subscriber_count == 0
+    finally:
+        sf.close()
+        sse_sock.close()
+        server.server_close()
+
+
+def test_update_config_rejects_string_and_non_list_types_and_huge_tsec() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(ValueError):
+            parse_decklist_lines("Amber Kite")
+        with pytest.raises(ValueError):
+            parse_decklist_lines(b"Amber Kite")  # type: ignore[arg-type]
+
+        for bad_payload in (
+            {"deckPrior": "Amber Kite"},
+            {"deckPrior": 123},
+            {"excludeRects": "0,0,0.5,0.5"},
+            {"excludeRects": 123},
+        ):
+            st, _hdrs, body = _http_request(
+                base_url,
+                "/v1/operator/config",
+                method="POST",
+                body=json.dumps(bad_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            assert st == 400 and json.loads(body)["error"]["code"] == "INVALID_REQUEST", (bad_payload, st, body)
+
+        png = _png_bytes(_sharp_frame())
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/frame?tSec=1e308",
+            method="POST",
+            body=png,
+            headers={"Content-Type": "image/png"},
+        )
+        assert st == 400 and json.loads(body)["error"]["code"] == "INVALID_REQUEST"
+    finally:
+        server.shutdown()
+        server.server_close()

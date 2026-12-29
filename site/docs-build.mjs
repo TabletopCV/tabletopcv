@@ -33,6 +33,7 @@ export const DOCS_NAV = [
     items: [
       { slug: "pack-spec", title: "Game Pack v1 Spec" },
       { slug: "serve", title: "Local HTTP API" },
+      { slug: "bridge", title: "Broadcast Bridge" },
       { slug: "extension", title: "Browser Extension" },
       { slug: "extension-session", title: "Extension Session" },
       { slug: "stability", title: "SDK Stability" },
