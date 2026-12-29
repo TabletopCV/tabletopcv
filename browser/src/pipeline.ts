@@ -321,6 +321,7 @@ export class Pipeline {
   private readonly detector: FrameDetector;
   private readonly embedder: BatchEmbedder;
   private readonly recognizer: EmbeddingRecognizer;
+  private readonly identity: IdentityMap;
   private readonly names: ReadonlyMap<string, string>;
   private readonly classNames: readonly string[];
   private readonly faceClass: number;
@@ -376,9 +377,14 @@ export class Pipeline {
     this.tiltedRetry = options.tiltedRetry ?? null;
     this.discontinuityForwardSec = options.discontinuityForwardSec ?? DISCONTINUITY_FORWARD_SEC;
     this.cropDiff = new CropDiffCache<ScoredProposal>(options.cropDiffThreshold ?? DEFAULT_CROP_DIFF_THRESHOLD);
-    const identity = new IdentityMap(options.identityGroups ?? null, (id) => this.names.has(id), options.identityDisplay ?? "best-printing");
-    this.recognizer = new EmbeddingRecognizer(options.bank, options.accept ?? DEFAULT_ACCEPT, identity);
+    this.identity = new IdentityMap(options.identityGroups ?? null, (id) => this.names.has(id), options.identityDisplay ?? "best-printing");
+    this.recognizer = new EmbeddingRecognizer(options.bank, options.accept ?? DEFAULT_ACCEPT, this.identity);
     this.tracker = new Tracker((pooled) => this.recognizer.matchPooled(pooled).cardId);
+  }
+
+  /** Canonical identity key for a card id (maps alternate printings to their group representative). */
+  identityOf(cardId: string): string {
+    return this.identity.of(cardId);
   }
 
   /** Rows in the bank. */

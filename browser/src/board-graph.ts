@@ -1270,6 +1270,24 @@ export class BoardGraph {
     });
   }
 
+  /** Advance the internal continuity clock on static-skipped frames so long unchanged scenes
+   *  do not trigger a false forward-seek discontinuity on the next analyzed frame. */
+  advanceClock(tSec: number): void {
+    if (this.lastT !== null && tSec > this.lastT) {
+      this.lastT = tSec;
+    }
+  }
+
+  /** Build observations from a `FrameAnalysis` and advance the board graph by one causal frame. */
+  stepAnalysis(
+    tSec: number,
+    analysis: FrameAnalysis,
+    frame?: Frame | null,
+    identityOf?: (cardId: string) => string,
+  ): BoardStepResult {
+    return this.step(tSec, observationsFromAnalysis(analysis, identityOf), frame);
+  }
+
   /** Process one frame causally and return live track states. */
   step(
     tSec: number,

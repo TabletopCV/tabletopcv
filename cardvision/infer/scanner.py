@@ -9,12 +9,21 @@ into clean ``CardAppearance`` interval records.
 
 from __future__ import annotations
 
+import dataclasses
+import math
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from cardvision.infer.board_graph import (
+    BoardGraph,
+    BoardGraphConfig,
+    BoardStepResult,
+    TrackSnapshot,
+    observations_from_frame_result,
+)
 from cardvision.infer.pipeline import FrameResult, Pipeline
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
 
@@ -28,6 +37,44 @@ DEFAULT_CROP_DIFF_THRESHOLD = 4.0
 DEFAULT_CROP_MATCH_IOU = 0.75
 DISCONTINUITY_BACK_SEC = 0.25
 DISCONTINUITY_FORWARD_SEC = 5.0
+_SEEN_TRACK_STATES = frozenset({"VISIBLE", "OCCLUDED_BY", "MISSING", "MOVING"})
+
+
+def _pipeline_identity_map(pipeline: Pipeline) -> dict[str, str] | None:
+    rec = getattr(pipeline, "recognizer", None)
+    ids = getattr(rec, "ids", None)
+    keys = getattr(rec, "_identity_keys", None)
+    if ids is not None and keys is not None and len(ids) == len(keys):
+        return {str(cid): str(ikey) for cid, ikey in zip(ids, keys)}
+    return None
+
+
+def _normalize_box(box: tuple[float, float, float, float], fw: float, fh: float) -> NormalizedRect:
+    bx, by, bw, bh = box
+    return (
+        _clamp01(bx / fw),
+        _clamp01(by / fh),
+        _clamp01(bw / fw),
+        _clamp01(bh / fh),
+    )
+
+
+def _track_is_seen(snap: TrackSnapshot) -> bool:
+    if not snap.confirmed or snap.locked_card_id is None:
+        return False
+    if snap.state not in _SEEN_TRACK_STATES:
+        return False
+    if snap.state == "MISSING" and "PENDING_CLEAR" in snap.occlusion_reasons:
+        return False
+    return True
+
+
+def _track_rank(snap: TrackSnapshot) -> tuple[float, int, int]:
+    return (
+        float(snap.lock_confidence),
+        1 if snap.provenance == "observed" else 0,
+        1 if snap.state == "VISIBLE" else 0,
+    )
 
 
 def _clamp01(v: float) -> float:
@@ -164,6 +211,9 @@ class ScannerOptions:
     max_boxes_per_appearance: int = 16
     discontinuity_forward_sec: float = DISCONTINUITY_FORWARD_SEC
     on_event: Callable[[AppearanceEvent], None] | None = None
+    use_board_graph: bool = False
+    board_graph_config: BoardGraphConfig | None = None
+    board_graph: BoardGraph | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +223,7 @@ class ScanStep:
     events: tuple[AppearanceEvent, ...]
     active: tuple[CardAppearance, ...]
     suggestions: tuple[CardAppearance, ...]
+    board_step: BoardStepResult | None = None
 
 
 def _append_bounded_box(boxes: list[AppearanceBox], entry: AppearanceBox, limit: int) -> None:
@@ -206,6 +257,23 @@ class CardAppearanceScanner:
         self._max_boxes = max(3, int(opts.max_boxes_per_appearance))
         self._discontinuity_forward_sec = float(opts.discontinuity_forward_sec)
         self._on_event = opts.on_event
+        self._use_board_graph = bool(opts.use_board_graph or opts.board_graph is not None)
+        self._board_identity_map = _pipeline_identity_map(pipeline) if self._use_board_graph else None
+        self._board_graph: BoardGraph | None = None
+        self._board_has_unlocked = False
+        if opts.board_graph is not None:
+            self._board_graph = opts.board_graph
+            if self._allowlist is not None:
+                self._sync_board_decklist_prior()
+        elif opts.use_board_graph:
+            base_cfg = opts.board_graph_config if opts.board_graph_config is not None else BoardGraphConfig()
+            # Scanner owns discontinuity detection (including backward seek -0.25s) and resets
+            # BoardGraph explicitly, so disable BoardGraph's internal forward-jump trigger to
+            # avoid false resets after long static-skipped spans.
+            cfg = dataclasses.replace(base_cfg, discontinuity_forward_sec=math.inf)
+            self._board_graph = BoardGraph(cfg)
+            if self._allowlist is not None:
+                self._sync_board_decklist_prior()
 
         self._last_sig: np.ndarray | None = None
         self._last_shape: tuple[int, int] | None = None
@@ -216,6 +284,20 @@ class CardAppearanceScanner:
         self._pending: dict[str, list[tuple[float, str | None, float, NormalizedRect]]] = {}
         self._suppressed_until: dict[str, float] = {}
         self._all: list[CardAppearance] = []
+
+    def _sync_board_decklist_prior(self) -> None:
+        if self._board_graph is None:
+            return
+        if self._allowlist is not None and self._allowlist_mode == "boost" and self._expand_identity_groups:
+            ident_map = self._board_identity_map
+            mapped = (
+                frozenset(ident_map.get(cid, cid) for cid in self._allowlist)
+                if ident_map
+                else frozenset(self._allowlist)
+            )
+            self._board_graph.set_decklist_prior(mapped, boost=self._allowlist_boost)
+        else:
+            self._board_graph.set_decklist_prior(None)
 
     def set_allowlist(
         self,
@@ -232,6 +314,7 @@ class CardAppearanceScanner:
             self._allowlist_mode = allowlist_mode
         if allowlist_boost is not None:
             self._allowlist_boost = allowlist_boost
+        self._sync_board_decklist_prior()
         self._config_dirty = True
 
     def set_exclude_rects(self, rects: Sequence[NormalizedRect]) -> None:
@@ -294,17 +377,25 @@ class CardAppearanceScanner:
         self._last_t = None
         self._has_analyzed = False
         self._config_dirty = False
+        self._board_has_unlocked = False
+        if self._board_graph is not None:
+            self._board_graph.reset()
 
     def push(self, rgb: np.ndarray, t_sec: float, *, name: str = "", source: str = "") -> ScanStep:
         events: list[AppearanceEvent] = []
+        discontinuity = False
         if self._last_t is not None:
             delta = t_sec - self._last_t
             if delta < -DISCONTINUITY_BACK_SEC or delta > self._discontinuity_forward_sec:
+                discontinuity = True
                 self._close_all_active(events)
                 self._pending.clear()
                 self._last_sig = None
                 self._last_shape = None
                 self._has_analyzed = False
+                self._board_has_unlocked = False
+                if self._board_graph is not None:
+                    self._board_graph.reset()
         self._last_t = t_sec
 
         has_pending = bool(self._pending)
@@ -319,30 +410,46 @@ class CardAppearanceScanner:
                 and self._last_shape == shape
                 and not has_pending
                 and not has_missed_active
+                and not self._board_has_unlocked
             ):
                 mad = max_tile_mad(self._last_sig, sig, _excluded_tile_mask(self._exclude_rects))
                 if mad < self._tile_mad_threshold:
                     for cid, (app, _, _) in list(self._active.items()):
                         app.t_last_sec = t_sec
                         self._active[cid] = (app, t_sec, True)
+                    if self._board_graph is not None and self._board_graph._last_t is not None and t_sec > self._board_graph._last_t:
+                        self._board_graph._last_t = t_sec
                     return ScanStep(
                         result=None,
                         static_skipped=True,
                         events=tuple(events),
                         active=self.active(),
                         suggestions=self.suggestions(now_sec=t_sec),
+                        board_step=None,
                     )
 
+        delegate_boost_to_board = (
+            self._board_graph is not None
+            and self._allowlist is not None
+            and self._allowlist_mode == "boost"
+            and self._expand_identity_groups
+        )
+        eff_allowlist = None if delegate_boost_to_board else self._allowlist
+        eff_top_k = (
+            max(self._top_k or 0, self._board_graph.config.pool_top_k)
+            if self._board_graph is not None
+            else self._top_k
+        )
         result = self.pipeline.analyze(
             rgb,
             name=name,
             source=source,
             t=t_sec,
-            allowlist=self._allowlist,
+            allowlist=eff_allowlist,
             expand_identity_groups=self._expand_identity_groups,
             allowlist_mode=self._allowlist_mode,
             allowlist_boost=self._allowlist_boost,
-            top_k=self._top_k,
+            top_k=eff_top_k,
             exclude_rects=self._exclude_rects or None,
             exclude_overlap=self._exclude_overlap,
         )
@@ -353,22 +460,37 @@ class CardAppearanceScanner:
         self._config_dirty = False
 
         fw, fh = float(result.frame_width), float(result.frame_height)
+        board_step: BoardStepResult | None = None
         seen: dict[str, tuple[str | None, float, NormalizedRect]] = {}
-        for card in result.faces:
-            rec = card.recognition
-            if rec is None or not rec.accepted or rec.card_id is None:
-                continue
-            prev = seen.get(rec.card_id)
-            if prev is not None and prev[1] >= rec.similarity:
-                continue
-            bx, by, bw, bh = card.box
-            nbox: NormalizedRect = (
-                _clamp01(bx / fw),
-                _clamp01(by / fh),
-                _clamp01(bw / fw),
-                _clamp01(bh / fh),
+        if self._board_graph is not None:
+            obs = observations_from_frame_result(result, identities=self._board_identity_map)
+            board_step = self._board_graph.step(t_sec, obs, frame_rgb=rgb)
+            if discontinuity and not board_step.discontinuity:
+                board_step = dataclasses.replace(board_step, discontinuity=True)
+            self._board_has_unlocked = any(
+                snap.cls == 0 and snap.locked_identity is None for snap in board_step.tracks
             )
-            seen[rec.card_id] = (rec.name, rec.similarity, nbox)
+            best_rank: dict[str, tuple[float, int, int]] = {}
+            for snap in board_step.tracks:
+                if not _track_is_seen(snap):
+                    continue
+                card_id = snap.locked_card_id
+                assert card_id is not None
+                rank = _track_rank(snap)
+                prev_rank = best_rank.get(card_id)
+                if prev_rank is not None and prev_rank >= rank:
+                    continue
+                best_rank[card_id] = rank
+                seen[card_id] = (snap.locked_name, float(snap.lock_confidence), _normalize_box(snap.box, fw, fh))
+        else:
+            for card in result.faces:
+                rec = card.recognition
+                if rec is None or not rec.accepted or rec.card_id is None:
+                    continue
+                prev = seen.get(rec.card_id)
+                if prev is not None and prev[1] >= rec.similarity:
+                    continue
+                seen[rec.card_id] = (rec.name, rec.similarity, _normalize_box(card.box, fw, fh))
 
         for card_id, (cname, score, nbox) in seen.items():
             if card_id in self._active:
@@ -434,6 +556,7 @@ class CardAppearanceScanner:
             events=tuple(events),
             active=self.active(),
             suggestions=self.suggestions(now_sec=t_sec),
+            board_step=board_step,
         )
 
     def _close_all_active(self, events: list[AppearanceEvent]) -> None:

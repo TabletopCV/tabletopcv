@@ -255,6 +255,20 @@ def _parse_float(
     return val
 
 
+def _parse_bool(raw: Any, name: str, *, default: bool = False, allow_string: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if allow_string and isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm == "true":
+            return True
+        if norm == "false":
+            return False
+    raise _ApiError(400, "INVALID_REQUEST", f"{name} must be a boolean")
+
+
 def _parse_int(raw: Any, name: str, *, default: int, min_val: int, max_val: int | None = None) -> int:
     if raw is None:
         return default
@@ -591,10 +605,14 @@ class ServeApp:
                 min_val=0.0,
                 max_val=MAX_ALLOWLIST_BOOST,
             )
+            if "boardGraph" in doc:
+                board_graph = _parse_bool(doc["boardGraph"], "boardGraph", default=False, allow_string=False)
+            else:
+                board_graph = _parse_bool(query.get("boardGraph"), "boardGraph", default=False, allow_string=True)
             confirm_frames = _parse_int(
                 doc.get("confirmFrames", query.get("confirmFrames")),
                 "confirmFrames",
-                default=2,
+                default=1 if board_graph else 2,
                 min_val=1,
             )
             confirm_window = _parse_float(
@@ -626,7 +644,13 @@ class ServeApp:
                 min_val=0.0,
                 max_val=MAX_ALLOWLIST_BOOST,
             )
-            confirm_frames = _parse_int(query.get("confirmFrames"), "confirmFrames", default=2, min_val=1)
+            board_graph = _parse_bool(query.get("boardGraph"), "boardGraph", default=False, allow_string=True)
+            confirm_frames = _parse_int(
+                query.get("confirmFrames"),
+                "confirmFrames",
+                default=1 if board_graph else 2,
+                min_val=1,
+            )
             confirm_window = _parse_float(query.get("confirmWindowSec"), "confirmWindowSec", default=3.0, min_val=0.0)
             disappear_after = _parse_float(
                 query.get("disappearAfterSec"),
@@ -651,6 +675,7 @@ class ServeApp:
                 confirm_frames=confirm_frames,
                 confirm_window_sec=confirm_window,
                 disappear_after_sec=disappear_after,
+                use_board_graph=board_graph,
             ),
         )
 

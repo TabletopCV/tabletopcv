@@ -164,6 +164,16 @@ def build_openapi_spec(version: str, games: Sequence[str] = ()) -> dict[str, Any
                             "required": False,
                             "schema": {"type": "number", "minimum": 0, "default": 4.0},
                         },
+                        {
+                            "name": "boardGraph",
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "boolean", "default": False},
+                            "description": (
+                                "Enable BoardGraph multi-frame consensus pooling, occlusion carry, and "
+                                "ambiguity-gated deck priors (defaults confirmFrames to 1 when omitted)."
+                            ),
+                        },
                     ],
                     "requestBody": {
                         "required": True,
@@ -365,6 +375,14 @@ def build_openapi_spec(version: str, games: Sequence[str] = ()) -> dict[str, Any
                         "confirmFrames": {"type": "integer", "minimum": 1, "default": 2},
                         "confirmWindowSec": {"type": "number", "minimum": 0, "default": 3.0},
                         "disappearAfterSec": {"type": "number", "minimum": 0, "default": 4.0},
+                        "boardGraph": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "Enable BoardGraph multi-frame consensus pooling, occlusion carry, and "
+                                "ambiguity-gated deck priors (defaults confirmFrames to 1 when omitted)."
+                            ),
+                        },
                     },
                 },
                 "CardAppearance": {
