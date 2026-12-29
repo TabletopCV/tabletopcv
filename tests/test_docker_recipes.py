@@ -397,9 +397,6 @@ def test_recognize_frame_rejects_dot_segment_ids_and_strips_control_chars():
             "note\x1bkey": "ok\x07val\nline2",
         },
     )
-    assert not any("scryfall.com" in item for item in links)
-    assert not any("tcgdex" in item for item in links)
-    assert not any("lorcast.com" in item for item in links)
     assert links == ["notekey=okvalline2"]
     assert mod.format_external_links("C-999", {"scryfallId": ".."}) == ["C-999"]
 
