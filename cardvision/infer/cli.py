@@ -100,8 +100,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="emit debounced card-appearance records (CardAppearanceScanner) instead of per-frame JSON")
     parser.add_argument("--exclude-rect", action="append", default=None, metavar="X,Y,W,H",
                         help="normalized [0..1] overlay/facecam rectangle to ignore before recognition (repeatable)")
-    parser.add_argument("--confirm-frames", type=int, default=2, metavar="N",
-                        help="with --scan, sightings required within --confirm-window to confirm a card (default 2)")
+    parser.add_argument("--confirm-frames", type=int, default=None, metavar="N",
+                        help="with --scan, sightings required within --confirm-window to confirm a card "
+                             "(default 2, or 1 with --board-graph)")
     parser.add_argument("--confirm-window", type=float, default=3.0, metavar="SECONDS",
                         help="with --scan, time window for --confirm-frames (default 3.0)")
     parser.add_argument("--disappear-after", type=float, default=4.0, metavar="SECONDS",
@@ -189,6 +190,41 @@ def _parse_exclude_rects(raw: list[str] | None) -> list[tuple[float, float, floa
     return rects
 
 
+def _build_board_graph_config(args: argparse.Namespace, ident_map: dict[str, str], expand_ids: bool):
+    from cardvision.infer.board_graph import BoardGraphConfig, ZonePrior
+
+    deck_ids: frozenset[str] | None = None
+    if args.board_decklist:
+        raw_deck = _load_allowlist(args.board_decklist)
+        deck_ids = frozenset(ident_map.get(c, c) if expand_ids else c for c in raw_deck)
+    zone_priors: list[ZonePrior] = []
+    if args.board_zone_priors:
+        zp_path = Path(args.board_zone_priors)
+        if not zp_path.is_file():
+            raise FileNotFoundError(f"{zp_path}: no such zone priors file")
+        raw_zones = json.loads(zp_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_zones, list):
+            raise ValueError(f"{zp_path}: zone priors must be a JSON array")
+        for item in raw_zones:
+            raw_cards = item.get("cards") or item.get("identities") or []
+            z_ids = frozenset(ident_map.get(c, c) if expand_ids else c for c in raw_cards)
+            zone_priors.append(
+                ZonePrior(
+                    name=str(item.get("name", "zone")),
+                    rect=tuple(float(v) for v in item["rect"]),  # type: ignore[arg-type]
+                    identities=z_ids,
+                    boost=float(item.get("boost", 0.05)),
+                    offlist_penalty=float(item.get("offlistPenalty", 0.0)),
+                )
+            )
+    return BoardGraphConfig(
+        record_history=bool(args.bidirectional),
+        decklist_identities=deck_ids,
+        decklist_boost=float(args.board_decklist_boost),
+        zone_priors=tuple(zone_priors),
+    )
+
+
 def _run(args: argparse.Namespace) -> int:
     from cardvision.core.catalog import IDENTITY_NAME
     from cardvision.core.constants import DETECTOR_BACK_CLASS
@@ -210,10 +246,15 @@ def _run(args: argparse.Namespace) -> int:
         raise ValueError("--inspect-out cannot be combined with --scan")
     if args.bidirectional and not args.board_graph:
         raise ValueError("--bidirectional requires --board-graph")
+    if args.bidirectional and args.scan:
+        raise ValueError("--bidirectional cannot be combined with --scan")
     if (args.board_decklist or args.board_zone_priors) and not args.board_graph:
         raise ValueError("--board-decklist and --board-zone-priors require --board-graph")
-    if args.board_graph and args.scan:
-        raise ValueError("--board-graph cannot be combined with --scan")
+    if args.board_decklist and args.allowlist and args.allowlist_mode == "boost":
+        raise ValueError(
+            "--board-decklist cannot be combined with --allowlist --allowlist-mode boost "
+            "(conflicting boost priors)"
+        )
     if not args.release:
         for label, value in (("detector", args.detector), ("recognizer", args.recognizer),
                              ("bank", args.bank), ("catalog", args.catalog), ("accept rule", args.accept)):
@@ -258,6 +299,8 @@ def _run(args: argparse.Namespace) -> int:
     if args.scan:
         from cardvision.infer.scanner import CardAppearanceScanner, ScannerOptions
 
+        confirm_frames = args.confirm_frames if args.confirm_frames is not None else (1 if args.board_graph else 2)
+        board_cfg = _build_board_graph_config(args, catalog.identities(), expand_ids) if args.board_graph else None
         scanner = CardAppearanceScanner(
             pipeline,
             ScannerOptions(
@@ -267,9 +310,11 @@ def _run(args: argparse.Namespace) -> int:
                 allowlist_boost=args.allowlist_boost,
                 top_k=top_k,
                 exclude_rects=tuple(exclude_rects),
-                confirm_frames=args.confirm_frames,
+                confirm_frames=confirm_frames,
                 confirm_window_sec=args.confirm_window,
                 disappear_after_sec=args.disappear_after,
+                use_board_graph=bool(args.board_graph),
+                board_graph_config=board_cfg,
             ),
         )
         scanned_frames = 0
@@ -308,41 +353,9 @@ def _run(args: argparse.Namespace) -> int:
     board_graph = None
     buffered_records: list[tuple[int, float, bool, dict]] = []
     if args.board_graph:
-        from cardvision.infer.board_graph import BoardGraph, BoardGraphConfig, ZonePrior, observations_from_frame_result
+        from cardvision.infer.board_graph import BoardGraph, observations_from_frame_result
 
-        ident_map = catalog.identities()
-        deck_ids: frozenset[str] | None = None
-        if args.board_decklist:
-            raw_deck = _load_allowlist(args.board_decklist)
-            deck_ids = frozenset(ident_map.get(c, c) if expand_ids else c for c in raw_deck)
-        zone_priors: list[ZonePrior] = []
-        if args.board_zone_priors:
-            zp_path = Path(args.board_zone_priors)
-            if not zp_path.is_file():
-                raise FileNotFoundError(f"{zp_path}: no such zone priors file")
-            raw_zones = json.loads(zp_path.read_text(encoding="utf-8"))
-            if not isinstance(raw_zones, list):
-                raise ValueError(f"{zp_path}: zone priors must be a JSON array")
-            for item in raw_zones:
-                raw_cards = item.get("cards") or item.get("identities") or []
-                z_ids = frozenset(ident_map.get(c, c) if expand_ids else c for c in raw_cards)
-                zone_priors.append(
-                    ZonePrior(
-                        name=str(item.get("name", "zone")),
-                        rect=tuple(float(v) for v in item["rect"]),  # type: ignore[arg-type]
-                        identities=z_ids,
-                        boost=float(item.get("boost", 0.05)),
-                        offlist_penalty=float(item.get("offlistPenalty", 0.0)),
-                    )
-                )
-        board_graph = BoardGraph(
-            BoardGraphConfig(
-                record_history=bool(args.bidirectional),
-                decklist_identities=deck_ids,
-                decklist_boost=float(args.board_decklist_boost),
-                zone_priors=tuple(zone_priors),
-            )
-        )
+        board_graph = BoardGraph(_build_board_graph_config(args, catalog.identities(), expand_ids))
     try:
         for frame in read_frames(args.inputs, args.every, args.frame_format):
             result = pipeline.analyze_frame(

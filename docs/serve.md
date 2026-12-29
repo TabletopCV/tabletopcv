@@ -74,10 +74,12 @@ curl -sS -X POST "http://127.0.0.1:8787/v1/recognize?game=riftbound&topK=3" \
 ### curl (video timeline)
 
 ```sh
-curl -sS -X POST "http://127.0.0.1:8787/v1/timeline?game=riftbound&every=1.0" \
+curl -sS -X POST "http://127.0.0.1:8787/v1/timeline?game=riftbound&every=1.0&boardGraph=true" \
   -H "Content-Type: video/mp4" \
   --data-binary @clip.mp4
 ```
+
+Pass `boardGraph=true` as a query parameter on raw video uploads, or `"boardGraph": true` in JSON requests, to enable `BoardGraph` multi-frame consensus pooling, glare and sharpness gating, hand-occlusion carry, and ambiguity-gated deck priors (default `false`). When `boardGraph` is enabled and `confirmFrames` is omitted, `confirmFrames` defaults to `1`; an explicit `confirmFrames` value is always honored. Non-boolean values return HTTP `400`.
 
 ### Python (JSON with optional deck prior)
 

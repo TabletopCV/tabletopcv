@@ -6,9 +6,10 @@
 // `CropDiffCache` (via `Pipeline.analyze(..., { reuseCropDiff: true })`) so static scenes do
 // zero detector/recognizer work and unchanged cards on active scenes are not re-embedded.
 
+import type { BoardGraph, BoardStepResult, TrackSnapshot } from "./board-graph.js";
 import type { Frame } from "./detector/detector.js";
 import { DISCONTINUITY_FORWARD_SEC, type FrameAnalysis, isDiscontinuity, type Pipeline } from "./pipeline.js";
-import type { AllowlistOptions } from "./recognizer.js";
+import { type AllowlistOptions, DEFAULT_ALLOWLIST_BOOST } from "./recognizer.js";
 import { DEFAULT_TILE_MAD_THRESHOLD, TileMadGate } from "./tile-mad.js";
 
 /** Normalized `[0..1]` rectangle on the video frame. */
@@ -67,7 +68,7 @@ export interface ScannerOptions extends AllowlistOptions {
   cooldownSec?: number;
   /** 8x6 Tile-Max MAD threshold (0..255). Set `<= 0` to disable static-frame skipping. Default `3.0`. */
   tileMadThreshold?: number;
-  /** True reuses `Pipeline`'s 16x16 crop-diff cache across non-static frames. Default `true`. */
+  /** True reuses `Pipeline`'s 16x16 crop-diff cache across non-static frames. Default `true` (or `false` when `boardGraph` is supplied). */
   reuseCropDiff?: boolean;
   /** Maximum box samples stored per appearance interval (bounds memory on long streams). Default `16`. */
   maxBoxesPerAppearance?: number;
@@ -75,6 +76,8 @@ export interface ScannerOptions extends AllowlistOptions {
   discontinuityForwardSec?: number;
   /** Optional listener invoked synchronously for every `appear` / `update` / `disappear` event. */
   onEvent?: (event: AppearanceEvent) => void;
+  /** Optional injected Layer-2 `BoardGraph` (from `@tabletopcv/core/experimental`) for consensus pooling and occlusion carry. */
+  boardGraph?: BoardGraph;
 }
 
 export interface ScanStepResult {
@@ -83,6 +86,7 @@ export interface ScanStepResult {
   events: readonly AppearanceEvent[];
   active: readonly CardAppearance[];
   suggestions: readonly CardAppearance[];
+  boardStep?: BoardStepResult | null;
 }
 
 interface PendingSighting {
@@ -99,6 +103,24 @@ interface ActiveRecord {
 }
 
 const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+const SEEN_TRACK_STATES = new Set<string>(["VISIBLE", "OCCLUDED_BY", "MISSING", "MOVING"]);
+
+function trackIsSeen(snap: TrackSnapshot): boolean {
+  if (!snap.confirmed || snap.lockedCardId === null) return false;
+  if (!SEEN_TRACK_STATES.has(snap.state)) return false;
+  if (snap.state === "MISSING" && snap.occlusionReasons.includes("PENDING_CLEAR")) return false;
+  return true;
+}
+
+function compareTrackRank(
+  a: { confidence: number; observed: number; visible: number },
+  b: { confidence: number; observed: number; visible: number },
+): number {
+  if (a.confidence !== b.confidence) return a.confidence - b.confidence;
+  if (a.observed !== b.observed) return a.observed - b.observed;
+  return a.visible - b.visible;
+}
 
 function normalizeBox(raw: readonly [number, number, number, number], width: number, height: number): NormalizedRect {
   const [x, y, w, h] = raw;
@@ -157,6 +179,10 @@ export class CardAppearanceScanner {
   private readonly onEvent?: (event: AppearanceEvent) => void;
 
   private readonly tileGate: TileMadGate | null;
+  private readonly boardGraph: BoardGraph | null;
+  private scannerOwnsBoardPrior = false;
+  private savedBoardPrior: { readonly identities: ReadonlySet<string>; readonly boost: number; readonly offlistPenalty: number } | null = null;
+  private boardHasUnlocked = false;
   private readonly activeMap = new Map<string, ActiveRecord>();
   private readonly pendingMap = new Map<string, PendingSighting[]>();
   private readonly suppressedUntil = new Map<string, number>();
@@ -183,11 +209,55 @@ export class CardAppearanceScanner {
     this.disappearAfterSec = Math.max(0, options.disappearAfterSec ?? 4.0);
     this.cooldownSec = Math.max(0, options.cooldownSec ?? 0);
     this.tileMadThreshold = options.tileMadThreshold ?? DEFAULT_TILE_MAD_THRESHOLD;
-    this.reuseCropDiff = options.reuseCropDiff !== false;
+    this.boardGraph = options.boardGraph ?? null;
+    this.reuseCropDiff = options.reuseCropDiff ?? this.boardGraph === null;
     this.maxBoxesPerAppearance = Math.max(3, Math.floor(options.maxBoxesPerAppearance ?? 16));
     this.discontinuityForwardSec = options.discontinuityForwardSec ?? DISCONTINUITY_FORWARD_SEC;
     if (options.onEvent) this.onEvent = options.onEvent;
     this.tileGate = this.tileMadThreshold > 0 ? new TileMadGate(this.tileMadThreshold) : null;
+    if (this.boardGraph !== null && this.delegatesBoostToBoard(this.allowlistOpts)) {
+      this.syncBoardDecklistPrior(this.allowlistOpts);
+    }
+  }
+
+  private delegatesBoostToBoard(opts: AllowlistOptions): boolean {
+    return (
+      this.boardGraph !== null &&
+      opts.allowlist !== undefined &&
+      (opts.allowlistMode ?? "filter") === "boost" &&
+      opts.expandIdentityGroups !== false
+    );
+  }
+
+  private mapPriorIdentities(allowlist: ReadonlySet<string> | readonly string[]): Set<string> {
+    const mapped = new Set<string>();
+    for (const cid of allowlist) mapped.add(this.pipeline.identityOf(cid));
+    return mapped;
+  }
+
+  private syncBoardDecklistPrior(opts: AllowlistOptions): void {
+    if (this.boardGraph === null) return;
+    if (this.delegatesBoostToBoard(opts)) {
+      if (!this.scannerOwnsBoardPrior) {
+        this.savedBoardPrior = this.boardGraph.decklistPrior();
+        this.scannerOwnsBoardPrior = true;
+      }
+      this.boardGraph.setDecklistPrior(this.mapPriorIdentities(opts.allowlist!), {
+        boost: opts.allowlistBoost ?? DEFAULT_ALLOWLIST_BOOST,
+        offlistPenalty: 0,
+      });
+    } else if (this.scannerOwnsBoardPrior) {
+      if (this.savedBoardPrior !== null) {
+        this.boardGraph.setDecklistPrior(this.savedBoardPrior.identities, {
+          boost: this.savedBoardPrior.boost,
+          offlistPenalty: this.savedBoardPrior.offlistPenalty,
+        });
+      } else {
+        this.boardGraph.setDecklistPrior(null);
+      }
+      this.savedBoardPrior = null;
+      this.scannerOwnsBoardPrior = false;
+    }
   }
 
   /** Replace the active allowlist / prior options (marks the next frame dirty so static skip will re-evaluate). */
@@ -198,6 +268,7 @@ export class CardAppearanceScanner {
       ...(opts.allowlistMode !== undefined ? { allowlistMode: opts.allowlistMode } : {}),
       ...(opts.allowlistBoost !== undefined ? { allowlistBoost: opts.allowlistBoost } : {}),
     };
+    this.syncBoardDecklistPrior(this.allowlistOpts);
     this.configDirty = true;
   }
 
@@ -275,6 +346,8 @@ export class CardAppearanceScanner {
     this.lastTSec = null;
     this.hasAnalyzed = false;
     this.configDirty = false;
+    this.boardHasUnlocked = false;
+    this.boardGraph?.reset();
     this.tileGate?.reset();
     this.pipeline.reset();
   }
@@ -286,6 +359,8 @@ export class CardAppearanceScanner {
     if (discontinuity) {
       this.closeAllActive(events);
       this.pendingMap.clear();
+      this.boardHasUnlocked = false;
+      this.boardGraph?.reset();
       this.tileGate?.reset();
       this.hasAnalyzed = false;
     }
@@ -304,19 +379,21 @@ export class CardAppearanceScanner {
     if (this.tileGate !== null && !this.configDirty && !hasOverride) {
       const checked = this.tileGate.check(frame, this.excludeRects);
       checkedSig = checked.signature;
-      if (checked.staticFrame && this.hasAnalyzed && !hasPendingVerification && !hasMissedActive) {
-        // Static scene with no pending sightings or recently missed active cards:
+      if (checked.staticFrame && this.hasAnalyzed && !hasPendingVerification && !hasMissedActive && !this.boardHasUnlocked) {
+        // Static scene with no pending sightings, unlocked board tracks, or recently missed active cards:
         // skip detector & recognizer while keeping verified active cards alive.
         for (const rec of this.activeMap.values()) {
           rec.appearance.tLastSec = tSec;
           rec.lastSeenNonStaticSec = tSec;
         }
+        this.boardGraph?.advanceClock(tSec);
         return {
           analysis: null,
           staticSkipped: true,
           events,
           active: this.active(),
           suggestions: this.suggestions(undefined, tSec),
+          boardStep: null,
         };
       }
     }
@@ -325,14 +402,28 @@ export class CardAppearanceScanner {
     const effExpand = overrides?.expandIdentityGroups ?? this.allowlistOpts.expandIdentityGroups;
     const effMode = overrides?.allowlistMode ?? this.allowlistOpts.allowlistMode;
     const effBoost = overrides?.allowlistBoost ?? this.allowlistOpts.allowlistBoost;
-    const effTopK = overrides?.topK ?? this.topK;
+    const effTopKBase = overrides?.topK ?? this.topK;
+    const effTopK =
+      this.boardGraph !== null ? Math.max(effTopKBase ?? 0, this.boardGraph.config.poolTopK) : effTopKBase;
+    const delegateBoostToBoard =
+      this.boardGraph !== null &&
+      effAllowlist !== undefined &&
+      (effMode ?? "filter") === "boost" &&
+      effExpand !== false;
+    const pipelineAllowlist = delegateBoostToBoard ? undefined : effAllowlist;
+    const hasAllowlistOverride =
+      overrides !== undefined &&
+      ("allowlist" in overrides ||
+        "allowlistMode" in overrides ||
+        "allowlistBoost" in overrides ||
+        "expandIdentityGroups" in overrides);
 
     const analysis = await this.pipeline.analyze(frame, tSec, {
       tracks: false,
       discontinuityForwardSec: this.discontinuityForwardSec,
       reuseCropDiff: this.reuseCropDiff,
       ...(this.excludeRects.length > 0 ? { excludeRects: this.excludeRects, excludeOverlap: this.excludeOverlap } : {}),
-      ...(effAllowlist !== undefined ? { allowlist: effAllowlist } : {}),
+      ...(pipelineAllowlist !== undefined ? { allowlist: pipelineAllowlist } : {}),
       ...(effExpand !== undefined ? { expandIdentityGroups: effExpand } : {}),
       ...(effMode !== undefined ? { allowlistMode: effMode } : {}),
       ...(effBoost !== undefined ? { allowlistBoost: effBoost } : {}),
@@ -346,19 +437,78 @@ export class CardAppearanceScanner {
     this.hasAnalyzed = true;
     this.configDirty = false;
 
-    // Collect highest-scoring accepted sighting per cardId on this frame.
+    let boardStep: BoardStepResult | null = null;
     const seen = new Map<string, { name: string | null; score: number; box: NormalizedRect }>();
     const { width, height } = analysis.frame;
-    for (const b of analysis.boxes) {
-      const f = b.face;
-      if (!f || !f.accepted || f.cardId === null) continue;
-      const prev = seen.get(f.cardId);
-      if (prev && prev.score >= f.similarity) continue;
-      seen.set(f.cardId, {
-        name: f.name,
-        score: f.similarity,
-        box: normalizeBox(b.box, width, height),
-      });
+    if (this.boardGraph !== null) {
+      let prevPrior: { readonly identities: ReadonlySet<string>; readonly boost: number; readonly offlistPenalty: number } | null = null;
+      if (hasAllowlistOverride) {
+        prevPrior = this.boardGraph.decklistPrior();
+        if (delegateBoostToBoard && effAllowlist !== undefined) {
+          this.boardGraph.setDecklistPrior(this.mapPriorIdentities(effAllowlist), {
+            boost: effBoost ?? DEFAULT_ALLOWLIST_BOOST,
+            offlistPenalty: 0,
+          });
+        } else if (this.scannerOwnsBoardPrior) {
+          if (this.savedBoardPrior !== null) {
+            this.boardGraph.setDecklistPrior(this.savedBoardPrior.identities, {
+              boost: this.savedBoardPrior.boost,
+              offlistPenalty: this.savedBoardPrior.offlistPenalty,
+            });
+          } else {
+            this.boardGraph.setDecklistPrior(null);
+          }
+        }
+      }
+      try {
+        const rawStep = this.boardGraph.stepAnalysis(
+          tSec,
+          analysis,
+          frame,
+          (id) => this.pipeline.identityOf(id),
+          { checkDiscontinuity: false },
+        );
+        boardStep = discontinuity && !rawStep.discontinuity ? { ...rawStep, discontinuity: true } : rawStep;
+      } finally {
+        if (prevPrior !== null) {
+          this.boardGraph.setDecklistPrior(prevPrior.identities, {
+            boost: prevPrior.boost,
+            offlistPenalty: prevPrior.offlistPenalty,
+          });
+        }
+      }
+      this.boardHasUnlocked = boardStep.tracks.some((s) => s.cls === 0 && s.lockedIdentity === null);
+      const ranks = new Map<string, { confidence: number; observed: number; visible: number }>();
+      for (const snap of boardStep.tracks) {
+        if (!trackIsSeen(snap)) continue;
+        const cardId = snap.lockedCardId!;
+        const rank = {
+          confidence: snap.lockConfidence,
+          observed: snap.provenance === "observed" ? 1 : 0,
+          visible: snap.state === "VISIBLE" ? 1 : 0,
+        };
+        const prevRank = ranks.get(cardId);
+        if (prevRank !== undefined && compareTrackRank(prevRank, rank) >= 0) continue;
+        ranks.set(cardId, rank);
+        seen.set(cardId, {
+          name: snap.lockedName,
+          score: snap.lockConfidence,
+          box: normalizeBox(snap.box, width, height),
+        });
+      }
+    } else {
+      // Collect highest-scoring accepted sighting per cardId on this frame.
+      for (const b of analysis.boxes) {
+        const f = b.face;
+        if (!f || !f.accepted || f.cardId === null) continue;
+        const prev = seen.get(f.cardId);
+        if (prev && prev.score >= f.similarity) continue;
+        seen.set(f.cardId, {
+          name: f.name,
+          score: f.similarity,
+          box: normalizeBox(b.box, width, height),
+        });
+      }
     }
 
     // 1. Update active cards or advance pending sightings toward confirmation.
@@ -434,6 +584,7 @@ export class CardAppearanceScanner {
       events,
       active: this.active(),
       suggestions: this.suggestions(undefined, tSec),
+      boardStep,
     };
   }
 

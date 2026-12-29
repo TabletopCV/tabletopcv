@@ -636,6 +636,15 @@ class BoardGraph:
         self._frame_times: dict[int, float] = {}
         self._discontinuity_frames: set[int] = set()
 
+    def decklist_prior(self) -> tuple[frozenset[str], float, float]:
+        """Return a snapshot of ``(identities, boost, offlist_penalty)``."""
+        return (self._decklist_identities, self._decklist_boost, self._decklist_offlist_penalty)
+
+    def advance_clock(self, t_sec: float) -> None:
+        """Advance the internal continuity clock on static-skipped frames."""
+        if self._last_t is not None and t_sec > self._last_t:
+            self._last_t = t_sec
+
     def set_decklist_prior(
         self,
         identities: Sequence[str] | frozenset[str] | set[str] | None,
@@ -1125,6 +1134,7 @@ class BoardGraph:
         frame_rgb: np.ndarray | None = None,
         hand_boxes: Sequence[tuple[float, float, float, float]] | None = None,
         frame_size: tuple[int, int] | None = None,
+        check_discontinuity: bool = True,
     ) -> BoardStepResult:
         """Process one video frame causally and return live track states."""
         frame_idx = self._frame_index
@@ -1135,7 +1145,7 @@ class BoardGraph:
             if frame_size is not None
             else ((cur_luma.src_width, cur_luma.src_height) if cur_luma is not None else None)
         )
-        discontinuity = self._is_discontinuity(t_sec)
+        discontinuity = check_discontinuity and self._is_discontinuity(t_sec)
         if discontinuity:
             for tr in list(self._tracks.values()):
                 if tr.state != "REMOVED":

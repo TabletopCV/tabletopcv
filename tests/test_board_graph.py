@@ -145,8 +145,8 @@ def test_infer_cli_board_graph_flags_and_guards(setup, release, tmp_path, capsys
     # Fail-fast guards (usage errors exit with code 2)
     assert cli.main(["infer", "a.png", "--bidirectional"]) == 2
     assert "--bidirectional requires --board-graph" in capsys.readouterr().err
-    assert cli.main(["infer", "a.png", "--board-graph", "--scan"]) == 2
-    assert "--board-graph cannot be combined with --scan" in capsys.readouterr().err
+    assert cli.main(["infer", "a.png", "--board-graph", "--scan", "--bidirectional"]) == 2
+    assert "--bidirectional cannot be combined with --scan" in capsys.readouterr().err
     assert cli.main(["infer", "a.png", "--board-decklist", "deck.txt"]) == 2
     assert "--board-decklist and --board-zone-priors require --board-graph" in capsys.readouterr().err
     assert cli.main(["infer", "a.png", "--board-zone-priors", "zones.json"]) == 2
