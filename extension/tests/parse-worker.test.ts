@@ -243,7 +243,16 @@ describe("parse-worker-core: shared Pack v1 parity fixtures (all valid + hostile
         spatialBytes: spatialBytes ? toArrayBuffer(spatialBytes) : null,
       });
 
-      if (rawCase.expect === "valid") {
+      const artObj = manifest.art as Record<string, unknown> | undefined;
+      const isTemplateArt = artObj !== undefined && artObj.mode === "template";
+
+      if (isTemplateArt) {
+        // Mode A v0.1 enforces namesOnly-only until template rendering ships in the extension.
+        expect(res.ok, `Mode A v0.1 must reject template art case ${rawCase.id}`).toBe(false);
+        if (!res.ok) {
+          expect(res.issues.map((i) => i.code)).toContain("UNSUPPORTED_ART_MODE");
+        }
+      } else if (rawCase.expect === "valid") {
         expect(res.ok, JSON.stringify(res)).toBe(true);
       } else {
         expect(res.ok, `hostile case ${rawCase.id} must be rejected`).toBe(false);

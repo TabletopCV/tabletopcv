@@ -286,6 +286,26 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     if (!res.ok) expect(res.issues.some((i) => i.code === "UNSUPPORTED_ART_MODE")).toBe(true);
   });
 
+  it("rejects template art mode in Mode A v0.1 remote preflight", async () => {
+    const catBytes = new TextEncoder().encode("{}");
+    const bankBytes = new Uint8Array(8);
+    const manifest = {
+      ...makeValidRemoteManifest(catBytes, bankBytes),
+      art: {
+        mode: "template",
+        urlTemplate: "https://cards.scryfall.io/normal/front/{ext.scryfallId:0:1}/{ext.scryfallId:1:2}/{ext.scryfallId}.jpg",
+        attribution: "Card art via Scryfall",
+        attributionUrl: "https://scryfall.com",
+      },
+    };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+    const res = await preflightRemotePack("https://packs.example.com/demo/tabletopcv-pack.json", {
+      fetchFn: async () => makeStreamingResponse([manifestBytes], { url: "https://packs.example.com/demo/tabletopcv-pack.json", acao: "*" }),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.issues.some((i) => i.code === "UNSUPPORTED_ART_MODE")).toBe(true);
+  });
+
   it("diffConsent flags any origin or Twitch matcher change for Consent Card re-prompt", () => {
     const same = diffConsent(
       { origins: ["https://a.example.com"], twitchCategories: ["Demo TCG"] },
