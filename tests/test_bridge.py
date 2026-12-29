@@ -354,16 +354,18 @@ def test_state_machine_lifecycle_held_tapped_debounce_and_controls(tmp_path: Pat
     assert snap.payload["cards"][0]["held"] is True
     assert len(snap.payload["hands"]) == 1
 
-    # 3. Tapped portrait card (short edge on the east side, look=0) reports +90 deg and tapped=True.
-    #    Landscape battlefield card (short edge on the east side, look=3) reports 0 deg and tapped=False.
+    # 3. Rotating a card out of hand occlusion passes through MOVING; committed angleDeg and tapped
+    #    stay frozen until the track re-settles and confirms the new pose across two clean frames.
+    #    Landscape card (short edge on the east side, look=3) initializes at 0 deg and tapped=False.
     pipe.next_cards = (
         _make_card(0, "C-001", "Amber Kite", box=(80.0, 80.0, 200.0, 140.0), look=0),
         _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 80.0, 200.0, 140.0), look=3),
     )
     snap = state.process_frame(rgb, t_sec=1.0)
     by_id = {c["cardId"]: c for c in snap.payload["cards"]}
-    assert by_id["C-001"]["tapped"] is True
-    assert by_id["C-001"]["angleDeg"] == 90.0
+    assert by_id["C-001"]["held"] is True
+    assert by_id["C-001"]["tapped"] is False
+    assert by_id["C-001"]["angleDeg"] == 0.0
     assert by_id["C-002"]["tapped"] is False
     assert by_id["C-002"]["angleDeg"] == 0.0
 
@@ -376,10 +378,13 @@ def test_state_machine_lifecycle_held_tapped_debounce_and_controls(tmp_path: Pat
     snap = state.process_frame(rgb, t_sec=1.5)
     assert "C-003" not in {c["cardId"] for c in snap.payload["cards"]}
 
-    # Two more consistent sightings lock C-003 via consensus.
+    # Two more consistent sightings lock C-003 via consensus and settle C-001's 90 deg turn.
     state.process_frame(rgb, t_sec=2.0)
     snap = state.process_frame(rgb, t_sec=2.5)
-    assert "C-003" in {c["cardId"] for c in snap.payload["cards"]}
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert "C-003" in by_id
+    assert by_id["C-001"]["tapped"] is True
+    assert by_id["C-001"]["angleDeg"] == 90.0
 
     # 5. Blink retention keeps cards as MISSING when pixels stay unchanged briefly;
     #    a cleared table frame removes cards and emits card.left after empty_remove_sec.
@@ -554,12 +559,47 @@ def test_http_server_endpoints_sse_framing_and_security() -> None:
             base_url,
             "/v1/operator/config",
             method="POST",
-            body=json.dumps({"autoSpotlight": True, "deckPrior": ["C-001"], "excludeRects": [[0.78, 0.0, 0.22, 0.28]]}).encode("utf-8"),
+            body=json.dumps({
+                "autoSpotlight": True,
+                "deckPrior": ["C-001"],
+                "excludeRects": [[0.78, 0.0, 0.22, 0.28]],
+                "layout": "2p_lr",
+                "tableRoi": [0.0, 0.0, 0.8, 1.0],
+            }).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         assert st == 200
         cfg_payload = json.loads(body)["payload"]
         assert cfg_payload["autoSpotlight"] is True and cfg_payload["deckPrior"] == ["C-001"]
+        assert cfg_payload["layout"] == "2p_lr" and cfg_payload["tableRoi"] == [0.0, 0.0, 0.8, 1.0]
+
+        # Omitting tableRoi leaves it unchanged; explicit null clears it.
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/operator/config",
+            method="POST",
+            body=json.dumps({"autoSpotlight": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and json.loads(body)["payload"]["tableRoi"] == [0.0, 0.0, 0.8, 1.0]
+
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/operator/config",
+            method="POST",
+            body=json.dumps({"tableRoi": None}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and json.loads(body)["payload"]["tableRoi"] is None
+
+        st, _hdrs, body = _http_request(
+            base_url,
+            "/v1/operator/config",
+            method="POST",
+            body=json.dumps({"layout": "bad_layout"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 400
 
         st, _hdrs, body = _http_request(base_url, "/v1/operator/clear", method="POST", body=b"{}")
         assert st == 200 and json.loads(body)["payload"]["spotlight"] is None
@@ -821,14 +861,151 @@ def test_bridge_angle_and_tapped_for_quad_and_aabb_fallback() -> None:
     assert by_id["C-001"]["angleDeg"] == 90.0 and by_id["C-001"]["tapped"] is True
     assert by_id["C-002"]["angleDeg"] == 0.0 and by_id["C-002"]["tapped"] is False
 
+    # Single-frame look=2 polarity flip is held at +90 deg until a second agreeing frame confirms -90 deg.
     pipe.next_cards = (
         _make_card(0, "C-001", "Amber Kite", box=(40.0, 40.0, 200.0, 140.0), look=2),
         _make_card(1, "C-003", "Noisy Spark", box=(340.0, 180.0, 140.0, 200.0), look=2),
     )
     snap = state.process_frame(rgb, t_sec=0.5)
     by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert by_id["C-001"]["angleDeg"] == 90.0 and by_id["C-001"]["tapped"] is True
+    assert by_id["C-003"]["angleDeg"] == 180.0 and by_id["C-003"]["tapped"] is False
+
+    snap = state.process_frame(rgb, t_sec=1.0)
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
     assert by_id["C-001"]["angleDeg"] == -90.0 and by_id["C-001"]["tapped"] is True
     assert by_id["C-003"]["angleDeg"] == 180.0 and by_id["C-003"]["tapped"] is False
+
+
+def test_bridge_lr_layout_pose_freeze_roi_identity_swap_and_spatial_flag() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(
+        _make_slot(pipe),
+        config=BridgeConfig(fps=2.0, empty_remove_sec=1.5, layout="2p_lr", table_roi=(0.0, 0.0, 0.80, 1.0)),
+    )
+    rgb = _sharp_frame()  # 640 x 360
+
+    # Left seat (+90 upright -> tapped=False), right seat (-90 upright -> tapped=False),
+    # and a HUD card outside table_roi (x_center > 0.80 * 640 = 512).
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(60.0, 100.0, 140.0, 100.0), look=0),    # +90 deg
+        _make_card(1, "C-002", "Cobalt Ridge", box=(330.0, 100.0, 140.0, 100.0), look=2),  # -90 deg
+        _make_card(2, "C-003", "Noisy Spark", box=(520.0, 100.0, 100.0, 140.0), look=0),   # outside ROI
+    )
+    snap = state.process_frame(rgb, t_sec=0.0)
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert set(by_id) == {"C-001", "C-002"}
+    assert by_id["C-001"]["angleDeg"] == 90.0 and by_id["C-001"]["tapped"] is False
+    assert by_id["C-002"]["angleDeg"] == -90.0 and by_id["C-002"]["tapped"] is False
+    c1_track_id = by_id["C-001"]["trackId"]
+    assert snap.payload["layout"] == "2p_lr"
+    assert snap.payload["tableRoi"] == [0.0, 0.0, 0.8, 1.0]
+
+    # Identity mismatch (accepted=False, different top1) freezes angleDeg and tapped.
+    pipe.next_cards = (
+        _make_card(0, "C-003", "Noisy Spark", box=(60.0, 100.0, 140.0, 100.0), look=1, sim=0.45, margin=0.01, accepted=False),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(330.0, 100.0, 140.0, 100.0), look=2),
+    )
+    snap = state.process_frame(rgb, t_sec=0.5)
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert by_id["C-001"]["angleDeg"] == 90.0 and by_id["C-001"]["tapped"] is False
+
+    # Sustained challenger swap on the same track (raw_accepted=False avoids Z-stack split)
+    # resets firstSeenSec from 0.0 to the swap timestamp 2.0.
+    for t in (1.0, 1.5, 2.0):
+        pipe.next_cards = (
+            _make_card(0, "C-003", "Noisy Spark", box=(60.0, 100.0, 140.0, 100.0), look=1, sim=0.70, margin=0.12, accepted=False),
+            _make_card(1, "C-002", "Cobalt Ridge", box=(330.0, 100.0, 140.0, 100.0), look=2),
+        )
+        snap = state.process_frame(rgb, t_sec=t)
+    by_id = {c["cardId"]: c for c in snap.payload["cards"]}
+    assert by_id["C-003"]["trackId"] == c1_track_id
+    assert by_id["C-003"]["firstSeenSec"] == 2.0
+
+    # _build_observation populates used_spatial_escalation when rec.geometric is present.
+    card_geo = _make_card(0, "C-001", "Amber Kite")
+    object.__setattr__(card_geo.recognition, "geometric", object())
+    obs_geo = state._build_observation(card_geo)
+    assert obs_geo.used_spatial_escalation is True
+    obs_plain = state._build_observation(_make_card(0, "C-001", "Amber Kite"))
+    assert obs_plain.used_spatial_escalation is False
+
+
+def test_bridge_pose_commits_only_with_angle_consensus() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0, layout="2p_lr"))
+    rgb = _sharp_frame()  # 640 x 360
+
+    def quad_at(cx: float, cy: float, deg: float) -> tuple[tuple[float, float], ...]:
+        import math
+
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        hw, hh = 32.0, 44.0
+        return tuple((cx + x * ca - y * sa, cy + x * sa + y * ca) for x, y in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)))
+
+    def card_deg(deg: float) -> DetectedCard:
+        q = quad_at(160.0, 180.0, deg)
+        xs = [p[0] for p in q]
+        ys = [p[1] for p in q]
+        return _make_card(0, "C-001", "Amber Kite", box=(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)), quad=q, look=0)
+
+    # Settle upright (+90 deg -> parallel, tapped=False) in left seat.
+    pipe.next_cards = (card_deg(90.0),)
+    snap = state.process_frame(rgb, t_sec=0.0)
+    c = snap.payload["cards"][0]
+    assert c["angleDeg"] == 90.0 and c["tapped"] is False
+
+    # Walk into the sideways zone without exceeding the 18 deg axis_rot threshold,
+    # keeping consecutive angle deltas > 10 deg so pending_angles stays length 1.
+    for idx, deg in enumerate((106.0, 122.0, 138.0, 152.0, 164.0), start=1):
+        pipe.next_cards = (card_deg(deg),)
+        snap = state.process_frame(rgb, t_sec=idx * 0.5)
+    c = snap.payload["cards"][0]
+    assert c["angleDeg"] == 90.0 and c["tapped"] is False
+
+
+def test_bridge_update_config_prunes_roi_and_recomputes_tapped() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0, layout="2p_tb"))
+    rgb = _sharp_frame()  # 640 x 360
+    sub_q = state.subscribe()
+
+    # Left seat card upright for 2p_lr (+90 deg): tapped=True under 2p_tb, tapped=False under 2p_lr.
+    # Right edge card at x_center = 570/640 = 0.89: outside table_roi=(0, 0, 0.80, 1.0).
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(60.0, 100.0, 140.0, 100.0), look=0),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(520.0, 100.0, 100.0, 140.0), look=0),
+    )
+    snap0 = state.process_frame(rgb, t_sec=0.0)
+    by_id0 = {c["cardId"]: c for c in snap0.payload["cards"]}
+    assert set(by_id0) == {"C-001", "C-002"}
+    assert by_id0["C-001"]["tapped"] is True
+
+    snap1 = state.update_config(layout="2p_lr", table_roi=(0.0, 0.0, 0.80, 1.0))
+    by_id1 = {c["cardId"]: c for c in snap1.payload["cards"]}
+    assert set(by_id1) == {"C-001"}
+    assert by_id1["C-001"]["tapped"] is False
+
+    emitted = []
+    while not sub_q.empty():
+        ev = sub_q.get_nowait()
+        if ev is not None:
+            emitted.append(ev)
+    assert any(ev.kind == "card.left" and ev.payload["cardId"] == "C-002" for ev in emitted)
+
+
+def test_bridge_update_config_rejects_invalid_layout_and_roi() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe))
+    for kwargs in (
+        {"layout": "4p_quadrants"},
+        {"layout": "diagonal"},
+        {"table_roi": (0.5, 0.5, 0.0, 0.2)},
+        {"table_roi": (float("nan"), 0.0, 0.5, 0.5)},
+    ):
+        with pytest.raises(ValueError):
+            state.update_config(**kwargs)
 
 
 def test_concurrent_sse_seq_strictly_monotonic() -> None:

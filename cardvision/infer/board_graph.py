@@ -24,10 +24,11 @@ from typing import Any, Literal
 
 import numpy as np
 
-from cardvision.detect.quad import Quad, quad_cover_frac, quad_tilt_deg
+from cardvision.detect.quad import Quad, quad_axis_angle_deg, quad_cover_frac, quad_tilt_deg
 
 BoardTrackState = Literal["TENTATIVE", "VISIBLE", "MOVING", "OCCLUDED_BY", "MISSING", "REMOVED"]
 TrackProvenance = Literal["observed", "carried", "backfilled"]
+RemovedTrackReason = Literal["clear", "timeout", "replaced", "face_hidden", "discontinuity"]
 
 DETECTOR_HAND_CLASS = 2
 DEFAULT_DISCONTINUITY_FORWARD_SEC = 5.0
@@ -436,6 +437,10 @@ class TrackSnapshot:
     occluded_by_track_ids: tuple[str, ...] = ()
     occlusion_reasons: tuple[str, ...] = ()
     raw_confidence: float = 0.0
+    settled_box: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    settled_quad: Quad | None = None
+    observed_look: int | None = None
+    observed_matches_lock: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -470,6 +475,18 @@ class TrackSnapshot:
 
 
 @dataclass(frozen=True)
+class RemovedTrackRecord:
+    """Departure record for a track removed or hidden during ``BoardGraph.step``."""
+
+    track_id: str
+    reason: RemovedTrackReason
+    last_seen_t: float
+    locked_card_id: str | None = None
+    locked_identity: str | None = None
+    cls: int = 0
+
+
+@dataclass(frozen=True)
 class BoardStepResult:
     """Output of a single causal ``BoardGraph.step(...)`` call."""
 
@@ -478,6 +495,7 @@ class BoardStepResult:
     discontinuity: bool
     tracks: tuple[TrackSnapshot, ...]
     by_det_index: Mapping[int, TrackSnapshot]
+    removed_tracks: tuple[RemovedTrackRecord, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -560,6 +578,7 @@ def observations_from_frame_result(
         raw_acc = False
         used_spatial = False
         orientation: int | None = None
+        embedding: np.ndarray | None = None
         if rec is not None:
             top1_sim = float(rec.similarity)
             margin = float(rec.margin)
@@ -569,6 +588,9 @@ def observations_from_frame_result(
             if raw_look is None:
                 raw_look = getattr(rec, "orientation", None)
             orientation = int(raw_look) if raw_look is not None else None
+            raw_emb = getattr(rec, "embedding", None)
+            if raw_emb is not None:
+                embedding = np.asarray(raw_emb, dtype=np.float32)
             if rec.top_k:
                 for cand in rec.top_k:
                     ident = identities.get(cand.card_id, cand.card_id) if identities else cand.card_id
@@ -600,6 +622,7 @@ def observations_from_frame_result(
                 top1_sim=top1_sim,
                 margin=margin,
                 raw_accepted=raw_acc,
+                embedding=embedding,
                 used_spatial_escalation=used_spatial,
             )
         )
@@ -755,9 +778,26 @@ class BoardGraph:
             return False
         return t_sec < self._last_t or (t_sec - self._last_t) > self.config.discontinuity_forward_sec
 
-    def _mark_removed(self, tr: _BoardTrack) -> None:
+    def _mark_removed(
+        self,
+        tr: _BoardTrack,
+        *,
+        reason: RemovedTrackReason = "clear",
+        step_removed: list[RemovedTrackRecord] | None = None,
+    ) -> None:
         if tr.state == "REMOVED":
             return
+        if step_removed is not None and (self.config.include_backs or tr.cls == 0):
+            step_removed.append(
+                RemovedTrackRecord(
+                    track_id=tr.track_id,
+                    reason=reason,
+                    last_seen_t=tr.last_seen_t,
+                    locked_card_id=tr.locked_card_id,
+                    locked_identity=tr.locked_identity,
+                    cls=tr.cls,
+                )
+            )
         tr.state = "REMOVED"
         tr.occluded_by = []
         tr.occluded_by_track_ids = []
@@ -1148,11 +1188,12 @@ class BoardGraph:
             if frame_size is not None
             else ((cur_luma.src_width, cur_luma.src_height) if cur_luma is not None else None)
         )
+        step_removed: list[RemovedTrackRecord] = []
         discontinuity = check_discontinuity and self._is_discontinuity(t_sec)
         if discontinuity:
             for tr in list(self._tracks.values()):
                 if tr.state != "REMOVED":
-                    self._mark_removed(tr)
+                    self._mark_removed(tr, reason="discontinuity", step_removed=step_removed)
             self._prev_luma = None
             if self.config.clear_match_seen_on_discontinuity:
                 self._match_seen.clear()
@@ -1299,6 +1340,7 @@ class BoardGraph:
                 continue
             obs = ro.obs
             prev_seen_t = tr.last_seen_t
+            prev_quad = tr.quad
             tr.age_frames += 1
             tr.seen_frames += 1
             tr.miss_frames = 0
@@ -1310,6 +1352,17 @@ class BoardGraph:
 
             # Handle in-place face <-> back flip cleanly: reset face identity & belief.
             if tr.cls != obs.cls:
+                if tr.cls == 0 and not self.config.include_backs:
+                    step_removed.append(
+                        RemovedTrackRecord(
+                            track_id=tr.track_id,
+                            reason="face_hidden",
+                            last_seen_t=prev_seen_t,
+                            locked_card_id=tr.locked_card_id,
+                            locked_identity=tr.locked_identity,
+                            cls=0,
+                        )
+                    )
                 tr.cls = obs.cls
                 tr.flip_epoch += 1
                 tr.locked_identity = None
@@ -1328,6 +1381,8 @@ class BoardGraph:
                 tr.challenger_since_t = None
                 tr.state = "TENTATIVE"
                 tr.settled_streak = 0
+                tr.settled_box = obs.box
+                tr.settled_quad = obs.quad
                 tr.occluded_by = []
                 tr.occluded_by_track_ids = []
                 tr.occlusion_reasons = []
@@ -1337,11 +1392,20 @@ class BoardGraph:
             short_s = max(20.0, min(tr.box[2], tr.box[3]))
             dt_sec = max(0.05, min(2.0, t_sec - prev_seen_t))
             vel_frac = (math.hypot(ocx - tcx, ocy - tcy) / short_s) / (dt_sec / _REF_STEP_DT_SEC)
-            ar_prev = tr.box[2] / max(1.0, tr.box[3])
-            ar_now = obs.box[2] / max(1.0, obs.box[3])
-            aspect_flip = (ar_prev < 0.92 and ar_now > 1.08) or (ar_prev > 1.08 and ar_now < 0.92)
+            # Compare against the previous live quad so a card that finishes rotating
+            # can re-settle instead of locking against a stale settled_quad forever.
+            axis_rot = False
+            if obs.quad is not None and prev_quad is not None:
+                da = abs(quad_axis_angle_deg(obs.quad) - quad_axis_angle_deg(prev_quad)) % 180.0
+                axis_rot = min(da, 180.0 - da) >= 18.0
+            if obs.quad is None or prev_quad is None:
+                ar_prev = tr.box[2] / max(1.0, tr.box[3])
+                ar_now = obs.box[2] / max(1.0, obs.box[3])
+                aspect_flip = (ar_prev < 0.92 and ar_now > 1.08) or (ar_prev > 1.08 and ar_now < 0.92)
+            else:
+                aspect_flip = False
 
-            alpha_box = 0.75 if (vel_frac > 0.08 or aspect_flip) else 0.35
+            alpha_box = 0.75 if (vel_frac > 0.08 or aspect_flip or axis_rot) else 0.35
             tr.box = (
                 alpha_box * obs.box[0] + (1.0 - alpha_box) * tr.box[0],
                 alpha_box * obs.box[1] + (1.0 - alpha_box) * tr.box[1],
@@ -1355,7 +1419,12 @@ class BoardGraph:
                 if od in det_to_tid and det_to_tid[od] != tid
             ]
             is_hand_covered = ro.hand_cover_frac >= self.config.hand_cover_thresh
-            is_moving = (vel_frac > self.config.move_vel_frac) or aspect_flip or (ro.motion_score >= self.config.motion_hand_thresh)
+            is_moving = (
+                (vel_frac > self.config.move_vel_frac)
+                or aspect_flip
+                or axis_rot
+                or (ro.motion_score >= self.config.motion_hand_thresh)
+            )
             is_heavy_overlap = ro.overlap_frac >= self.config.partial_occ_thresh
 
             if is_moving:
@@ -1402,6 +1471,9 @@ class BoardGraph:
                     self._update_belief(tr, ro, t_sec, resolved_frame_size, frame_newly_seen)
                     if tr.locked_identity is not None or tr.cls != 0:
                         tr.state = "VISIBLE"
+                        tr.settled_box = obs.box
+                        tr.settled_quad = obs.quad
+                        tr.settled_thumb = _box_thumb_8x8(obs.box, cur_luma)
 
         # 4. Handle unmatched active tracks: OCCLUDED_BY(card/hand) vs MISSING(motion/blink/pending) vs REMOVED
         for tid in active_ids:
@@ -1412,7 +1484,7 @@ class BoardGraph:
             tr.miss_frames += 1
 
             if tr.state == "TENTATIVE" and tr.miss_frames >= 2:
-                self._mark_removed(tr)
+                self._mark_removed(tr, reason="clear", step_removed=step_removed)
                 continue
 
             covering_cards: list[str] = []
@@ -1467,7 +1539,11 @@ class BoardGraph:
                     tr.occlusion_reasons = ["CARD"]
                     tr.empty_since_t = None
                 else:
-                    self._mark_removed(tr)
+                    self._mark_removed(
+                        tr,
+                        reason="replaced" if directly_replaced else "timeout",
+                        step_removed=step_removed,
+                    )
             elif covering_hand:
                 if tr.occluded_since_t is None:
                     tr.occluded_since_t = t_sec
@@ -1478,7 +1554,7 @@ class BoardGraph:
                     tr.occlusion_reasons = ["HAND"]
                     tr.empty_since_t = None
                 else:
-                    self._mark_removed(tr)
+                    self._mark_removed(tr, reason="timeout", step_removed=step_removed)
             elif local_motion >= self.config.motion_hand_thresh * 0.75:
                 if tr.occluded_since_t is None:
                     tr.occluded_since_t = t_sec
@@ -1489,7 +1565,7 @@ class BoardGraph:
                     tr.occlusion_reasons = ["MOTION"]
                     tr.empty_since_t = None
                 else:
-                    self._mark_removed(tr)
+                    self._mark_removed(tr, reason="timeout", step_removed=step_removed)
             elif thumb_now is not None and tr.settled_thumb is not None and patch_diff < self.config.patch_still_thresh and miss_sec <= self.config.blink_max_sec:
                 if tr.occluded_since_t is None:
                     tr.occluded_since_t = t_sec
@@ -1502,7 +1578,7 @@ class BoardGraph:
                 if tr.empty_since_t is None:
                     tr.empty_since_t = t_sec
                 if (t_sec - tr.empty_since_t) >= self.config.empty_remove_sec:
-                    self._mark_removed(tr)
+                    self._mark_removed(tr, reason="clear", step_removed=step_removed)
                 else:
                     if tr.occluded_since_t is None:
                         tr.occluded_since_t = t_sec
@@ -1523,6 +1599,12 @@ class BoardGraph:
                 continue
             ro = tid_to_ro.get(tid)
             obs = ro.obs if ro is not None else None
+            obs_top_ident = obs.top_candidates[0].identity if (obs is not None and obs.top_candidates) else None
+            obs_matches_lock = bool(
+                obs is not None
+                and tr.locked_identity is not None
+                and obs_top_ident == tr.locked_identity
+            )
             snap = TrackSnapshot(
                 frame_index=frame_idx,
                 t_sec=t_sec,
@@ -1550,6 +1632,10 @@ class BoardGraph:
                 occluded_by_track_ids=tuple(tr.occluded_by_track_ids),
                 occlusion_reasons=tuple(tr.occlusion_reasons),
                 raw_confidence=float(obs.top1_sim) if obs is not None else 0.0,
+                settled_box=tr.settled_box,
+                settled_quad=tr.settled_quad,
+                observed_look=obs.orientation if obs is not None else None,
+                observed_matches_lock=obs_matches_lock,
             )
             if self.config.record_history:
                 tr.history.append(snap)
@@ -1574,6 +1660,7 @@ class BoardGraph:
             discontinuity=discontinuity,
             tracks=tuple(snaps),
             by_det_index=by_det,
+            removed_tracks=tuple(step_removed),
         )
 
     def _resolve_occlusion_cycles(self, tid_to_ro: Mapping[int, _ResolvedObs]) -> None:
@@ -1646,6 +1733,10 @@ class BoardGraph:
                     occluded_by_track_ids=s.occluded_by_track_ids,
                     occlusion_reasons=s.occlusion_reasons,
                     raw_confidence=s.raw_confidence,
+                    settled_box=s.settled_box,
+                    settled_quad=s.settled_quad,
+                    observed_look=s.observed_look,
+                    observed_matches_lock=s.observed_matches_lock,
                 )
                 for s in tr.history
             ]
@@ -1724,6 +1815,10 @@ class BoardGraph:
                             occluded_by_track_ids=tuple(c for c in covers if c.startswith("T")),
                             occlusion_reasons=("CARD",),
                             raw_confidence=0.0,
+                            settled_box=anchor_box,
+                            settled_quad=anchor_quad,
+                            observed_look=None,
+                            observed_matches_lock=False,
                         )
                     )
 
