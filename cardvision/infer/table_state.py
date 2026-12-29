@@ -8,6 +8,7 @@ automatic cross-track re-linking, or hidden-card inference.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from collections.abc import Sequence
@@ -770,6 +771,35 @@ class TableStateV2:
             inst.anchor_seat = None
             inst.pending_move_centers_px.clear()
 
+    def _card_in_layout(self, card: CardStateV2) -> bool:
+        nx, ny = card.center
+        for ex in self._layout.exclude_rects:
+            if point_in_rect(nx, ny, ex):
+                return False
+        if self._layout.table_roi is not None and not point_in_rect(nx, ny, self._layout.table_roi):
+            return False
+        return True
+
+    def _refresh_current_cards_for_layout(self) -> None:
+        refreshed: list[CardStateV2] = []
+        for inst in self._instances.values():
+            last = inst.last_card_state
+            if last is None:
+                continue
+            reset_card = dataclasses.replace(
+                last,
+                relative_angle_deg=None,
+                pose="unknown",
+                tapped=None,
+                seat=None,
+                settled=False,
+            )
+            inst.last_card_state = reset_card
+            if self._card_in_layout(reset_card):
+                refreshed.append(reset_card)
+        refreshed.sort(key=lambda c: _instance_sort_key(c.instance_id))
+        self._current_cards = tuple(refreshed)
+
     def set_layout(self, layout: TableLayout, *, t_sec: float | None = None) -> TableEventV2:
         """Update the active table layout; increments ``epoch`` when the layout changes."""
         t_ms = self._last_t_ms if t_sec is None else int(round(float(t_sec) * 1000.0))
@@ -777,6 +807,7 @@ class TableStateV2:
             self._epoch += 1
             self._layout = layout
             self._reset_pose_for_layout_change()
+            self._refresh_current_cards_for_layout()
         self._layout_emitted = True
         return self._emit(
             "table.layout",

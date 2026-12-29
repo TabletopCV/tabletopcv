@@ -1200,3 +1200,376 @@ def test_enforce_loopback_host_on_wildcard_bind() -> None:
         ["bridge", "--pack", "/data/pack", "--weights", "/data/weights", "--host", "0.0.0.0", "--enforce-loopback-host"]
     )
     assert parsed.enforce_loopback_host is True
+
+
+def test_bridge_cli_layout_roi_and_exclude_flags(capsys) -> None:
+    parser = cli.build_parser()
+    parsed = parser.parse_args(
+        [
+            "bridge",
+            "--release",
+            "/data/rel",
+            "--layout",
+            "2p_lr",
+            "--table-roi",
+            "0.14,0.02,0.72,0.96",
+            "--exclude-rect",
+            "0.78,0.0,0.22,0.28",
+        ]
+    )
+    assert parsed.layout == "2p_lr"
+    assert parsed.table_roi == "0.14,0.02,0.72,0.96"
+    assert parsed.exclude_rect == ["0.78,0.0,0.22,0.28"]
+
+    assert cli.main(["bridge", "--release", "missing", "--table-roi", "0.5,0.2,0.6,0.5"]) == 1
+    assert "--table-roi" in capsys.readouterr().err
+    assert cli.main(["bridge", "--release", "missing", "--exclude-rect", "0.0,0.0,1.2,0.5"]) == 1
+    assert "--exclude-rect" in capsys.readouterr().err
+
+
+def test_v2_state_sse_replay_eviction_and_reset() -> None:
+    pipe = _ScriptedPipeline()
+    pipe.next_cards = (_make_card(0, "C-001", "Amber Kite", box=(80.0, 50.0, 140.0, 200.0)),)
+    state = BridgeState(_make_slot(pipe), art_cfg=_template_art_cfg(), config=BridgeConfig(fps=2.0, layout="2p_lr"))
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _open_v2_sse(last_event_id: str | None = None) -> tuple[socket.socket, Any]:
+        sock = socket.create_connection((host, port), timeout=5)
+        sock.settimeout(2.0)
+        extra = f"Last-Event-ID: {last_event_id}\r\n" if last_event_id is not None else ""
+        sock.sendall(f"GET /v2/events HTTP/1.1\r\nHost: {host}:{port}\r\n{extra}\r\n".encode("ascii"))
+        sf = sock.makefile("rb")
+        assert b"200" in sf.readline()
+        while sf.readline().strip():
+            pass
+        return sock, sf
+
+    try:
+        # GET /v2/state does not burn a published seq.
+        st1, _h1, b1 = _http_request(base_url, "/v2/state")
+        st2, _h2, b2 = _http_request(base_url, "/v2/state")
+        assert st1 == 200 and st2 == 200
+        s1 = json.loads(b1)
+        s2 = json.loads(b2)
+        assert s1["schemaVersion"] == 2 and s1["kind"] == "table.snapshot"
+        assert s1["seq"] == 0 and s2["seq"] == 0
+        for key in (
+            "cards",
+            "layout",
+            "tableRoi",
+            "excludeRects",
+            "layoutSuggestion",
+            "suspectOverlays",
+            "suppressedCardIds",
+            "suppressedInstanceIds",
+            "tMs",
+            "tSec",
+        ):
+            assert key in s1["payload"], key
+
+        # Fresh /v2/events stream sends initial table.snapshot (seq=0) then live events.
+        sock, sf = _open_v2_sse()
+        ev_name, ev_seq, ev_doc = _read_sse_event(sf)
+        assert ev_name == "table.snapshot" and ev_seq == 0 and ev_doc["schemaVersion"] == 2
+
+        png = _png_bytes(_sharp_frame())
+        st, _h, _b = _http_request(
+            base_url, "/v1/frame?tSec=0.5", method="POST", body=png, headers={"Content-Type": "image/png"}
+        )
+        assert st == 200
+
+        seen: list[tuple[str, int, dict[str, Any]]] = []
+        for _ in range(2):
+            seen.append(_read_sse_event(sf))
+        assert [k for k, _, _ in seen] == ["table.layout", "card.entered"]
+        assert seen[0][1] == 1 and seen[1][1] == 2
+        assert seen[1][2]["tMs"] == 500 and seen[1][2]["tSec"] == 0.5
+        sf.close()
+        sock.close()
+
+        # Reconnect with Last-Event-ID=1 replays event 2 exactly without a duplicate table.snapshot.
+        state.update_config(table_roi=(0.0, 0.0, 0.9, 1.0))
+        sock_r, sf_r = _open_v2_sse(last_event_id="1")
+        replayed = [_read_sse_event(sf_r), _read_sse_event(sf_r), _read_sse_event(sf_r)]
+        assert replayed[0][0] == "card.entered" and replayed[0][1] == 2
+        assert replayed[1][0] == "table.layout" and replayed[1][1] == 3
+        assert replayed[2][0] == "table.snapshot" and replayed[2][1] == 4
+        sf_r.close()
+        sock_r.close()
+
+        # Invalid Last-Event-ID falls back to fresh table.snapshot.
+        sock_bad, sf_bad = _open_v2_sse(last_event_id="not-a-number")
+        b_name, b_seq, _ = _read_sse_event(sf_bad)
+        assert b_name == "table.snapshot" and b_seq == 4
+        sf_bad.close()
+        sock_bad.close()
+
+        # Discontinuity (backward tSec jump) emits table.reset with NO fake mass card.left.
+        before_reset_seq = json.loads(_http_request(base_url, "/v2/state")[2])["seq"]
+        pipe.next_cards = (_make_card(0, "C-002", "Cobalt Ridge", box=(360.0, 50.0, 140.0, 200.0)),)
+        st, _h, _b = _http_request(
+            base_url, "/v1/frame?tSec=0.1", method="POST", body=png, headers={"Content-Type": "image/png"}
+        )
+        assert st == 200
+        sock_d, sf_d = _open_v2_sse(last_event_id=str(before_reset_seq))
+        d_ev1 = _read_sse_event(sf_d)
+        d_ev2 = _read_sse_event(sf_d)
+        assert d_ev1[0] == "table.reset" and d_ev1[2]["payload"]["newEpoch"] >= 2
+        assert d_ev2[0] == "card.entered" and d_ev2[2]["payload"]["cardId"] == "C-002"
+        sf_d.close()
+        sock_d.close()
+
+        # Explicit reset_tracking emits table.reset without card.left and clears suppressed instances.
+        before_explicit = json.loads(_http_request(base_url, "/v2/state")[2])["seq"]
+        state.reset_tracking(reason="loop")
+        sock_x, sf_x = _open_v2_sse(last_event_id=str(before_explicit))
+        x_ev1 = _read_sse_event(sf_x)
+        x_ev2 = _read_sse_event(sf_x)
+        assert x_ev1[0] == "table.reset" and x_ev1[2]["payload"]["reason"] == "loop"
+        assert x_ev2[0] == "table.snapshot" and x_ev2[2]["payload"]["cards"] == []
+        sf_x.close()
+        sock_x.close()
+
+        # Overflow ring buffer (> 512 events) so Last-Event-ID=1 triggers evicted snapshot fallback.
+        for i in range(520):
+            state.set_suppressed("C-001", bool(i % 2))
+        newest_seq = json.loads(_http_request(base_url, "/v2/state")[2])["seq"]
+        oldest_seq = newest_seq - 511
+
+        # Exact oldest_seq - 1 replays all 512 buffered events with no snapshot;
+        # oldest_seq - 2 is evicted and falls back to fresh table.snapshot.
+        sock_edge_ok, sf_edge_ok = _open_v2_sse(last_event_id=str(oldest_seq - 1))
+        _, first_ok_seq, _ = _read_sse_event(sf_edge_ok)
+        assert first_ok_seq == oldest_seq
+        sf_edge_ok.close()
+        sock_edge_ok.close()
+
+        sock_ev, sf_ev = _open_v2_sse(last_event_id=str(oldest_seq - 2))
+        ev_fb_name, ev_fb_seq, _ = _read_sse_event(sf_ev)
+        assert ev_fb_name == "table.snapshot" and ev_fb_seq == newest_seq
+        sf_ev.close()
+        sock_ev.close()
+
+        # Edge cases: 0 (evicted), -1 (invalid), and 99999 (future seq) all send fresh table.snapshot.
+        for edge_id in ("0", "-1", "99999"):
+            sock_e, sf_e = _open_v2_sse(last_event_id=edge_id)
+            e_name, e_seq, _ = _read_sse_event(sf_e)
+            assert e_name == "table.snapshot" and e_seq == newest_seq, (edge_id, e_name, e_seq)
+            sf_e.close()
+            sock_e.close()
+
+        # Method and Host guards on /v2/events and /v2/state.
+        assert _http_request(base_url, "/v2/events", method="POST", body=b"{}")[0] == 405
+        assert _http_request(base_url, "/v2/state", method="POST", body=b"{}")[0] == 405
+        bad_code, _ = _raw_http_bytes(
+            host, port, f"GET /v2/events HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n".encode("ascii")
+        )
+        assert bad_code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert state.subscriber_count == 0
+
+
+def test_instance_and_track_suppression_preserves_second_copy_and_spotlight() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(
+        _make_slot(pipe),
+        config=BridgeConfig(fps=2.0, auto_spotlight=True, auto_spotlight_ttl_sec=6.0, auto_spotlight_cooldown_sec=0.0),
+    )
+    server, _app = create_bridge_server(state, host="127.0.0.1", port=0, quiet=True)
+    host, port = server.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        rgb = _sharp_frame()
+        # Two copies of C-001: HUD-like copy on the far right, tabletop copy on the left.
+        pipe.next_cards = (
+            _make_card(0, "C-001", "Amber Kite", box=(530.0, 200.0, 100.0, 140.0), sim=0.95),
+            _make_card(1, "C-001", "Amber Kite", box=(100.0, 100.0, 70.0, 100.0), sim=0.90),
+        )
+        snap = state.process_frame(rgb, t_sec=0.0)
+        assert len(snap.payload["cards"]) == 2
+        hud_card = max(snap.payload["cards"], key=lambda c: c["center"][0])
+        table_card = min(snap.payload["cards"], key=lambda c: c["center"][0])
+        assert hud_card["instanceId"] != table_card["instanceId"]
+
+        # Suppress ONLY the HUD copy by instanceId.
+        st, _h, body = _http_request(
+            base_url,
+            "/v1/operator/suppress",
+            method="POST",
+            body=json.dumps({"instanceId": hud_card["instanceId"], "suppressed": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200
+        v1_snap = json.loads(body)["payload"]
+        assert v1_snap["suppressed"] == []
+        assert v1_snap["suppressedInstances"] == [hud_card["instanceId"]]
+        v1_by_inst = {c["instanceId"]: c for c in v1_snap["cards"]}
+        assert v1_by_inst[hud_card["instanceId"]]["suppressed"] is True
+        assert v1_by_inst[table_card["instanceId"]]["suppressed"] is False
+
+        v2_snap = json.loads(_http_request(base_url, "/v2/state")[2])["payload"]
+        assert v2_snap["suppressedCardIds"] == []
+        assert v2_snap["suppressedInstanceIds"] == [hud_card["instanceId"]]
+        v2_by_inst = {c["instanceId"]: c for c in v2_snap["cards"]}
+        assert v2_by_inst[hud_card["instanceId"]]["suppressed"] is True
+        assert v2_by_inst[table_card["instanceId"]]["suppressed"] is False
+
+        # Clear spotlight, introduce a third copy of C-001 -> auto-spotlight still fires because
+        # suppression is scoped to hud_card's instanceId only.
+        state.clear_spotlight()
+        pipe.next_cards = (
+            _make_card(0, "C-001", "Amber Kite", box=(530.0, 200.0, 100.0, 140.0), sim=0.95),
+            _make_card(1, "C-001", "Amber Kite", box=(100.0, 100.0, 70.0, 100.0), sim=0.90),
+            _make_card(2, "C-001", "Amber Kite", box=(280.0, 120.0, 70.0, 100.0), sim=0.88),
+        )
+        snap2 = state.process_frame(rgb, t_sec=0.5)
+        assert snap2.payload["spotlight"] is not None
+        assert snap2.payload["spotlight"]["cardId"] == "C-001"
+        assert snap2.payload["spotlight"]["source"] == "auto"
+
+        # Restore by lowercase trackId and suppress by integer trackId (live tracks are uppercase "T<id>").
+        hud_tid = str(hud_card["trackId"])
+        hud_tnum = int(hud_tid[1:])
+        st, _h, body = _http_request(
+            base_url,
+            "/v1/operator/suppress",
+            method="POST",
+            body=json.dumps({"trackId": hud_tid.lower(), "suppressed": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and json.loads(body)["payload"]["suppressedInstances"] == []
+        st_int, _h, body_int = _http_request(
+            base_url,
+            "/v1/operator/suppress",
+            method="POST",
+            body=json.dumps({"trackId": hud_tnum, "suppressed": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_int == 200 and json.loads(body_int)["payload"]["suppressedInstances"] == [hud_card["instanceId"]]
+        st_restore, _h, body_restore = _http_request(
+            base_url,
+            "/v1/operator/suppress",
+            method="POST",
+            body=json.dumps({"trackId": hud_tid, "suppressed": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_restore == 200 and json.loads(body_restore)["payload"]["suppressedInstances"] == []
+        st_missing, _h, _b = _http_request(
+            base_url,
+            "/v1/operator/suppress",
+            method="POST",
+            body=json.dumps({"trackId": "T999", "suppressed": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_missing == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_reset_tracking_waits_for_in_flight_process_frame() -> None:
+    pipe = _ScriptedPipeline()
+    pipe.next_cards = (_make_card(0, "C-001", "Amber Kite", box=(80.0, 50.0, 140.0, 200.0)),)
+    in_analyze = threading.Event()
+    release_analyze = threading.Event()
+    reset_done = threading.Event()
+    orig_analyze = pipe.analyze
+
+    def _blocking_analyze(rgb: np.ndarray, **kwargs: Any) -> FrameResult:
+        in_analyze.set()
+        assert release_analyze.wait(timeout=2.0)
+        return orig_analyze(rgb, **kwargs)
+
+    pipe.analyze = _blocking_analyze  # type: ignore[method-assign]
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0, layout="2p_lr"))
+    rgb = _sharp_frame()
+
+    t_frame = threading.Thread(target=lambda: state.process_frame(rgb, t_sec=0.5))
+    t_frame.start()
+    assert in_analyze.wait(timeout=1.0)
+
+    def _run_reset() -> None:
+        state.reset_tracking(reason="loop")
+        reset_done.set()
+
+    t_reset = threading.Thread(target=_run_reset)
+    t_reset.start()
+    # reset_tracking must block on _frame_lock until process_frame finishes.
+    assert not reset_done.wait(timeout=0.15), "reset_tracking bypassed _frame_lock during in-flight process_frame"
+
+    release_analyze.set()
+    t_frame.join(timeout=2.0)
+    t_reset.join(timeout=2.0)
+    assert reset_done.is_set()
+    assert state.snapshot_event().payload["cards"] == []
+    assert state.v2_snapshot_event()["payload"]["cards"] == []
+
+
+def test_desk_layout_roi_controls_and_strict_csp_markup() -> None:
+    desk_html = render_desk_html("Demo TCG")
+    overlay_html = render_overlay_html("Demo TCG")
+    for html in (desk_html, overlay_html):
+        assert re.search(r"<script(?![^>]*\bsrc=)", html, flags=re.IGNORECASE) is None
+        assert re.search(r"\bon[a-z]+\s*=", html, flags=re.IGNORECASE) is None
+        assert re.search(r"\bstyle\s*=", html, flags=re.IGNORECASE) is None
+
+    for token in (
+        'data-layout="2p_lr"',
+        'data-layout="2p_tb"',
+        'data-layout="solo"',
+        'data-layout="unset"',
+        'id="draw-roi-btn"',
+        'id="clear-roi-btn"',
+        'id="layout-suggestion-bar"',
+        'id="apply-suggestion-btn"',
+    ):
+        assert token in desk_html, token
+    for js_token in ("Hide instance", "SUSPECT HUD", "tableRoi", "layoutSuggestion"):
+        assert js_token in DESK_JS, js_token
+    assert "z-index: 5;" in DESK_CSS
+    assert "ev.button !== 0" in DESK_JS
+
+
+def test_update_config_layout_and_exclude_rects_sync_v1_and_v2() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0, layout="2p_lr"))
+    rgb = _sharp_frame()
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(80.0, 100.0, 140.0, 100.0), look=0),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(480.0, 100.0, 100.0, 140.0), look=0),
+    )
+    state.process_frame(rgb, t_sec=0.0)
+    state.process_frame(rgb, t_sec=0.5)
+    pre_v2 = state.v2_snapshot_event()["payload"]["cards"]
+    assert len(pre_v2) == 2 and all(c["settled"] for c in pre_v2)
+
+    sub_q = state.subscribe()
+    v1_snap = state.update_config(layout="2p_tb", exclude_rects=[(0.70, 0.0, 0.30, 1.0)])
+    assert [c["cardId"] for c in v1_snap.payload["cards"]] == ["C-001"]
+
+    v2_snap = state.v2_snapshot_event()["payload"]
+    assert [c["cardId"] for c in v2_snap["cards"]] == ["C-001"]
+    v2_c1 = v2_snap["cards"][0]
+    assert v2_c1["pose"] == "unknown"
+    assert v2_c1["tapped"] is None
+    assert v2_c1["seat"] is None
+    assert v2_c1["relativeAngleDeg"] is None
+    assert v2_c1["settled"] is False
+
+    emitted = []
+    while not sub_q.empty():
+        ev = sub_q.get_nowait()
+        if ev is not None:
+            emitted.append(ev)
+    assert any(ev.kind == "card.left" and ev.payload["cardId"] == "C-002" for ev in emitted)
+    state.unsubscribe(sub_q)

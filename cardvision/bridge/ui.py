@@ -844,6 +844,7 @@ textarea {
 
 .table-card {
   position: absolute;
+  z-index: 5;
   border: 1.5px solid var(--violet);
   border-radius: 8px;
   background: rgba(20, 18, 27, 0.92);
@@ -884,6 +885,133 @@ textarea {
   opacity: 0.42;
   border-style: dashed;
   border-color: var(--rose);
+}
+
+.table-card.is-suspect {
+  border-style: dashed;
+  border-color: var(--rose);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.52), 0 0 18px rgba(255, 107, 157, 0.28);
+}
+
+.table-stage.is-drawing-roi {
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.table-stage.is-drawing-roi .table-card {
+  pointer-events: none;
+}
+
+.roi-dim {
+  position: absolute;
+  background: rgba(11, 10, 16, 0.56);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.table-roi-box {
+  position: absolute;
+  border: 1.5px dashed var(--violet);
+  border-radius: 6px;
+  pointer-events: none;
+  z-index: 4;
+  box-shadow: 0 0 0 1px rgba(196, 181, 253, 0.14);
+}
+
+.table-roi-tag {
+  position: absolute;
+  top: 4px;
+  left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--violet);
+  background: rgba(11, 10, 16, 0.82);
+}
+
+.roi-preview-box {
+  position: absolute;
+  border: 2px dashed var(--cyan);
+  background: rgba(92, 225, 230, 0.12);
+  border-radius: 6px;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.seat-divider-lr {
+  position: absolute;
+  border-left: 1px dashed rgba(196, 181, 253, 0.28);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.seat-divider-tb {
+  position: absolute;
+  border-top: 1px dashed rgba(196, 181, 253, 0.28);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.table-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.layout-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border-dim);
+}
+
+.layout-btn {
+  padding: 4px 9px;
+  font-size: 11px;
+  border-radius: 7px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.layout-btn:hover {
+  color: var(--ink);
+  background: var(--elevated);
+  border-color: var(--border);
+}
+
+.layout-btn.is-active {
+  color: var(--violet);
+  background: var(--violet-soft);
+  border-color: rgba(196, 181, 253, 0.45);
+}
+
+.suggestion-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--violet-soft);
+  border: 1px solid rgba(196, 181, 253, 0.32);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.is-hidden {
+  display: none;
 }
 
 .table-card-img {
@@ -1210,6 +1338,10 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   let closedByPage = false;
   let deckDirty = false;
   let excludeDirty = false;
+  let roiDrawMode = false;
+  let roiDragStart = null;
+  let roiDragCurrent = null;
+  let roiPreviewEl = null;
 
   const connDot = document.getElementById("conn-dot");
   const connLabel = document.getElementById("conn-label");
@@ -1224,6 +1356,12 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   const camCanvas = document.getElementById("cam-canvas");
 
   const tableStage = document.getElementById("table-stage");
+  const layoutButtons = Array.prototype.slice.call(document.querySelectorAll("[data-layout]"));
+  const drawRoiBtn = document.getElementById("draw-roi-btn");
+  const clearRoiBtn = document.getElementById("clear-roi-btn");
+  const suggestionBar = document.getElementById("layout-suggestion-bar");
+  const suggestionText = document.getElementById("layout-suggestion-text");
+  const applySuggestionBtn = document.getElementById("apply-suggestion-btn");
   const railList = document.getElementById("rail-list");
   const railCount = document.getElementById("rail-count");
   const spotPreview = document.getElementById("spot-preview");
@@ -1295,16 +1433,148 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     });
   }
 
+  const LAYOUT_LABELS = {
+    "2p_lr": "2P Left / Right",
+    "2p_tb": "2P Top / Bottom",
+    solo: "Solo",
+    unset: "Unset",
+  };
+
   function setSuppressed(cardId, suppressed) {
     postJson("/v1/operator/suppress", { cardId: cardId, suppressed: suppressed }).catch(function (err) {
       showBanner("Suppress failed: " + err.message, false);
     });
   }
 
+  function setInstanceSuppressed(instanceId, suppressed) {
+    postJson("/v1/operator/suppress", { instanceId: instanceId, suppressed: suppressed }).catch(function (err) {
+      showBanner("Instance suppress failed: " + err.message, false);
+    });
+  }
+
+  function setLayout(layout) {
+    postJson("/v1/operator/config", { layout: layout })
+      .then(function () {
+        showBanner("Table layout set to " + (LAYOUT_LABELS[layout] || layout) + ".", true);
+      })
+      .catch(function (err) {
+        showBanner("Layout update failed: " + err.message, false);
+      });
+  }
+
+  function setTableRoi(roi) {
+    postJson("/v1/operator/config", { tableRoi: roi })
+      .then(function () {
+        showBanner(roi ? "Table ROI updated." : "Table ROI cleared.", true);
+      })
+      .catch(function (err) {
+        showBanner("Table ROI update failed: " + err.message, false);
+      });
+  }
+
+  function setRoiDrawMode(active) {
+    roiDrawMode = Boolean(active);
+    roiDragStart = null;
+    roiDragCurrent = null;
+    if (roiPreviewEl && roiPreviewEl.parentNode) {
+      roiPreviewEl.parentNode.removeChild(roiPreviewEl);
+    }
+    roiPreviewEl = null;
+    if (tableStage) tableStage.classList.toggle("is-drawing-roi", roiDrawMode);
+    if (drawRoiBtn) {
+      drawRoiBtn.textContent = roiDrawMode ? "Cancel ROI" : "Draw Table ROI";
+      drawRoiBtn.classList.toggle("btn-cyan", roiDrawMode);
+    }
+    if (roiDrawMode) {
+      showBanner("Drag one rectangle across the playmat on the preview below.", true);
+    }
+  }
+
+  function rectFromPoints(a, b) {
+    const x1 = Math.max(0, Math.min(1, Math.min(a.x, b.x)));
+    const y1 = Math.max(0, Math.min(1, Math.min(a.y, b.y)));
+    const x2 = Math.max(0, Math.min(1, Math.max(a.x, b.x)));
+    const y2 = Math.max(0, Math.min(1, Math.max(a.y, b.y)));
+    return [x1, y1, x2 - x1, y2 - y1];
+  }
+
+  function renderLayoutControls(snap) {
+    const activeLayout = typeof snap.layout === "string" ? snap.layout : "2p_tb";
+    for (let i = 0; i < layoutButtons.length; i += 1) {
+      const btn = layoutButtons[i];
+      const match = btn.getAttribute("data-layout") === activeLayout;
+      btn.classList.toggle("is-active", match);
+      btn.setAttribute("aria-pressed", match ? "true" : "false");
+    }
+    if (clearRoiBtn) {
+      clearRoiBtn.disabled = !Array.isArray(snap.tableRoi);
+    }
+    if (suggestionBar && suggestionText && applySuggestionBtn) {
+      const sug = snap.layoutSuggestion;
+      if (activeLayout === "unset" && sug && typeof sug.layout === "string") {
+        const pct = Math.round(Number(sug.overallPurity || 0) * 100);
+        const label = LAYOUT_LABELS[sug.layout] || sug.layout;
+        suggestionText.textContent = "Suggested layout: " + label + " (" + pct + "% purity)";
+        applySuggestionBtn.setAttribute("data-suggested-layout", sug.layout);
+        suggestionBar.classList.remove("is-hidden");
+      } else {
+        applySuggestionBtn.removeAttribute("data-suggested-layout");
+        suggestionBar.classList.add("is-hidden");
+      }
+    }
+  }
+
   function renderTable(snap) {
     if (!tableStage) return;
     const nodes = [];
     const spotId = snap.spotlight ? snap.spotlight.cardId : null;
+    const activeLayout = typeof snap.layout === "string" ? snap.layout : "2p_tb";
+    const roi = Array.isArray(snap.tableRoi) && snap.tableRoi.length === 4 ? snap.tableRoi : null;
+
+    if (roi) {
+      const rx = roi[0];
+      const ry = roi[1];
+      const rw = roi[2];
+      const rh = roi[3];
+      const dimSpecs = [
+        [0, 0, 1, ry],
+        [0, ry + rh, 1, Math.max(0, 1 - (ry + rh))],
+        [0, ry, rx, rh],
+        [rx + rw, ry, Math.max(0, 1 - (rx + rw)), rh],
+      ];
+      for (let i = 0; i < dimSpecs.length; i += 1) {
+        const d = dimSpecs[i];
+        if (d[2] <= 0.0005 || d[3] <= 0.0005) continue;
+        const shade = el("div", "roi-dim");
+        shade.style.left = (d[0] * 100) + "%";
+        shade.style.top = (d[1] * 100) + "%";
+        shade.style.width = (d[2] * 100) + "%";
+        shade.style.height = (d[3] * 100) + "%";
+        nodes.push(shade);
+      }
+      const roiBox = el("div", "table-roi-box");
+      roiBox.style.left = (rx * 100) + "%";
+      roiBox.style.top = (ry * 100) + "%";
+      roiBox.style.width = (rw * 100) + "%";
+      roiBox.style.height = (rh * 100) + "%";
+      roiBox.appendChild(el("div", "table-roi-tag", "Table ROI"));
+      nodes.push(roiBox);
+    }
+
+    const baseRect = roi || [0, 0, 1, 1];
+    if (activeLayout === "2p_lr") {
+      const div = el("div", "seat-divider-lr");
+      div.style.left = ((baseRect[0] + baseRect[2] * 0.5) * 100) + "%";
+      div.style.top = (baseRect[1] * 100) + "%";
+      div.style.height = (baseRect[3] * 100) + "%";
+      nodes.push(div);
+    } else if (activeLayout === "2p_tb") {
+      const div = el("div", "seat-divider-tb");
+      div.style.left = (baseRect[0] * 100) + "%";
+      div.style.top = ((baseRect[1] + baseRect[3] * 0.5) * 100) + "%";
+      div.style.width = (baseRect[2] * 100) + "%";
+      nodes.push(div);
+    }
 
     const excludeRects = Array.isArray(snap.excludeRects) ? snap.excludeRects : [];
     for (let i = 0; i < excludeRects.length; i += 1) {
@@ -1347,6 +1617,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       if (c.held) tile.classList.add("is-held");
       else if (c.tapped) tile.classList.add("is-tapped");
       if (spotId && c.cardId === spotId) tile.classList.add("is-spotlight");
+      if (c.suspectOverlay) tile.classList.add("is-suspect");
       if (c.suppressed) tile.classList.add("is-suppressed");
 
       tile.style.left = (box[0] * 100) + "%";
@@ -1383,6 +1654,8 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
 
       if (spotId && c.cardId === spotId) {
         tile.appendChild(el("div", "table-card-badge badge-violet", "ON AIR"));
+      } else if (c.suspectOverlay) {
+        tile.appendChild(el("div", "table-card-badge badge-rose", "SUSPECT HUD"));
       } else if (c.held) {
         tile.appendChild(el("div", "table-card-badge badge-rose", "HELD"));
       } else if (c.tapped) {
@@ -1390,11 +1663,15 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       }
 
       tile.addEventListener("click", function () {
+        if (roiDrawMode) return;
         spotlightCard(c.cardId, c.name);
       });
       nodes.push(tile);
     }
 
+    if (roiPreviewEl) {
+      nodes.push(roiPreviewEl);
+    }
     tableStage.replaceChildren.apply(tableStage, nodes);
   }
 
@@ -1402,6 +1679,8 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     if (!railList) return;
     const cards = Array.isArray(snap.cards) ? snap.cards : [];
     const spotId = snap.spotlight ? snap.spotlight.cardId : null;
+    const suppressedCards = Array.isArray(snap.suppressed) ? snap.suppressed : [];
+    const suppressedInstances = Array.isArray(snap.suppressedInstances) ? snap.suppressedInstances : [];
     if (railCount) railCount.textContent = String(cards.length) + " live";
 
     if (cards.length === 0) {
@@ -1448,8 +1727,15 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       } else {
         meta.appendChild(el("span", "pill pill-violet", "LOCKED"));
       }
-      if (c.suppressed) {
+      if (c.suspectOverlay) {
+        meta.appendChild(el("span", "pill pill-rose", "SUSPECT HUD"));
+      }
+      const isCardSuppressed = suppressedCards.indexOf(c.cardId) !== -1;
+      const isInstSuppressed = Boolean(c.instanceId) && suppressedInstances.indexOf(c.instanceId) !== -1;
+      if (isCardSuppressed) {
         meta.appendChild(el("span", "pill pill-rose", "SUPPRESSED"));
+      } else if (isInstSuppressed) {
+        meta.appendChild(el("span", "pill pill-rose", "INST HIDDEN"));
       }
       body.appendChild(meta);
 
@@ -1473,12 +1759,27 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       });
       actions.appendChild(spotBtn);
 
-      const supBtn = el("button", "btn-sm " + (c.suppressed ? "btn-cyan" : "btn-rose"), c.suppressed ? "Restore" : "Suppress");
+      const isCardSup = suppressedCards.indexOf(c.cardId) !== -1;
+      const supBtn = el("button", "btn-sm " + (isCardSup ? "btn-cyan" : "btn-rose"), isCardSup ? "Restore" : "Suppress");
       supBtn.type = "button";
       supBtn.addEventListener("click", function () {
-        setSuppressed(c.cardId, !c.suppressed);
+        setSuppressed(c.cardId, !isCardSup);
       });
       actions.appendChild(supBtn);
+
+      if (c.instanceId) {
+        const isInstSup = suppressedInstances.indexOf(c.instanceId) !== -1;
+        const instBtn = el(
+          "button",
+          "btn-sm " + (isInstSup ? "btn-cyan" : "btn-rose"),
+          isInstSup ? "Show instance" : "Hide instance"
+        );
+        instBtn.type = "button";
+        instBtn.addEventListener("click", function () {
+          setInstanceSuppressed(c.instanceId, !isInstSup);
+        });
+        actions.appendChild(instBtn);
+      }
 
       body.appendChild(actions);
       row.appendChild(body);
@@ -1556,6 +1857,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       excludeInput.value = rects.map(function (r) { return r.join(", "); }).join("\\n");
     }
 
+    renderLayoutControls(snap);
     renderTable(snap);
     renderRail(snap);
     renderSpotlightPreview(snap);
@@ -1708,6 +2010,89 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   }
 
   if (camBtn) camBtn.addEventListener("click", toggleBrowserCamera);
+
+  for (let i = 0; i < layoutButtons.length; i += 1) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        const layout = btn.getAttribute("data-layout");
+        if (layout) setLayout(layout);
+      });
+    })(layoutButtons[i]);
+  }
+  if (drawRoiBtn) {
+    drawRoiBtn.addEventListener("click", function () {
+      setRoiDrawMode(!roiDrawMode);
+    });
+  }
+  if (clearRoiBtn) {
+    clearRoiBtn.addEventListener("click", function () {
+      setRoiDrawMode(false);
+      setTableRoi(null);
+    });
+  }
+  if (applySuggestionBtn) {
+    applySuggestionBtn.addEventListener("click", function () {
+      const sugLayout = applySuggestionBtn.getAttribute("data-suggested-layout");
+      if (sugLayout) setLayout(sugLayout);
+    });
+  }
+  if (tableStage) {
+    function stagePoint(ev) {
+      const rect = tableStage.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width))),
+        y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / Math.max(1, rect.height))),
+      };
+    }
+    tableStage.addEventListener("pointerdown", function (ev) {
+      if (!roiDrawMode || ev.button !== 0) return;
+      ev.preventDefault();
+      roiDragStart = stagePoint(ev);
+      roiDragCurrent = roiDragStart;
+      if (tableStage.setPointerCapture) {
+        try { tableStage.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      if (!roiPreviewEl) {
+        roiPreviewEl = el("div", "roi-preview-box");
+        tableStage.appendChild(roiPreviewEl);
+      }
+      roiPreviewEl.style.left = (roiDragStart.x * 100) + "%";
+      roiPreviewEl.style.top = (roiDragStart.y * 100) + "%";
+      roiPreviewEl.style.width = "0%";
+      roiPreviewEl.style.height = "0%";
+    });
+    tableStage.addEventListener("pointermove", function (ev) {
+      if (!roiDrawMode || !roiDragStart || !roiPreviewEl) return;
+      roiDragCurrent = stagePoint(ev);
+      const r = rectFromPoints(roiDragStart, roiDragCurrent);
+      roiPreviewEl.style.left = (r[0] * 100) + "%";
+      roiPreviewEl.style.top = (r[1] * 100) + "%";
+      roiPreviewEl.style.width = (r[2] * 100) + "%";
+      roiPreviewEl.style.height = (r[3] * 100) + "%";
+    });
+    tableStage.addEventListener("pointerup", function (ev) {
+      if (!roiDrawMode || !roiDragStart || ev.button !== 0) return;
+      roiDragCurrent = stagePoint(ev);
+      const r = rectFromPoints(roiDragStart, roiDragCurrent);
+      setRoiDrawMode(false);
+      if (r[2] < 0.05 || r[3] < 0.05) {
+        showBanner("Table ROI selection cancelled (box too small).", false);
+        return;
+      }
+      setTableRoi([
+        Number(r[0].toFixed(4)),
+        Number(r[1].toFixed(4)),
+        Number(r[2].toFixed(4)),
+        Number(r[3].toFixed(4)),
+      ]);
+    });
+    tableStage.addEventListener("pointercancel", function () {
+      if (roiDrawMode) {
+        setRoiDrawMode(false);
+        showBanner("Table ROI selection cancelled.", false);
+      }
+    });
+  }
   if (camRate) {
     camRate.addEventListener("change", function () {
       if (!camStream) return;
@@ -1929,11 +2314,27 @@ def render_desk_html(display_name: str) -> str:
         '          <h2 class="panel-title">Live Digital Table View</h2>\n'
         '          <span class="panel-hint">Click any card to spotlight on /overlay</span>\n'
         "        </div>\n"
+        '        <div class="table-toolbar">\n'
+        '          <div class="layout-group" role="group" aria-label="Table layout">\n'
+        '            <button class="layout-btn" type="button" data-layout="2p_lr" aria-pressed="false">2P Left / Right</button>\n'
+        '            <button class="layout-btn" type="button" data-layout="2p_tb" aria-pressed="false">2P Top / Bottom</button>\n'
+        '            <button class="layout-btn" type="button" data-layout="solo" aria-pressed="false">Solo</button>\n'
+        '            <button class="layout-btn" type="button" data-layout="unset" aria-pressed="false">Unset</button>\n'
+        "          </div>\n"
+        '          <div class="row">\n'
+        '            <button id="draw-roi-btn" class="btn-sm" type="button">Draw Table ROI</button>\n'
+        '            <button id="clear-roi-btn" class="btn-sm" type="button">Clear ROI</button>\n'
+        "          </div>\n"
+        "        </div>\n"
+        '        <div id="layout-suggestion-bar" class="suggestion-bar is-hidden" role="status" aria-live="polite">\n'
+        '          <span id="layout-suggestion-text"></span>\n'
+        '          <button id="apply-suggestion-btn" class="btn-primary btn-sm" type="button">Apply suggested layout</button>\n'
+        "        </div>\n"
         '        <div id="table-stage" class="table-stage"></div>\n'
         '        <div class="legend">\n'
         '          <span class="legend-item"><span class="swatch swatch-violet"></span>Locked / On Air</span>\n'
         '          <span class="legend-item"><span class="swatch swatch-cyan"></span>Tapped / Rotated</span>\n'
-        '          <span class="legend-item"><span class="swatch swatch-rose"></span>Held / Occluded</span>\n'
+        '          <span class="legend-item"><span class="swatch swatch-rose"></span>Held / Suspect HUD</span>\n'
         "        </div>\n"
         "      </section>\n"
         '      <aside class="panel" aria-label="Live Cards Rail">\n'

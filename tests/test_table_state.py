@@ -637,3 +637,33 @@ def test_circular_wrap_exclude_rects_move_gate_and_non_finite_validation() -> No
     ):
         with pytest.raises(ValueError):
             TableStateConfig(**kwargs)
+
+
+def test_set_layout_refreshes_current_cards_and_drops_out_of_roi() -> None:
+    reducer = TableStateV2(TableLayout.preset("2p_lr"))
+    snaps = [
+        _make_snap(0, 0.0, "trk-1", card_id="IN", cx=250.0, cy=500.0, angle_deg=90.0),
+        _make_snap(0, 0.0, "trk-2", card_id="OUT", cx=880.0, cy=500.0, angle_deg=-90.0),
+    ]
+    reducer.step(_step(0, 0.0, snaps), frame_size=(1000, 1000))
+    snaps1 = [
+        _make_snap(1, 0.5, "trk-1", card_id="IN", cx=250.0, cy=500.0, angle_deg=90.0),
+        _make_snap(1, 0.5, "trk-2", card_id="OUT", cx=880.0, cy=500.0, angle_deg=-90.0),
+    ]
+    r1 = reducer.step(_step(1, 0.5, snaps1), frame_size=(1000, 1000))
+    assert len(r1.cards) == 2
+    assert all(c.settled and c.seat is not None and c.pose == "parallel" and c.tapped is False for c in r1.cards)
+
+    prev_epoch = reducer.epoch
+    ev = reducer.set_layout(
+        TableLayout.preset("2p_tb", table_roi=(0.10, 0.0, 0.55, 1.0), exclude_rects=((0.0, 0.0, 0.05, 0.2),)),
+        t_sec=1.0,
+    )
+    assert ev.kind == "table.layout" and ev.epoch == prev_epoch + 1
+    assert [c.card_id for c in reducer.cards] == ["IN"]
+    in_card = reducer.cards[0]
+    assert in_card.pose == "unknown"
+    assert in_card.tapped is None
+    assert in_card.seat is None
+    assert in_card.relative_angle_deg is None
+    assert in_card.settled is False

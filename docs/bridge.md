@@ -13,8 +13,8 @@ It serves three surfaces from one process:
 - **`/desk`**: Obsidian producer desk with a live 16:9 digital table view, live cards rail,
   decklist prior editor, exclusion-region masks, spotlight controls, and optional browser webcam
   push.
-- **`/events` and `/v1/*`**: Structured JSON and SSE API for custom overlays, Stream Deck
-  buttons, or capture scripts.
+- **`/events`, `/v2/events`, `/v1/*`, and `/v2/state`**: Structured JSON and SSE APIs for custom
+  overlays, Stream Deck buttons, or capture scripts.
 
 ## Quick start
 
@@ -58,6 +58,9 @@ Then open `http://127.0.0.1:8788/desk` and drive frames using **Start Browser Ca
 | `--fps HZ` | `2.0` | Analysis cadence in frames per second, clamped to `0.25..10.0`. |
 | `--decklist FILE` | none | Initial soft decklist prior (one card ID or card name per line; `#` comments allowed). |
 | `--allowlist-boost FLOAT` | `0.06` | Soft cosine boost applied to cards in the decklist prior (`0.0..0.5`). |
+| `--layout LAYOUT` | `2p_tb` | Physical seat layout preset (`2p_lr`, `2p_tb`, `solo`, or `unset`). |
+| `--table-roi X,Y,W,H` | none | Optional normalized table ROI box in `0..1` `X,Y,W,H` coordinates (cards outside the ROI are excluded). |
+| `--exclude-rect X,Y,W,H` | none | Repeatable normalized exclusion box in `0..1` `X,Y,W,H` coordinates (facecam or HUD overlay). |
 | `--host HOST` | `127.0.0.1` | Bind address (`0.0.0.0` opt-in only on a trusted LAN). |
 | `--port PORT` | `8788` | TCP listen port. |
 | `--enforce-loopback-host` | off | Enforce the loopback `Host` allowlist even when bound to `0.0.0.0` (recommended inside Docker). |
@@ -83,11 +86,18 @@ Example: `http://127.0.0.1:8788/overlay?corner=br&scale=1.15`
 
 - **Live Digital Table View**: Virtual 16:9 playmat showing each confirmed card at its normalized
   table coordinates and tilt angle. Cards are color-coded: violet (`#C4B5FD`) for locked or on-air,
-  cyan (`#5CE1E6`) for tapped or rotated, and rose (`#FF6B9D`) for held or occluded. Detected hand
-  boxes appear in rose, and configured `excludeRects` appear as dashed masks. Click any card on the
-  table to spotlight it on `/overlay`.
-- **Live Cards Rail**: Lists confirmed cards with confidence score, angle, state badges,
-  `externalIds`, and **Spotlight** / **Suppress** actions.
+  cyan (`#5CE1E6`) for tapped or rotated, and rose (`#FF6B9D`) for held, occluded, or suspect HUD
+  overlays. Detected hand boxes appear in rose, configured `excludeRects` appear as dashed masks,
+  and an active `tableRoi` dims outside-ROI margins with a dashed violet outline. Click any card on
+  the table to spotlight it on `/overlay`.
+- **Layout and Table ROI Setup**: Choose `2P Left / Right` (`2p_lr`), `2P Top / Bottom` (`2p_tb`),
+  `Solo` (`solo`), or `Unset` (`unset`) in two clicks; when layout is `unset` and a confident
+  suggestion is available, click **Apply suggested layout**. Use **Draw Table ROI** to drag a single
+  playmat rectangle on the 16:9 preview (or **Clear ROI** to remove it).
+- **Live Cards Rail**: Lists confirmed cards with confidence score, angle, state badges (including
+  a rose `SUSPECT HUD` pill when flagged), `externalIds`, **Spotlight**, card-wide **Suppress** /
+  **Restore**, and per-instance **Hide instance** / **Show instance** controls (hiding one copy such
+  as a HUD card without suppressing tabletop copies of the same card).
 - **On-Air Control Bar**: Shows the active spotlight preview with TTL countdown, **Clear Air**,
   manual card-ID pin, **Auto-Spotlight** toggle (with TTL and cooldown), **Decklist Prior** editor,
   and **Exclude Regions** editor (including a top-right facecam preset `[0.78, 0.0, 0.22, 0.28]`).
@@ -117,19 +127,34 @@ spotlights, and are `null` for `namesOnly` packs or missing external IDs.
 
 - `GET /v1/health`: Server status, version, loaded game, capture source, active SSE subscriber
   count, frame count, and target FPS.
-- `GET /v1/state`: Current `table.snapshot` `BridgeEventV1` envelope.
+- `GET /v1/state`: Current `table.snapshot` `BridgeEventV1` envelope (includes additive
+  `suppressedInstances` and `layoutSuggestion`, plus `instanceId` and `suspectOverlay` on cards).
+- `GET /v2/state`: Current V2 `table.snapshot` envelope (`schemaVersion: 2`, `seq`, `tMs`, `tSec`,
+  and payload containing `cards`, `layout`, `tableRoi`, `excludeRects`, `layoutSuggestion`,
+  `suspectOverlays`, `suppressedCardIds`, and `suppressedInstanceIds`) without consuming a
+  published SSE sequence number.
 - `GET /events`: Server-Sent Events stream (`text/event-stream`). Sends an immediate
   `table.snapshot` event on connect, live updates as they occur, and periodic `: keepalive`
   comments.
+- `GET /v2/events`: Version-2 Server-Sent Events stream backed by a bounded ring buffer (512
+  events). Supports `Last-Event-ID` replay when the requested sequence is still buffered; sends a
+  fresh `table.snapshot` when the header is absent, invalid, or evicted. Slow V2 SSE subscribers
+  drop the oldest queued events (matching V1). Emits `table.reset` on discontinuity or via the
+  Python API hook `BridgeState.reset_tracking()` instead of fake mass `card.left` events.
 - `POST /v1/frame`: Push one raw `image/jpeg`, `image/png`, or `image/webp` body, or JSON
   `{"imageBase64": "...", "tSec": 1.25}` (32 MiB body cap, 64 MP image cap). Runs detection,
   updates `BoardGraph`, broadcasts SSE events, and returns the updated `table.snapshot`.
 - `POST /v1/operator/spotlight`: `{"cardId": "...", "name": "...", "artUrl": "...", "ttlSec": 8}`
   (`name`, `artUrl`, and `ttlSec` optional; explicit `artUrl` must match the pack art origin).
 - `POST /v1/operator/clear`: Clear the active spotlight.
-- `POST /v1/operator/suppress`: `{"cardId": "...", "suppressed": true}`.
+- `POST /v1/operator/suppress`: Card-wide `{"cardId": "...", "suppressed": true}` or
+  instance-scoped `{"instanceId": "1:3", "suppressed": true}` (also accepts live
+  `{"trackId": "T<id>", "suppressed": true}`, case-insensitive or integer). Instance suppression hides
+  only that single copy from auto-spotlight and marks it suppressed across V1 and V2 state without
+  affecting other copies.
 - `POST /v1/operator/config`: Update any combination of `autoSpotlight`, `autoSpotlightTtlSec`,
-  `autoSpotlightCooldownSec`, `deckPrior`, `allowlistBoost`, and `excludeRects`.
+  `autoSpotlightCooldownSec`, `deckPrior`, `allowlistBoost`, `excludeRects`, `layout`, and
+  `tableRoi` (`[x, y, w, h]` normalized rects in JSON, or `tableRoi: null` to clear).
 
 ## `BridgeEventV1` SSE schema
 
