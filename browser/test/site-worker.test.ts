@@ -104,9 +104,38 @@ describe("tabletop.cv Cloudflare Worker", () => {
       expect(demoRes.status).toBe(301);
       expect(demoRes.headers.get("Location")).toBe(`https://${CANONICAL_HOST}/studio/?game=onepiece`);
     }
-    for (const host of ["tabletop.cv", "localhost", "127.0.0.1"]) {
+    for (const host of ["tabletop.cv", "preview-abc.tabletop.cv", "localhost", "127.0.0.1"]) {
       expect(redirectTarget(new URL(`http://${host}/studio/`))).toBeNull();
     }
+  });
+
+  it("sets X-Robots-Tag: noindex, nofollow on non-canonical preview hosts without redirecting, and omits it on tabletop.cv", async () => {
+    const assets = makeMemoryAssets({
+      "/studio/index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
+      "/studio/studio-worker.js": { body: "// worker", contentType: "text/javascript; charset=utf-8" },
+    });
+    const { ctx } = makeCtx();
+
+    const prodRes = await handleRequest(new Request("https://tabletop.cv/studio/"), { ASSETS: assets }, ctx);
+    expect(prodRes.status).toBe(200);
+    expect(prodRes.headers.get("X-Robots-Tag")).toBeNull();
+
+    const previewRes = await handleRequest(
+      new Request("https://preview-abc.tabletop.cv/studio/"),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.headers.get("Location")).toBeNull();
+    expect(previewRes.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+
+    const previewWorkerRes = await handleRequest(
+      new Request("https://preview-abc.tabletop.cv/studio/studio-worker.js"),
+      { ASSETS: assets },
+      ctx,
+    );
+    expect(previewWorkerRes.status).toBe(200);
+    expect(previewWorkerRes.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
   });
 
   it("301 redirects legacy /demo and /demo/* routes to /studio/ preserving query strings", async () => {
@@ -632,15 +661,24 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     const studioNav = studioHtml.match(/<nav class="tcv-nav"[\s\S]*?<\/nav>/)?.[0] ?? "";
     expect(Array.from(studioNav.matchAll(/<a\b[^>]*>([^<]+)<\/a>/g), (m) => m[1])).toEqual(["Studio", "Docs", "GitHub"]);
     expect(existsSync(join(out, "studio", "studio.js"))).toBe(true);
+    expect(existsSync(join(out, "studio", "studio-worker.js"))).toBe(true);
     expect(existsSync(join(out, "studio", "studio.css"))).toBe(true);
 
-    // Security & CSS regression checks for /packs/ and /studio/.
+    // Security, worker isolation, cursor & CSS regression checks for /packs/ and /studio/.
+    const wranglerText = readFileSync(join(siteRoot, "wrangler.jsonc"), "utf-8");
+    expect(wranglerText).toContain('"workers_dev": false');
+    expect(wranglerText).toContain('"preview_urls": true');
+
     const studioCss = readFileSync(join(out, "studio", "studio.css"), "utf-8");
     expect(studioCss).toContain("width: fit-content");
     expect(studioCss).toContain("--error-fg");
     expect(studioCss).toContain(".studio-rail-section,\n.studio-card,\n.studio-card-preview {\n  padding: 18px;\n}");
     expect(studioCss).toContain(".studio-art-frame--landscape");
     expect(studioCss).toContain("max-height: 170px;");
+    expect(studioCss).toContain("pointer-events: none;");
+    expect(studioCss).not.toContain("cursor: crosshair");
+    expect(studioCss).not.toContain("crosshair");
+
     const studioTs = readFileSync(join(siteRoot, "studio", "studio.ts"), "utf-8");
     expect(studioTs).toContain("resolvePackCardArtUrl");
     expect(studioTs).toContain("suppressAutoSample: true");
@@ -648,29 +686,46 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioTs).toContain("lastStateByCardId");
     expect(studioTs).toContain("hoverPill.offsetWidth");
     expect(studioTs).toContain("canonicalStateLabel");
-    expect(studioTs).toContain("universal-v0.24");
-    expect(studioTs).toContain("LazyRangeSpatialIndex");
-    expect(studioTs).toContain("stripQtyPrefix");
     expect(studioTs).toContain("sampleClip");
-    expect(studioTs).toContain("allowlistMode: \"boost\"");
-    expect(studioTs).toContain("board-graph.js");
-    expect(studioTs).toContain("boardGraph: new BoardGraph()");
-    expect(studioTs).toContain("confirmFrames: 1");
-    expect(studioTs).toContain("step.boardStep");
-    expect(studioTs).toContain("byDetIndex.get(detIndex)");
-    expect(studioTs).toContain("snap.lockedCardId");
-    expect(studioTs).toContain("activeScanner?.reset()");
+    expect(studioTs).toContain("studio-worker.js");
+    expect(studioTs).toContain("isInVideoControlsBand");
+    expect(studioTs).toContain("reconcileSelectedBoxIndex");
+    expect(studioTs).toContain("messageerror");
+    expect(studioTs).toContain("dblclick");
+    expect(studioTs).toContain("adaptiveLoopDelayMs");
+    expect(studioTs).toContain("requestAnimationFrame");
+    expect(studioTs).toContain("scheduler.yield");
+    expect(studioTs).not.toContain("setInterval");
+    expect(studioTs).not.toContain("crosshair");
     expect(studioTs).not.toContain("innerHTML");
     expect(studioTs).toContain("!resolvedGameParam && activeSampleGames.has(\"riftbound\")");
-    expect(studioTs).toContain("detectorInFlight");
-    expect(studioTs).toContain("embedderInFlight");
-    expect(studioTs).toContain("remoteBundleInFlight");
     expect(studioTs).toContain("engineLoadToken");
-    expect(studioTs).toContain("lazy.totalBytes !== bundle.spatialBytes");
-    expect(studioTs).toContain("validatePackCatalog(catBytes, manifest.catalog)");
-    expect(studioTs).toContain("validatePackBankBytes(bankBytes, bankRef");
     expect(studioTs).toContain("analyzeVideo.onerror = () =>");
     expect(studioTs).not.toContain("loadRelease(");
+    expect(studioTs).not.toContain("configureOrt");
+
+    const studioWorkerTs = readFileSync(join(siteRoot, "studio", "studio-worker.ts"), "utf-8");
+    expect(studioWorkerTs).toContain("configureOrt");
+    expect(studioWorkerTs).toContain("universal-v0.24");
+    expect(studioWorkerTs).toContain("LazyRangeSpatialIndex");
+    expect(studioWorkerTs).toContain("allowlistMode: \"boost\"");
+    expect(studioWorkerTs).toContain("board-graph.js");
+    expect(studioWorkerTs).toContain("boardGraph: new BoardGraph()");
+    expect(studioWorkerTs).toContain("confirmFrames: 1");
+    expect(studioWorkerTs).toContain("step.boardStep");
+    expect(studioWorkerTs).toContain("byDetIndex.get(detIndex)");
+    expect(studioWorkerTs).toContain("snap.lockedCardId");
+    expect(studioWorkerTs).toContain("activeScanner?.reset()");
+    expect(studioWorkerTs).toContain("detectorInFlight");
+    expect(studioWorkerTs).toContain("embedderInFlight");
+    expect(studioWorkerTs).toContain("remoteBundleInFlight");
+    expect(studioWorkerTs).toContain("lazy.totalBytes !== bundle.spatialBytes");
+    expect(studioWorkerTs).toContain("validatePackCatalog(catBytes, val.manifest.catalog)");
+    expect(studioWorkerTs).toContain("validatePackBankBytes(bankBytes, bankRef");
+    expect(studioWorkerTs).toContain("buildBrowserPack");
+    expect(studioWorkerTs).toContain("requestAdapter");
+    expect(studioWorkerTs).not.toContain("innerHTML");
+    expect(studioWorkerTs).not.toContain("loadRelease(");
     const siteCssCheck = readFileSync(join(publicDir, "site.css"), "utf-8");
     expect(siteCssCheck).toContain("grid-template-columns: repeat(3, minmax(0, 1fr));");
     expect(siteCssCheck).toContain("@container (max-width: 260px)");

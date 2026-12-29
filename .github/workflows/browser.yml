@@ -52,7 +52,7 @@ jobs:
           run=true
           if [ "$EVENT" = pull_request ] && git rev-parse --verify -q HEAD^1 > /dev/null; then
             files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
-            if [ -n "$files" ] && ! grep -qE '^(browser/|cardvision/(bank|cdn|core|detect|geometric|infer|recognize|spatial)/|cardvision/cli\.py$|docs/hover-spec\.|docs/hover-map\.md$|pyproject\.toml$|requirements-lock\.txt$|tests/(test_browser_|test_cdn_node_|test_spatial\.py|toy_)|\.github/workflows/browser\.yml$)' <<<"$files"; then
+            if [ -n "$files" ] && ! grep -qE '^(browser/|site/|cardvision/(bank|cdn|core|detect|geometric|infer|recognize|spatial)/|cardvision/cli\.py$|docs/hover-spec\.|docs/hover-map\.md$|pyproject\.toml$|requirements-lock\.txt$|tests/(test_browser_|test_cdn_node_|test_spatial\.py|toy_)|\.github/workflows/browser\.yml$)' <<<"$files"; then
               run=false
             fi
           fi
@@ -85,6 +85,9 @@ jobs:
       - name: Type-check and run the browser runtime's tests
         working-directory: browser
         run: npm test
+      - name: Type-check Studio and Cloudflare Worker sources
+        working-directory: browser
+        run: npm run typecheck:site
       - name: Build
         working-directory: browser
         run: npm run build
