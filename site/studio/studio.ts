@@ -9,6 +9,7 @@ import {
   type BrowserPackItem,
   type BuiltBrowserPack,
 } from "../../browser/src/bank-writer.js";
+import { BoardGraph, type BoardStepResult, type TrackSnapshot } from "../../browser/src/board-graph.js";
 import { type Point, type Quad } from "../../browser/src/boxes.js";
 import { analysisSize } from "../../browser/src/capture.js";
 import { HAND_CLASS } from "../../browser/src/detector/decode.js";
@@ -379,6 +380,7 @@ let boostRawLines: string[] = [];
 let boostedCardIds = new Set<string>();
 let lastBuiltPack: BuiltBrowserPack | null = null;
 let lastAnalysis: FrameAnalysis | null = null;
+let lastBoardStep: BoardStepResult | null = null;
 let lastStageBoxes: StageBox[] = [];
 let lastStageFrameSize: { width: number; height: number } | null = null;
 let hoveredBoxIdx: number | null = null;
@@ -985,7 +987,7 @@ async function ensureActiveEngine(): Promise<ActiveEngine | null> {
   if (activeEngine && activeEngine.key === choice) return activeEngine;
 
   showError(analyzeError, null);
-  activeScanner = null;
+  clearActiveScanner();
   resetTimelineUi();
   const statusProgress = (msg: string) => {
     if (isCurrent()) setStatus("busy", msg);
@@ -1048,6 +1050,7 @@ gameSelect.addEventListener("change", () => {
   const token = engineLoadToken;
   activeEngine = null;
   lastAnalysis = null;
+  lastBoardStep = null;
   lastStageBoxes = [];
   lastHandPolys = [];
   lastStageFrameSize = null;
@@ -1055,7 +1058,7 @@ gameSelect.addEventListener("change", () => {
   selectedBoxIdx = null;
   selectedCardId = null;
   seekHighlight = null;
-  activeScanner = null;
+  clearActiveScanner();
   resetDecklistBoost();
   resetTimelineUi();
   clearCanvas();
@@ -1260,13 +1263,32 @@ function normalizeSampleMetaLine(cardId: string, rawStateLabel: string, state: "
   return `${cardId} · ${base}`;
 }
 
-function stageBoxesFromAnalysis(analysis: FrameAnalysis): StageBox[] {
+function stageBoxesFromAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepResult | null): StageBox[] {
   const w = analysis.frame.width;
-  return analysis.boxes.map((box) => {
-    const state = boxState(box);
+  return analysis.boxes.map((box, detIndex) => {
     const quad = displayQuad(box, w);
     const tiltDeg = box.quad ? Math.abs(quadTiltDeg(box.quad)) : 0;
-    if (box.face && box.face.accepted && box.face.cardId) {
+    const rawAccepted = Boolean(box.face && box.face.accepted && box.face.cardId);
+    const snap: TrackSnapshot | undefined =
+      box.cls !== HAND_CLASS ? boardStep?.byDetIndex.get(detIndex) : undefined;
+    if (snap && snap.confirmed && snap.lockedCardId) {
+      const state: "lock" | "rot" = tiltDeg >= 12 ? "rot" : "lock";
+      const useRawSim = rawAccepted && box.face?.cardId === snap.lockedCardId;
+      const pct = Math.round((useRawSim ? box.face!.similarity : snap.lockConfidence) * 100);
+      return {
+        quad,
+        state,
+        cardId: snap.lockedCardId,
+        name: snap.lockedName ?? snap.lockedCardId,
+        confidenceLabel: `${pct}%`,
+        metaLine: tiltDeg >= 12 ? `${snap.lockedCardId} · ${pct}% · ${Math.round(tiltDeg)}°` : `${snap.lockedCardId} · ${pct}%`,
+        tiltDeg,
+        sampleThumb: null,
+        landscape: false,
+      };
+    }
+    const state = boxState(box);
+    if (rawAccepted && box.face && box.face.cardId) {
       const pct = Math.round(box.face.similarity * 100);
       return {
         quad,
@@ -1442,9 +1464,9 @@ function drawStageBoxes(boxes: readonly StageBox[], w: number, h: number): void 
   }
 }
 
-function drawAnalysis(analysis: FrameAnalysis): void {
+function drawAnalysis(analysis: FrameAnalysis, boardStep?: BoardStepResult | null): void {
   lastHandPolys = [];
-  lastStageBoxes = stageBoxesFromAnalysis(analysis);
+  lastStageBoxes = stageBoxesFromAnalysis(analysis, boardStep);
   lastStageFrameSize = { width: analysis.frame.width, height: analysis.frame.height };
   drawStageBoxes(lastStageBoxes, analysis.frame.width, analysis.frame.height);
 }
@@ -1926,6 +1948,11 @@ analyzeVideo.addEventListener("play", () => {
 
 // ---- Media lifecycle (image, video, webcam) ----------------------------------
 
+function clearActiveScanner(): void {
+  activeScanner?.reset();
+  activeScanner = null;
+}
+
 function stopMedia(): void {
   engineLoadToken += 1;
   webcamStartToken += 1;
@@ -1959,10 +1986,11 @@ function stopMedia(): void {
   selectedCardId = null;
   seekHighlight = null;
   lastAnalysis = null;
+  lastBoardStep = null;
   lastStageBoxes = [];
   lastHandPolys = [];
   lastStageFrameSize = null;
-  activeScanner = null;
+  clearActiveScanner();
   clearCanvas();
   renderDetectedList([]);
   resetSelectedCard();
@@ -2287,6 +2315,7 @@ async function analyzeCurrentImage(): Promise<void> {
     });
     if (token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== "image") return;
     lastAnalysis = result;
+    lastBoardStep = null;
     drawAnalysis(result);
     const firstAcceptedIdx = lastStageBoxes.findIndex((b) => b.cardId !== null);
     if (firstAcceptedIdx >= 0) {
@@ -2328,7 +2357,8 @@ async function analyzeVideoStep(): Promise<void> {
     if (!engine || token !== engineLoadToken || gameSelect.value !== choice || mediaMode !== modeAtStart) return;
     if (!activeScanner) {
       activeScanner = new CardAppearanceScanner(engine.pipeline, {
-        confirmFrames: activeSampleKey !== null ? 1 : 2,
+        boardGraph: new BoardGraph(),
+        confirmFrames: 1,
         confirmWindowSec: 3.0,
         disappearAfterSec: 4.0,
         ...currentAllowlistOpts(),
@@ -2346,7 +2376,8 @@ async function analyzeVideoStep(): Promise<void> {
     if (step.analysis) {
       seekHighlight = null;
       lastAnalysis = step.analysis;
-      drawAnalysis(step.analysis);
+      lastBoardStep = step.boardStep ?? null;
+      drawAnalysis(step.analysis, lastBoardStep);
       for (const item of lastStageBoxes) {
         if (item.cardId && item.state !== "hand") {
           lastStateByCardId.set(item.cardId, { state: item.state, tiltDeg: item.tiltDeg });
@@ -2553,7 +2584,7 @@ btnWebcamMirror.addEventListener("click", () => {
   webcamMirrored = !webcamMirrored;
   analyzeVideo.dataset.mirror = String(webcamMirrored);
   btnWebcamMirror.setAttribute("aria-pressed", String(webcamMirrored));
-  if (lastAnalysis) drawAnalysis(lastAnalysis);
+  if (lastAnalysis) drawAnalysis(lastAnalysis, lastBoardStep);
 });
 
 btnWebcamStop.addEventListener("click", () => {

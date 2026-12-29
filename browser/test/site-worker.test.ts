@@ -653,6 +653,14 @@ describe("tabletop.cv brand system, landing page & build guardrails", () => {
     expect(studioTs).toContain("stripQtyPrefix");
     expect(studioTs).toContain("sampleClip");
     expect(studioTs).toContain("allowlistMode: \"boost\"");
+    expect(studioTs).toContain("board-graph.js");
+    expect(studioTs).toContain("boardGraph: new BoardGraph()");
+    expect(studioTs).toContain("confirmFrames: 1");
+    expect(studioTs).toContain("step.boardStep");
+    expect(studioTs).toContain("byDetIndex.get(detIndex)");
+    expect(studioTs).toContain("snap.lockedCardId");
+    expect(studioTs).toContain("activeScanner?.reset()");
+    expect(studioTs).not.toContain("innerHTML");
     expect(studioTs).toContain("!resolvedGameParam && activeSampleGames.has(\"riftbound\")");
     expect(studioTs).toContain("detectorInFlight");
     expect(studioTs).toContain("embedderInFlight");
