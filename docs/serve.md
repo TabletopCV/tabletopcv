@@ -144,7 +144,8 @@ docker run --rm -p 127.0.0.1:8787:8787 \
 ```
 
 The container uses `ENTRYPOINT ["tabletopcv"]`, so you can override `CMD` to pass multiple
-`--pack` arguments or launch `tabletopcv bridge` from the same image. See
+`--pack` arguments or launch `tabletopcv bridge` from the same image. Upgrading from `0.23.0`:
+custom `docker run` commands must now include the `serve` subcommand (for example `tabletopcv-serve serve --weights ...`) because `serve` moved from `ENTRYPOINT` into default `CMD`. See
 [examples/api-integrations/README.md](../examples/api-integrations/README.md) for zero-dependency
 Python (`recognize-frame.py`) and Node.js 20+ (`timeline-to-chapters.mjs`) integration scripts.
 

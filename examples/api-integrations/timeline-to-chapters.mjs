@@ -4,14 +4,19 @@
 // Usage:
 //   node timeline-to-chapters.mjs <video.mp4> [--url http://127.0.0.1:8787]
 //     [--game NAME] [--deck deck.txt] [--every 0.5] [--allowlist-mode boost|filter]
-//     [--allowlist-boost FLOAT] [--confirm-frames N] [--no-board-graph]
+//     [--allowlist-boost FLOAT] [--confirm-frames N] [--timeout SEC] [--no-board-graph]
 //     [--csv out.csv] [--json out.json]
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
 const DEFAULT_URL = "http://127.0.0.1:8787";
+const DEFAULT_TIMEOUT_SEC = 120;
+const MAX_VIDEO_RAW_BYTES = 128 * 1024 * 1024;
+const MAX_VIDEO_JSON_BYTES = 96 * 1024 * 1024;
+const MAX_DECK_PRIOR_ITEMS = 512;
+const MAX_DECK_PRIOR_ITEM_LENGTH = 128;
 const CSV_HEADERS = [
   "quantity",
   "name",
@@ -45,6 +50,7 @@ function printUsage(stream = process.stderr) {
       "  --allowlist-mode MODE    boost or filter when --deck is set (default: boost)",
       "  --allowlist-boost FLOAT  Soft cosine boost in boost mode (0.0 to 0.5)",
       "  --confirm-frames N       Override BoardGraph/scanner confirmation frames",
+      `  --timeout SEC            HTTP request timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC})`,
       "  --no-board-graph         Disable boardGraph multi-frame consensus pooling",
       "  --csv FILE               Write Decklog/spreadsheet-ready CSV to FILE",
       "  --json FILE              Write full JSON response to FILE",
@@ -55,7 +61,10 @@ function printUsage(stream = process.stderr) {
 }
 
 function validateBaseUrl(rawUrl) {
-  const cleaned = rawUrl.trim().replace(/\/+$/, "");
+  let cleaned = rawUrl.trim();
+  while (cleaned.endsWith("/")) {
+    cleaned = cleaned.slice(0, -1);
+  }
   let parsed;
   try {
     parsed = new URL(cleaned);
@@ -68,7 +77,21 @@ function validateBaseUrl(rawUrl) {
   if (parsed.username || parsed.password) {
     throw new Error(`invalid --url ${JSON.stringify(rawUrl)}: credentials in URL are not allowed`);
   }
+  if (parsed.search || parsed.hash || cleaned.includes("?") || cleaned.includes("#")) {
+    throw new Error(`invalid --url ${JSON.stringify(rawUrl)}: query strings and fragments are not allowed`);
+  }
   return cleaned;
+}
+
+function parseStrictNumber(raw, flagName) {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new Error(`${flagName} must be a non-empty number, got ${JSON.stringify(raw)}`);
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value)) {
+    throw new Error(`${flagName} must be a finite number, got ${JSON.stringify(raw)}`);
+  }
+  return value;
 }
 
 function readDeckPrior(filePath) {
@@ -81,9 +104,16 @@ function readDeckPrior(filePath) {
       continue;
     }
     const cleaned = trimmed.replace(/^\d+[xX]?\s+/, "").trim();
-    if (cleaned && !seen.has(cleaned)) {
-      seen.add(cleaned);
-      items.push(cleaned);
+    if (!cleaned || seen.has(cleaned)) {
+      continue;
+    }
+    if (cleaned.length > MAX_DECK_PRIOR_ITEM_LENGTH) {
+      throw new Error(`deckPrior entry exceeds maximum length ${MAX_DECK_PRIOR_ITEM_LENGTH}`);
+    }
+    seen.add(cleaned);
+    items.push(cleaned);
+    if (items.length > MAX_DECK_PRIOR_ITEMS) {
+      throw new Error(`deckPrior exceeds maximum of ${MAX_DECK_PRIOR_ITEMS} items`);
     }
   }
   return items;
@@ -117,7 +147,7 @@ function formatChapters(appearances, fallbackChapters) {
 function csvCell(value) {
   let text = value === null || value === undefined ? "" : String(value);
   // Neutralize spreadsheet formula triggers even when preceded by ASCII whitespace.
-  if (/^[\t\r\n ]*[=+\-@\t\r]/.test(text)) {
+  if (/^[ \t\r\n]*[=+\-@]|^[\t\r]/.test(text)) {
     text = `'${text}`;
   }
   if (/[",\r\n]/.test(text) || /^\s|\s$/.test(text)) {
@@ -193,6 +223,7 @@ async function main() {
         "allowlist-mode": { type: "string", default: "boost" },
         "allowlist-boost": { type: "string" },
         "confirm-frames": { type: "string" },
+        timeout: { type: "string", default: String(DEFAULT_TIMEOUT_SEC) },
         "no-board-graph": { type: "boolean", default: false },
         csv: { type: "string" },
         json: { type: "string" },
@@ -223,34 +254,45 @@ async function main() {
   let every;
   let allowlistBoost;
   let confirmFrames;
+  let timeoutSec;
   const allowlistMode = values["allowlist-mode"];
   const boardGraph = !values["no-board-graph"];
 
   try {
     baseUrl = validateBaseUrl(values.url);
-    every = Number(values.every);
-    if (!Number.isFinite(every) || every <= 0) {
+    every = parseStrictNumber(values.every, "--every");
+    if (every <= 0) {
       throw new Error(`--every must be a positive number, got ${JSON.stringify(values.every)}`);
+    }
+    timeoutSec = parseStrictNumber(values.timeout, "--timeout");
+    if (timeoutSec <= 0) {
+      throw new Error(`--timeout must be a positive number, got ${JSON.stringify(values.timeout)}`);
     }
     if (allowlistMode !== "boost" && allowlistMode !== "filter") {
       throw new Error(`--allowlist-mode must be 'boost' or 'filter', got ${JSON.stringify(allowlistMode)}`);
     }
     if (values["allowlist-boost"] !== undefined) {
-      allowlistBoost = Number(values["allowlist-boost"]);
-      if (!Number.isFinite(allowlistBoost) || allowlistBoost < 0 || allowlistBoost > 0.5) {
+      allowlistBoost = parseStrictNumber(values["allowlist-boost"], "--allowlist-boost");
+      if (allowlistBoost < 0 || allowlistBoost > 0.5) {
         throw new Error("--allowlist-boost must be between 0.0 and 0.5");
       }
     }
     if (values["confirm-frames"] !== undefined) {
-      confirmFrames = Number(values["confirm-frames"]);
+      confirmFrames = parseStrictNumber(values["confirm-frames"], "--confirm-frames");
       if (!Number.isInteger(confirmFrames) || confirmFrames < 1) {
         throw new Error(`--confirm-frames must be an integer >= 1, got ${JSON.stringify(values["confirm-frames"])}`);
       }
     }
-    videoBytes = readFileSync(videoPath);
     if (values.deck !== undefined) {
       deckPrior = readDeckPrior(values.deck);
     }
+    const maxVideoBytes = deckPrior !== null ? MAX_VIDEO_JSON_BYTES : MAX_VIDEO_RAW_BYTES;
+    const videoSize = statSync(videoPath).size;
+    if (videoSize > maxVideoBytes) {
+      const label = deckPrior !== null ? "96 MiB (JSON base64 limit with --deck)" : "128 MiB";
+      throw new Error(`video file size (${videoSize} bytes) exceeds ${label} limit`);
+    }
+    videoBytes = readFileSync(videoPath);
   } catch (err) {
     process.stderr.write(`timeline-to-chapters: ${err.message}\n`);
     process.exit(1);
@@ -298,6 +340,7 @@ async function main() {
       method: "POST",
       headers: reqHeaders,
       body: reqBody,
+      signal: AbortSignal.timeout(Math.ceil(timeoutSec * 1000)),
     });
     rawText = await response.text();
   } catch (err) {
@@ -309,7 +352,7 @@ async function main() {
     let detail = rawText.trim();
     try {
       const errDoc = JSON.parse(rawText);
-      if (errDoc?.error) {
+      if (errDoc && typeof errDoc === "object" && errDoc.error && typeof errDoc.error === "object") {
         detail = `${errDoc.error.code || "HTTP_ERROR"}: ${errDoc.error.message || detail}`;
       }
     } catch {
@@ -335,14 +378,19 @@ async function main() {
     process.stderr.write("timeline-to-chapters: no cards confirmed\n");
   }
 
-  if (values.csv !== undefined) {
-    const csvText = buildDecklistCsv(appearances);
-    writeFileSync(values.csv, csvText, "utf8");
-    process.stderr.write(`Wrote CSV to ${values.csv}\n`);
-  }
-  if (values.json !== undefined) {
-    writeFileSync(values.json, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-    process.stderr.write(`Wrote JSON to ${values.json}\n`);
+  try {
+    if (values.csv !== undefined) {
+      const csvText = buildDecklistCsv(appearances);
+      writeFileSync(values.csv, csvText, "utf8");
+      process.stderr.write(`Wrote CSV to ${values.csv}\n`);
+    }
+    if (values.json !== undefined) {
+      writeFileSync(values.json, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+      process.stderr.write(`Wrote JSON to ${values.json}\n`);
+    }
+  } catch (err) {
+    process.stderr.write(`timeline-to-chapters: failed writing output file: ${err.message}\n`);
+    process.exit(1);
   }
   process.stderr.write(
     `game=${data.game} duration=${data.durationSec}s appearances=${appearances.length} boardGraph=${boardGraph}\n`,

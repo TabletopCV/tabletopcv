@@ -14,7 +14,7 @@
 #   docker run --rm -p 127.0.0.1:8788:8788 \
 #     -v "$WEIGHTS:/data/weights:ro" \
 #     -v "$PACK:/data/pack:ro" \
-#     tabletopcv-serve bridge --host 0.0.0.0 --port 8788 --weights /data/weights --pack /data/pack
+#     tabletopcv-serve bridge --host 0.0.0.0 --port 8788 --enforce-loopback-host --weights /data/weights --pack /data/pack
 
 FROM python:3.12-slim
 

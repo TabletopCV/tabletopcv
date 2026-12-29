@@ -216,6 +216,12 @@ def _start_timeline_stub() -> tuple[ThreadingHTTPServer, str, list[dict[str, Any
                         "boxes": [],
                         "active": False,
                     },
+                    {"cardId": "C-003", "name": "+SUM(1,1)", "tFirstSec": 70.0, "tLastSec": 71.0, "sightings": 1, "bestScore": 0.8, "box": [0.1, 0.1, 0.1, 0.1], "boxes": [], "active": False},
+                    {"cardId": "C-004", "name": "-1+2", "tFirstSec": 72.0, "tLastSec": 73.0, "sightings": 1, "bestScore": 0.8, "box": [0.1, 0.1, 0.1, 0.1], "boxes": [], "active": False},
+                    {"cardId": "C-005", "name": "@mention", "tFirstSec": 74.0, "tLastSec": 75.0, "sightings": 1, "bestScore": 0.8, "box": [0.1, 0.1, 0.1, 0.1], "boxes": [], "active": False},
+                    {"cardId": "C-006", "name": "\tTab", "tFirstSec": 76.0, "tLastSec": 77.0, "sightings": 1, "bestScore": 0.8, "box": [0.1, 0.1, 0.1, 0.1], "boxes": [], "active": False},
+                    {"cardId": "C-007", "name": "\rCR", "tFirstSec": 78.0, "tLastSec": 79.0, "sightings": 1, "bestScore": 0.8, "box": [0.1, 0.1, 0.1, 0.1], "boxes": [], "active": False},
+                    {"cardId": "C-008", "name": "  =1+1", "tFirstSec": 80.0, "tLastSec": 81.0, "sightings": 1, "bestScore": 0.8, "box": [0.1, 0.1, 0.1, 0.1], "boxes": [], "active": False},
                 ],
                 "chapters": "0:02 Sol Ring\n0:18 Sol Ring\n1:05 =CMD|' /C calc'!A0",
             }
@@ -257,7 +263,6 @@ def test_dockerignore_excludes_heavy_and_private_paths():
     for expected in (
         ".git",
         ".venv*",
-        ".worktrees",
         "browser/",
         "site/",
         "extension/",
@@ -279,10 +284,13 @@ def test_docker_compose_loopback_and_profiles():
     assert "serve:" in text
     assert "bridge:" in text
     assert "- bridge" in text
+    assert "- --enforce-loopback-host" in text
     assert ":/data/weights:ro" in text
     assert ":/data/pack:ro" in text
     assert '"127.0.0.1:8787:8787"' in text
     assert '"127.0.0.1:8788:8788"' in text
+    assert "/tmp:size=512m,noexec,nosuid,nodev" in text
+    assert "/tmp:size=64m,noexec,nosuid,nodev" in text
     assert "read_only: true" in text
     assert "no-new-privileges:true" in text
     assert "cap_drop:" in text and "- ALL" in text
@@ -298,7 +306,7 @@ def test_recognize_frame_script_raw_deck_json_and_errors(tmp_path: Path):
     img = tmp_path / "sample.png"
     img.write_bytes(_png_bytes())
     deck = tmp_path / "deck.txt"
-    deck.write_text("# sample deck\n\n4 Sol Ring\nC-002\n", encoding="utf-8")
+    deck.write_text("# sample deck\n\n4 Sol Ring\nJace, the Mind Sculptor\nC-002\n", encoding="utf-8")
 
     server, base_url, pipe = _start_recognize_stub()
     try:
@@ -340,7 +348,7 @@ def test_recognize_frame_script_raw_deck_json_and_errors(tmp_path: Path):
         doc = json.loads(deck_run.stdout)
         assert doc["game"] == "mtg"
         assert doc["cards"][0]["cardId"] == "C-001"
-        assert pipe.last_allowlist == ["Sol Ring", "C-002"]
+        assert pipe.last_allowlist == ["Sol Ring", "Jace, the Mind Sculptor", "C-002"]
         assert pipe.last_mode == "filter"
 
         err_run = subprocess.run(
@@ -352,17 +360,48 @@ def test_recognize_frame_script_raw_deck_json_and_errors(tmp_path: Path):
         assert err_run.returncode != 0
         assert "UNKNOWN_GAME" in err_run.stderr
 
-        bad_scheme = subprocess.run(
-            [sys.executable, str(RECOGNIZE_SCRIPT), str(img), "--url", "file:///etc/passwd"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert bad_scheme.returncode != 0
-        assert "invalid --url" in bad_scheme.stderr
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://user:pass@127.0.0.1:8787",
+            "http://127.0.0.1:8787?foo=1",
+            "http://127.0.0.1:8787#frag",
+        ):
+            bad_run = subprocess.run(
+                [sys.executable, str(RECOGNIZE_SCRIPT), str(img), "--url", bad_url],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert bad_run.returncode != 0, bad_url
+            assert "invalid --url" in bad_run.stderr
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_recognize_frame_rejects_dot_segment_ids_and_strips_control_chars():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("recognize_frame_mod", RECOGNIZE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    links = mod.format_external_links(
+        "C-999",
+        {
+            "scryfallId": "..",
+            "tcgdexId": ".",
+            "tcgdexPath": "swsh/../bad",
+            "lorcastId": "crd\n123",
+            "note\x1bkey": "ok\x07val\nline2",
+        },
+    )
+    assert not any("scryfall.com" in item for item in links)
+    assert not any("tcgdex" in item for item in links)
+    assert not any("lorcast.com" in item for item in links)
+    assert links == ["notekey=okvalline2"]
+    assert mod.format_external_links("C-999", {"scryfallId": ".."}) == ["C-999"]
 
 
 def test_timeline_to_chapters_script_chapters_csv_and_sanitization(tmp_path: Path):
@@ -373,7 +412,7 @@ def test_timeline_to_chapters_script_chapters_csv_and_sanitization(tmp_path: Pat
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"fake-mp4-bytes")
     deck = tmp_path / "deck.txt"
-    deck.write_text("# comment\n3x Sol Ring\nC-002\n", encoding="utf-8")
+    deck.write_text("# comment\n3x Sol Ring\nJace, the Mind Sculptor\nC-002\n", encoding="utf-8")
     csv_out = tmp_path / "out.csv"
     json_out = tmp_path / "out.json"
 
@@ -431,10 +470,16 @@ def test_timeline_to_chapters_script_chapters_csv_and_sanitization(tmp_path: Pat
             "2.000",
             "7",
         ]
-        # Formula trigger must be neutralized with a leading apostrophe.
+        # Formula triggers must be neutralized with a leading apostrophe.
         assert rows[2][1] == "'=CMD|' /C calc'!A0"
         assert rows[2][2] == "C-002"
         assert rows[2][7] == "2"
+        assert rows[3][1] == "'+SUM(1,1)"
+        assert rows[4][1] == "'-1+2"
+        assert rows[5][1] == "'@mention"
+        assert rows[6][1] == "'\tTab"
+        assert rows[7][1] == "'\rCR"
+        assert rows[8][1] == "'  =1+1"
 
         saved_json = json.loads(json_out.read_text(encoding="utf-8"))
         assert saved_json["durationSec"] == 42.5
@@ -451,6 +496,8 @@ def test_timeline_to_chapters_script_chapters_csv_and_sanitization(tmp_path: Pat
                 "--no-board-graph",
                 "--confirm-frames",
                 "2",
+                "--timeout",
+                "30",
             ],
             check=False,
             capture_output=True,
@@ -461,7 +508,7 @@ def test_timeline_to_chapters_script_chapters_csv_and_sanitization(tmp_path: Pat
         body_doc = json.loads(captured[1]["body"].decode("utf-8"))
         assert body_doc["boardGraph"] is False
         assert body_doc["confirmFrames"] == 2
-        assert body_doc["deckPrior"] == ["Sol Ring", "C-002"]
+        assert body_doc["deckPrior"] == ["Sol Ring", "Jace, the Mind Sculptor", "C-002"]
 
         err_run = subprocess.run(
             [node, str(TIMELINE_SCRIPT), str(video), "--url", base_url, "--game", "missing"],
@@ -471,6 +518,30 @@ def test_timeline_to_chapters_script_chapters_csv_and_sanitization(tmp_path: Pat
         )
         assert err_run.returncode != 0
         assert "UNKNOWN_GAME" in err_run.stderr
+
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://user:pass@127.0.0.1:8787",
+            "http://127.0.0.1:8787?foo=1",
+            "http://127.0.0.1:8787#frag",
+        ):
+            bad_url_run = subprocess.run(
+                [node, str(TIMELINE_SCRIPT), str(video), "--url", bad_url],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert bad_url_run.returncode != 0, bad_url
+            assert "invalid --url" in bad_url_run.stderr
+
+        blank_every_run = subprocess.run(
+            [node, str(TIMELINE_SCRIPT), str(video), "--url", base_url, "--every", "   "],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert blank_every_run.returncode != 0
+        assert "--every" in blank_every_run.stderr
     finally:
         server.shutdown()
         server.server_close()

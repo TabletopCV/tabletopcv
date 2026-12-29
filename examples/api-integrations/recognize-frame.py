@@ -24,6 +24,7 @@ from typing import Any
 DEFAULT_URL = "http://127.0.0.1:8787"
 _QTY_PREFIX_RE = re.compile(r"^\d+[xX]?\s+")
 _SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SUFFIX_TYPES = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -33,13 +34,15 @@ _SUFFIX_TYPES = {
 
 
 def validate_base_url(url: str) -> str:
-    """Ensure ``url`` uses ``http`` or ``https`` with a host."""
+    """Ensure ``url`` uses ``http`` or ``https`` with a host and no query, fragment, or credentials."""
     cleaned = url.strip().rstrip("/")
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"invalid --url {url!r}: expected http(s)://host[:port]")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"invalid --url {url!r}: credentials in URL are not allowed")
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError(f"invalid --url {url!r}: query strings and fragments are not allowed")
     return cleaned
 
 
@@ -72,7 +75,18 @@ def read_deck_prior(path: Path) -> list[str]:
     return items
 
 
+def _safe_single_id(value: str) -> str | None:
+    stripped = value.strip()
+    if not stripped or stripped in (".", "..") or _CONTROL_RE.search(stripped):
+        return None
+    if not _SAFE_SEG_RE.fullmatch(stripped):
+        return None
+    return urllib.parse.quote(stripped, safe="")
+
+
 def _safe_tcgdex_path(value: str) -> str | None:
+    if _CONTROL_RE.search(value):
+        return None
     parts = value.split("/")
     if not (1 <= len(parts) <= 6):
         return None
@@ -84,30 +98,35 @@ def _safe_tcgdex_path(value: str) -> str | None:
 
 def format_external_links(card_id: str, external_ids: dict[str, Any] | None) -> list[str]:
     """Resolve known external database IDs into reference API or art URLs."""
-    if not external_ids:
+    if not isinstance(external_ids, dict) or not external_ids:
         return [card_id]
     links: list[str] = []
     scryfall_id = external_ids.get("scryfallId")
-    if isinstance(scryfall_id, str) and scryfall_id.strip():
-        quoted = urllib.parse.quote(scryfall_id.strip(), safe="")
-        links.append(f"https://api.scryfall.com/cards/{quoted}")
+    if isinstance(scryfall_id, str):
+        safe_id = _safe_single_id(scryfall_id)
+        if safe_id is not None:
+            links.append(f"https://api.scryfall.com/cards/{safe_id}")
     tcgdex_path = external_ids.get("tcgdexPath")
     if isinstance(tcgdex_path, str):
         safe_path = _safe_tcgdex_path(tcgdex_path.strip())
         if safe_path is not None:
             links.append(f"https://assets.tcgdex.net/en/{safe_path}/high.webp")
     tcgdex_id = external_ids.get("tcgdexId")
-    if isinstance(tcgdex_id, str) and tcgdex_id.strip():
-        quoted = urllib.parse.quote(tcgdex_id.strip(), safe="")
-        links.append(f"https://api.tcgdex.net/v2/en/cards/{quoted}")
+    if isinstance(tcgdex_id, str):
+        safe_id = _safe_single_id(tcgdex_id)
+        if safe_id is not None:
+            links.append(f"https://api.tcgdex.net/v2/en/cards/{safe_id}")
     lorcast_id = external_ids.get("lorcastId")
-    if isinstance(lorcast_id, str) and lorcast_id.strip():
-        quoted = urllib.parse.quote(lorcast_id.strip(), safe="")
-        links.append(f"https://api.lorcast.com/v0/cards/{quoted}")
+    if isinstance(lorcast_id, str):
+        safe_id = _safe_single_id(lorcast_id)
+        if safe_id is not None:
+            links.append(f"https://api.lorcast.com/v0/cards/{safe_id}")
     handled = {"scryfallId", "tcgdexPath", "tcgdexId", "lorcastId"}
     for key in sorted(external_ids):
         if key not in handled:
-            links.append(f"{key}={external_ids[key]}")
+            clean_key = _CONTROL_RE.sub("", str(key))
+            clean_val = _CONTROL_RE.sub("", str(external_ids[key]))
+            links.append(f"{clean_key}={clean_val}")
     return links or [card_id]
 
 
@@ -158,8 +177,9 @@ def call_recognize(
         detail = exc.read().decode("utf-8", errors="replace").strip()
         try:
             err_doc = json.loads(detail)
-            err = err_doc.get("error", {})
-            detail = f"{err.get('code', 'HTTP_ERROR')}: {err.get('message', detail)}"
+            if isinstance(err_doc, dict) and isinstance(err_doc.get("error"), dict):
+                err = err_doc["error"]
+                detail = f"{err.get('code', 'HTTP_ERROR')}: {err.get('message', detail)}"
         except json.JSONDecodeError:
             pass
         raise RuntimeError(f"server returned HTTP {exc.code}: {detail}") from None

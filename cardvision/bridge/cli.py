@@ -105,6 +105,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PORT",
         help=f"TCP listen port (default {DEFAULT_PORT})",
     )
+    parser.add_argument(
+        "--enforce-loopback-host",
+        action="store_true",
+        help="enforce the loopback Host allowlist even when bound to 0.0.0.0 (recommended inside Docker)",
+    )
 
 
 def _read_pack_art_config(pack_spec: str) -> dict[str, Any] | None:
@@ -178,7 +183,12 @@ def run(args: argparse.Namespace) -> int:
     )
 
     try:
-        server, _app = create_bridge_server(state, host=args.host, port=args.port)
+        server, _app = create_bridge_server(
+            state,
+            host=args.host,
+            port=args.port,
+            enforce_loopback_host=True if args.enforce_loopback_host else None,
+        )
     except OSError as exc:
         print(f"tabletopcv bridge: cannot bind {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 1
@@ -205,11 +215,18 @@ def run(args: argparse.Namespace) -> int:
     print(f"OBS Overlay:    http://{bound_host}:{bound_port}/overlay", flush=True)
     print(f"SSE Stream:     http://{bound_host}:{bound_port}/events", flush=True)
     if args.host.strip().lower() not in _LOOPBACK_HOSTS:
-        print(
-            f"Warning: bound to non-loopback address {args.host}; use only on a trusted LAN (no auth enabled).",
-            file=sys.stderr,
-            flush=True,
-        )
+        if args.enforce_loopback_host:
+            print(
+                f"Bound to {args.host} with loopback Host guard enabled (no auth enabled; publish only on 127.0.0.1).",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                f"Warning: bound to non-loopback address {args.host}; use only on a trusted LAN (no auth enabled).",
+                file=sys.stderr,
+                flush=True,
+            )
 
     try:
         server.serve_forever()
