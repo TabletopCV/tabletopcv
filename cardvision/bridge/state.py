@@ -40,8 +40,27 @@ DEFAULT_SPOTLIGHT_TTL_SEC = 8.0
 DEFAULT_SPOTLIGHT_COOLDOWN_SEC = 4.0
 _MAX_CARD_ID_LEN = 128
 _MAX_NAME_LEN = 160
-_QTY_PREFIX_RE = re.compile(r"^\s*\d{1,3}\s*[xX]?\s+(.+?)\s*$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
+
+
+def _strip_qty_prefix(token: str) -> str:
+    """Strip a leading decklist quantity prefix like ``3x ``, ``3 x ``, or ``4 `` in linear time."""
+    parts = token.split(None, 2)
+    if len(parts) >= 2:
+        head = parts[0]
+        has_x = head.endswith(("x", "X"))
+        digits = head[:-1] if has_x else head
+        if 1 <= len(digits) <= 3 and digits.isascii() and digits.isdigit():
+            if not has_x and parts[1] in ("x", "X"):
+                if len(parts) == 3:
+                    tail = parts[2].strip()
+                    if tail:
+                        return tail
+                return token
+            rest = token[len(head) :].strip()
+            if rest:
+                return rest
+    return token
 
 NormalizedRect = tuple[float, float, float, float]
 
@@ -151,9 +170,7 @@ def parse_decklist_lines(lines: Sequence[str], catalog: Catalog | None = None) -
 
         token = line
         if catalog is not None and token not in catalog and token.lower() not in name_to_ids:
-            qty_match = _QTY_PREFIX_RE.match(token)
-            if qty_match is not None:
-                token = qty_match.group(1).strip()
+            token = _strip_qty_prefix(token)
 
         matched_ids: list[str]
         if catalog is not None and token in catalog:
