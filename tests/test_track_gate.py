@@ -364,9 +364,9 @@ def test_recognizer_all_looks_single_batch_and_unit_embedding(tmp_path: Path, to
     # rotation_retry=False with all_looks=True runs only 1*N upright batch.
     session.batches.clear()
     rec_no_rot = Recognizer(session, ids, rows, catalog.names(), AcceptRule(tau=0.5, delta=0.01, rotation_retry=False))
-    out_nr = rec_no_rot.recognize(crops, all_looks=True)
+    out_no_rot = rec_no_rot.recognize(crops, all_looks=True)
     assert session.batches == [2]
-    assert all(r.retried is False and r.embedding is not None for r in out_nr)
+    assert all(r.retried is False and r.embedding is not None for r in out_no_rot)
 
 
 def test_pipeline_detect_frame_and_recognize_detections_parity_and_subset(tmp_path: Path, toy) -> None:
@@ -599,7 +599,7 @@ def test_track_gate_challenger_invalidates_anchor_and_allows_lock_break() -> Non
     pipe = _SplitScriptedPipeline()
 
     # Use a similar embedding (cos ~ 0.70 >= 0.56) so BoardGraph's Z-Stack gate does NOT split
-    # into a new track; instead T1 enters challenger_streak 1 -> 2 -> 3 and breaks in place.
+    # into a new track; instead track 1 enters challenger_streak 1 -> 2 -> 3 and breaks in place.
     v1 = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
     v2 = np.array([0.70, 0.7141428, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
     rec_c1 = _make_rec("C-1", "Amber Kite")
@@ -615,17 +615,18 @@ def test_track_gate_challenger_invalidates_anchor_and_allows_lock_break() -> Non
         tau_passed=True, accepted=True, top_k=rec_c2.top_k, embedding=v2,
     )
 
-    # Frame 0 (t=0.0): locks T1 -> C-1.
+    # Frame 0 (t=0.0): locks track 1 -> C-1.
     # Frame 1 (t=0.5): skips.
     # Frame 2 (t=1.2): heartbeat runs, sees C-2 (challenger_streak=1) -> MUST invalidate anchor!
     # Frame 3 (t=1.5): MUST NOT skip (challenger_streak=2).
-    # Frame 4 (t=1.8): MUST NOT skip (challenger_streak=3, dt=0.6 >= 0.4 -> breaks T1 lock to C-2!).
-    # Frame 5 (t=2.1): T1 now locked to C-2 with fresh anchor -> skips cleanly!
+    # Frame 4 (t=1.8): MUST NOT skip (challenger_streak=3, dt=0.6 >= 0.4 -> breaks track 1 lock to C-2!).
+    # Frame 5 (t=2.1): track 1 now locked to C-2 with fresh anchor -> skips cleanly!
     times = [0.0, 0.5, 1.2, 1.5, 1.8, 2.1]
     recs = [rec_c1, rec_c1, rec_c2, rec_c2, rec_c2, rec_c2]
     for r in recs:
         pipe.push_frame((DetectedCard(index=0, box=_aabb(q), score=0.95, cls=0, quad=q),), {0: r})
 
+    first_track_id: str | None = None
     last_step = None
     for t_sec in times:
         tracked = analyze_tracked_frame(
@@ -637,6 +638,8 @@ def test_track_gate_challenger_invalidates_anchor_and_allows_lock_break() -> Non
             gate=gate,
         )
         last_step = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        if first_track_id is None:
+            first_track_id = last_step.tracks[0].track_id
         gate.observe_step(
             last_step,
             tracked.observations,
@@ -649,7 +652,7 @@ def test_track_gate_challenger_invalidates_anchor_and_allows_lock_break() -> Non
     assert pipe.recognized_history == [(0,), (), (0,), (0,), (0,), ()]
     assert last_step is not None
     assert len(last_step.tracks) == 1
-    assert last_step.tracks[0].track_id == "T1"
+    assert last_step.tracks[0].track_id == first_track_id
     assert last_step.tracks[0].locked_card_id == "C-2"
 
 
@@ -707,12 +710,12 @@ def test_track_gate_staggered_heartbeat_and_hard_ceiling() -> None:
     assert gate.stats().heartbeats_run == 3
 
 
-def test_track_gate_discontinuity_hand_reemerge_competitor_and_roi_skip() -> None:
+def test_track_gate_discontinuity_hand_reemerge_unmatched_overlap_and_roi_skip() -> None:
     rgb = _textured_frame()
     q_tbl = _rotated_quad(180.0, 180.0, 63.0, 88.0, 0.0)
     q_hud = _rotated_quad(590.0, 180.0, 63.0, 88.0, 0.0)  # strictly outside table_roi x <= 0.80 (512 px)
     q_hand = _rotated_quad(180.0, 180.0, 110.0, 120.0, 0.0)  # covers q_tbl
-    q_comp = _rotated_quad(195.0, 185.0, 63.0, 88.0, 0.0)  # unmatched competitor overlapping q_tbl
+    q_new = _rotated_quad(195.0, 185.0, 63.0, 88.0, 0.0)  # unmatched detection overlapping q_tbl
 
     bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, discontinuity_forward_sec=5.0)
     board = BoardGraph(bcfg)
@@ -724,7 +727,7 @@ def test_track_gate_discontinuity_hand_reemerge_competitor_and_roi_skip() -> Non
     # Frame 2 (t=1.0): hand leaves, untouched RGB -> skips re-emerge cleanly!
     # Frame 3 (t=1.5): hand covers again -> skips locked occluded!
     # Frame 4 (t=2.0): hand leaves, card pixels swapped -> MUST re-embed!
-    # Frame 5 (t=2.5): unmatched competitor card lands overlapping table card -> MUST re-embed BOTH!
+    # Frame 5 (t=2.5): unmatched overlapping card lands on table card -> MUST re-embed BOTH!
     # Frame 6 (t=20.0): forward discontinuity -> clears anchors and MUST re-embed table card!
     rgb_swapped = rgb.copy()
     bx, by, bw, bh = (int(v) for v in _aabb(q_tbl))
@@ -775,7 +778,7 @@ def test_track_gate_discontinuity_hand_reemerge_competitor_and_roi_skip() -> Non
             rgb_swapped,
             (
                 DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),
-                DetectedCard(index=1, box=_aabb(q_comp), score=0.95, cls=0, quad=q_comp),
+                DetectedCard(index=1, box=_aabb(q_new), score=0.95, cls=0, quad=q_new),
             ),
             {0: _make_rec("C-1", "Amber Kite"), 1: _make_rec("C-2", "Cobalt Ridge", emb_axis=2)},
         ),
@@ -815,7 +818,7 @@ def test_track_gate_discontinuity_hand_reemerge_competitor_and_roi_skip() -> Non
     assert pipe.recognized_history[2] == ()        # untouched hand re-emerge skipped
     assert pipe.recognized_history[3] == ()        # hand-covered again
     assert pipe.recognized_history[4] == (0,)      # swapped pixels on re-emerge caught!
-    assert pipe.recognized_history[5] == (0, 1)    # unmatched competitor blocks skip on both!
+    assert pipe.recognized_history[5] == (0, 1)    # unmatched overlapping detection blocks skip on both!
     assert pipe.recognized_history[6] == (0,)      # discontinuity forces fresh embed!
     assert gate.stats().faces_skipped_roi == 1
 
@@ -1171,10 +1174,10 @@ def test_track_gate_backward_seek_discontinuity_below_heartbeat_clears_anchors()
     assert decision.carried_observations == {}
 
 
-def test_track_gate_competitor_overlap_blocks_skip_on_unchanged_rgb() -> None:
+def test_track_gate_unmatched_overlap_blocks_skip_on_unchanged_rgb() -> None:
     rgb = _textured_frame()
     q_tbl = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
-    q_comp = _rotated_quad(215.0, 185.0, 63.0, 88.0, 0.0)  # overlaps q_tbl >= 0.30, unmatched competitor
+    q_new = _rotated_quad(215.0, 185.0, 63.0, 88.0, 0.0)  # overlaps q_tbl >= 0.30, unmatched detection
     bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
     board = BoardGraph(bcfg)
     gate = TrackGate(TrackGateConfig(enabled=True))
@@ -1185,7 +1188,7 @@ def test_track_gate_competitor_overlap_blocks_skip_on_unchanged_rgb() -> None:
     pipe.push_frame(
         (
             DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),
-            DetectedCard(index=1, box=_aabb(q_comp), score=0.95, cls=0, quad=q_comp),
+            DetectedCard(index=1, box=_aabb(q_new), score=0.95, cls=0, quad=q_new),
         ),
         {0: _make_rec("C-1", "Amber Kite"), 1: _make_rec("C-2", "Cobalt Ridge", emb_axis=2)},
     )
@@ -1210,7 +1213,7 @@ def test_track_gate_competitor_overlap_blocks_skip_on_unchanged_rgb() -> None:
             frame_stats=tracked.stats,
         )
 
-    # Identical rgb on frame 2; only the unmatched competitor overlap guard prevents index 0 from skipping.
+    # Identical rgb on frame 2; only the unmatched overlap guard prevents index 0 from skipping.
     assert pipe.recognized_history == [(0,), (), (0, 1)]
 
 
@@ -1229,7 +1232,7 @@ def test_track_gate_from_visible_false_refused_on_visible_overlap_and_hand_cover
     object.__setattr__(rec_spatial, "geometric", object())
     rec_nbr = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
 
-    # Frame 0 & 1: both cards heavily overlapped -> T1 locks via spatial consensus WHILE OCCLUDED_BY
+    # Frame 0 & 1: both cards heavily overlapped -> track 1 locks via spatial consensus WHILE OCCLUDED_BY
     # so TrackGate stores an anchor with from_visible=False.
     for _ in range(2):
         pipe.push_frame(
@@ -1260,9 +1263,9 @@ def test_track_gate_from_visible_false_refused_on_visible_overlap_and_hand_cover
         )
 
     views = board.live_track_views()
-    t1_view = next(v for v in views if v.track_id == "T1")
-    assert t1_view.confirmed and t1_view.state == "OCCLUDED_BY"
-    assert gate._anchors["T1"].from_visible is False
+    primary_view = next(v for v in views if v.locked_identity == "C-1")
+    assert primary_view.confirmed and primary_view.state == "OCCLUDED_BY"
+    assert gate._anchors[primary_view.track_id].from_visible is False
 
     # 1. Still heavily overlapped: from_visible=False anchor MUST NOT skip or carry occluded candidates.
     det_occ = DetectedFrame(
@@ -1303,7 +1306,7 @@ def test_track_gate_from_visible_false_refused_on_visible_overlap_and_hand_cover
     assert dec_hand.carried_observations[0].embedding is None
 
     # 3. VISIBLE track with a from_visible=False anchor MUST NOT skip (requires a clean VISIBLE embed).
-    vis_view = dc_replace(t1_view, state="VISIBLE", settled_streak=2)
+    vis_view = dc_replace(primary_view, state="VISIBLE", settled_streak=2)
     det_vis = DetectedFrame(
         name="vis",
         source="mem",
@@ -1361,7 +1364,7 @@ def test_track_gate_rgb_none_refuses_patch_gated_skips() -> None:
     assert gate.select_for_recognition(det_plain, t_sec=0.5, rgb=None, live_tracks=views, board_config=bcfg).recognize_indices == (0, 1)
 
     # 2. Heavy overlap on locked track: rgb=None must refuse skipping (both with and without anchor).
-    t1_view = next(v for v in views if v.track_id == "T1")
+    primary_view = next(v for v in views if v.locked_identity == "C-1")
     det_heavy = DetectedFrame(
         name="heavy",
         source="mem",
@@ -1376,10 +1379,10 @@ def test_track_gate_rgb_none_refuses_patch_gated_skips() -> None:
         ),
         detect_ms=1.0,
     )
-    # Give T2 a matching track view at q_nbr so competitor guard doesn't block index 0.
-    t2_view = dc_replace(
-        t1_view,
-        track_id="T9",
+    # Give the neighbor detection a matching track view at q_nbr so unmatched overlap doesn't block index 0.
+    nbr_view = dc_replace(
+        primary_view,
+        track_id="neighbor-9",
         num_id=9,
         state="VISIBLE",
         box=_aabb(q_nbr),
@@ -1389,12 +1392,12 @@ def test_track_gate_rgb_none_refuses_patch_gated_skips() -> None:
         locked_identity="C-2",
         locked_card_id="C-2",
     )
-    assert 0 in gate.select_for_recognition(det_heavy, t_sec=0.5, rgb=None, live_tracks=(t1_view, t2_view), board_config=bcfg).recognize_indices
+    assert 0 in gate.select_for_recognition(det_heavy, t_sec=0.5, rgb=None, live_tracks=(primary_view, nbr_view), board_config=bcfg).recognize_indices
 
     # Without an anchor on an OCCLUDED_BY locked track, rgb=None must also refuse skipping.
-    gate._anchors.pop("T1", None)
-    t1_occ = dc_replace(t1_view, state="OCCLUDED_BY", settled_streak=0)
-    assert 0 in gate.select_for_recognition(det_heavy, t_sec=0.5, rgb=None, live_tracks=(t1_occ, t2_view), board_config=bcfg).recognize_indices
+    gate._anchors.pop(primary_view.track_id, None)
+    primary_occ = dc_replace(primary_view, state="OCCLUDED_BY", settled_streak=0)
+    assert 0 in gate.select_for_recognition(det_heavy, t_sec=0.5, rgb=None, live_tracks=(primary_occ, nbr_view), board_config=bcfg).recognize_indices
 
 
 def test_track_gate_all_looks_disabled_heartbeat_zero_and_geometric_stage() -> None:

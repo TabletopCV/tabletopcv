@@ -176,7 +176,7 @@ class TrackGateConfig:
     enabled: bool = True
     all_looks: bool = True
     match_min_iou: float = 0.75
-    competitor_iou_thresh: float = 0.30
+    unmatched_overlap_iou: float = 0.30
     min_quad_iou: float = 0.90
     max_axis_diff_deg: float = 15.0
     max_aspect_rel_diff: float = 0.12
@@ -198,7 +198,7 @@ class TrackGateConfig:
     def __post_init__(self) -> None:
         for fname in (
             "match_min_iou",
-            "competitor_iou_thresh",
+            "unmatched_overlap_iou",
             "min_quad_iou",
             "max_axis_diff_deg",
             "max_aspect_rel_diff",
@@ -217,8 +217,8 @@ class TrackGateConfig:
                 raise ValueError(f"{fname} must be finite, got {val!r}")
         if not (0.0 < self.match_min_iou <= 1.0):
             raise ValueError("match_min_iou must be in (0, 1]")
-        if not (0.0 < self.competitor_iou_thresh <= 1.0):
-            raise ValueError("competitor_iou_thresh must be in (0, 1]")
+        if not (0.0 < self.unmatched_overlap_iou <= 1.0):
+            raise ValueError("unmatched_overlap_iou must be in (0, 1]")
         if not (self.match_min_iou <= self.min_quad_iou <= 1.0):
             raise ValueError("min_quad_iou must be in [match_min_iou, 1]")
         if not (self.min_quad_iou <= self.reemerge_min_quad_iou <= 1.0):
@@ -586,7 +586,7 @@ class TrackGate:
 
             # Never skip if an unmatched face detection overlaps this track (possible new card landing on top).
             if unmatched_faces and any(
-                _geom_overlap(tr.settled_box, tr.settled_quad, uf.box, uf.quad) >= self.config.competitor_iou_thresh
+                _geom_overlap(tr.settled_box, tr.settled_quad, uf.box, uf.quad) >= self.config.unmatched_overlap_iou
                 for uf in unmatched_faces
             ):
                 continue
