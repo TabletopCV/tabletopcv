@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Names-only ViewAdapter placing the isolated tooltip iframe beside the hovered card.
+// Card tooltip ViewAdapter placing the isolated extension-origin view iframe beside the hovered card.
 
 import type { ShownCard, ViewAdapter, ViewFrame, ViewLayout } from "@cardvision/host-content";
 
@@ -7,9 +7,9 @@ import { parseFromView, VIEW_TAG } from "./messages.js";
 
 const FIRST_SIZE = { width: 220, height: 56 };
 const GAP = 12;
-const CORNER_RADIUS = 10;
+const CORNER_RADIUS = 12;
 
-export function createNamesOnlyViewAdapter(): ViewAdapter {
+export function createCardViewAdapter(): ViewAdapter {
   let frame: ViewFrame | null = null;
   let ready = false;
   let told: { cardId: string; name: string; held: boolean; seq: number } | null = null;
@@ -17,7 +17,7 @@ export function createNamesOnlyViewAdapter(): ViewAdapter {
   let seq = 0;
 
   return {
-    look: { title: "TabletopCV card name", shadow: "0 8px 24px rgba(8, 7, 12, 0.55)" },
+    look: { title: "TabletopCV card preview", shadow: "0 14px 36px rgba(8, 7, 12, 0.65)" },
 
     attach(next) {
       frame = next;
@@ -72,8 +72,11 @@ export function createNamesOnlyViewAdapter(): ViewAdapter {
       const { width, height } = sized;
       const { card: box, viewport, minTop } = layout;
       const right = box.left + box.width + GAP;
-      const left = right + width <= viewport.width ? right : Math.max(8, box.left - GAP - width);
-      const top = Math.min(Math.max(box.top, minTop + 8), Math.max(minTop + 8, viewport.height - height - 8));
+      const preferredLeft = right + width <= viewport.width - 8 ? right : box.left - GAP - width;
+      const left = Math.max(8, Math.min(preferredLeft, Math.max(8, viewport.width - width - 8)));
+      const minY = Math.max(8, minTop + 8);
+      const maxY = Math.max(minY, viewport.height - height - 8);
+      const top = Math.min(Math.max(box.top, minY), maxY);
       frame.place({ left, top, width, height, cornerRadius: CORNER_RADIUS });
       return true;
     },

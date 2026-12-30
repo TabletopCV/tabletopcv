@@ -27,8 +27,13 @@ weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v3_960x544-int8w.onnx`
 - **Atomic IndexedDB storage (`tabletopcv-packs-v1`):** Packs are keyed by
   `url:<sha256(canonicalPackUrl)>` or `local:<uuid>` (never raw `packId`). Updates stage under
   `activeGen + 1` and swap atomically in one transaction so failed updates keep the prior pack intact.
-- **Strict `namesOnly` & `textContent`-only rendering:** Zero `innerHTML` and zero remote card art
-  requests in `v0.1`.
+- **Consent-gated card art with strict origin lock & `textContent`-only rendering:** Zero
+  `innerHTML` and zero bundled card artwork. Packs declaring `art.mode: "template"` surface their
+  exact HTTPS art host on the Consent Card (enabled on fresh install unless unchecked, defaulted
+  off whenever an update introduces or changes the art host) with a per-pack **Show/Hide Card
+  Art** toggle; approved card images load strictly inside the isolated `view.html` iframe with
+  `referrerpolicy="no-referrer"`, falling back cleanly to names only when disabled, absent, or
+  offline.
 - **Stream activation:** Exact Twitch category match (ties of 2+ packs stay idle with a picker) and
   manual per-tab / remembered per-channel YouTube selection (never auto-activates from titles in `v0.1`).
 

@@ -5,7 +5,7 @@ import type { ProductConfig } from "@cardvision/host-settings";
 
 import { EXT_NAME, EXT_TAG } from "./constants.js";
 
-export function makeProductConfig(computePath = "compute.html"): ProductConfig {
+export function makeProductConfig(computePath = "compute.html", viewPath = "view.html"): ProductConfig {
   return {
     tag: EXT_TAG,
     name: EXT_NAME,
@@ -13,7 +13,7 @@ export function makeProductConfig(computePath = "compute.html"): ProductConfig {
     dev: false,
     frames: {
       compute: computePath,
-      view: "view.html",
+      view: viewPath,
     },
     outline: {
       edgeColor: "#c4b5fd",

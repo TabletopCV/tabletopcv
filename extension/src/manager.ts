@@ -11,7 +11,7 @@
 //   - Atomic IndexedDB staging-then-swap updates (corrupt updates keep prior generation intact)
 //   - Storage usage display, enable/disable toggle, and Remove button
 
-import { PACK_LIMITS, type PackBankEntry, type PackIssue, type PackManifestV1, selectPackBank, validatePackManifest } from "@tabletopcv/pack";
+import { PACK_LIMITS, packArtOrigin, type PackBankEntry, type PackIssue, type PackManifestV1, selectPackBank, validatePackManifest } from "@tabletopcv/pack";
 
 import { COMMUNITY_PACKS_URL, MODE_A_PARSE_CEILINGS, PACK_STUDIO_URL, SUPPORTED_MODEL_PROFILE } from "./constants.js";
 import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry } from "./db.js";
@@ -25,6 +25,7 @@ import {
   formatConsentOrigins,
   getLocalAssetBlob,
   preflightRemotePack,
+  resolveInitialArtConsent,
   resolveInstallApprovedOrigins,
   resolveLocalPackFiles,
   safeHomepageHref,
@@ -74,7 +75,8 @@ interface PendingConsent {
   readonly summary: ConsentSummary;
   readonly diff: ConsentDiff | null;
   readonly isUpdate: boolean;
-  readonly onConfirm: () => Promise<void>;
+  readonly initialArtEnabled: boolean;
+  readonly onConfirm: (artEnabled: boolean) => Promise<void>;
 }
 
 const urlInput = byId<HTMLInputElement>("pack-url-input");
@@ -143,27 +145,46 @@ function showConsent(pending: PendingConsent): void {
   addRow("Declared Size", `${formatBytes(s.declaredTotalBytes)}${s.hasSpatial ? " (includes spatial index)" : ""}`);
   addRow("License", s.license);
   addRow(
-    "Art Mode",
-    s.artMode === "template"
-      ? "namesOnly (extension ignores pack art links in v0.1)"
-      : "namesOnly (no remote card images in v0.1)",
+    "Card Art Host",
+    s.artMode === "template" && s.artOrigin
+      ? `${s.artOrigin}${s.artAttribution ? ` (${s.artAttribution})` : ""}`
+      : "None (names only)",
   );
-  addRow("Origins", formatConsentOrigins(s.origins));
+  addRow("Pack Download Origins", formatConsentOrigins(s.origins));
   addRow(
     "Twitch Matchers",
     s.twitchCategories.length > 0 ? s.twitchCategories.join(", ") : "None (manual activation only)",
   );
-  addRow("YouTube Activation", "Manual per-tab / per-channel picker only (v0.1 never auto-activates from titles)");
+  addRow("YouTube Activation", "Manual per-tab / per-channel picker only (never auto-activates from titles)");
   consentBody.appendChild(metaList);
+
+  if (s.artMode === "template" && s.artOrigin) {
+    const label = makeEl("label", { className: "consent-art-optin" });
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.id = "consent-art-checkbox";
+    checkbox.checked = pending.initialArtEnabled;
+    label.appendChild(checkbox);
+    const textSpan = makeEl("span", {
+      text: `Show card artwork from ${s.artOrigin} when hovering cards (your browser fetches hovered card images directly with no referrer or video URL sent; uncheck for names only).`,
+    });
+    label.appendChild(textSpan);
+    consentBody.appendChild(label);
+  }
 
   if (pending.diff?.changed) {
     const warn = makeEl("div", { className: "consent-diff" });
-    warn.appendChild(makeEl("strong", { text: "Origins or stream matchers changed since your last approval:" }));
+    warn.appendChild(makeEl("strong", { text: "Origins, card art host, or stream matchers changed since your last approval:" }));
     if (pending.diff.addedOrigins.length > 0) {
       warn.appendChild(makeEl("p", { text: `Added origins: ${pending.diff.addedOrigins.join(", ")}` }));
     }
     if (pending.diff.removedOrigins.length > 0) {
       warn.appendChild(makeEl("p", { text: `Removed origins: ${pending.diff.removedOrigins.join(", ")}` }));
+    }
+    if (pending.diff.artOriginChanged) {
+      const prevArt = pending.diff.artOriginChanged.prev ?? "none (names only)";
+      const nextArt = pending.diff.artOriginChanged.next ?? "none (names only)";
+      warn.appendChild(makeEl("p", { text: `Card art host changed: ${prevArt} -> ${nextArt}` }));
     }
     if (pending.diff.addedMatchers.length > 0) {
       warn.appendChild(makeEl("p", { text: `Added Twitch matchers: ${pending.diff.addedMatchers.join(", ")}` }));
@@ -201,6 +222,8 @@ async function stageAndCommitValidatedPack(
     cardCount: number;
     consentedOrigins: readonly string[];
     consentedMatchers: readonly string[];
+    artEnabled: boolean;
+    approvedArtOrigin: string | null;
     manifestBytes: Uint8Array;
     catalogBytes: Uint8Array;
     bankBytes: Uint8Array;
@@ -266,6 +289,8 @@ async function stageAndCommitValidatedPack(
     installedAt: existing?.installedAt ?? now,
     updatedAt: now,
     enabled: existing?.enabled ?? true,
+    artEnabled: opts.artEnabled,
+    approvedArtOrigin: opts.artEnabled ? opts.approvedArtOrigin : null,
   };
 
   await db.commitPack(record);
@@ -293,15 +318,25 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       db.close();
     }
 
+    const prevDeclaredArtOrigin = existing ? packArtOrigin(existing.manifest) : null;
     const diff = existing
       ? diffPreflightConsent(
-          { origins: existing.consentedOrigins, twitchCategories: existing.consentedMatchers },
-          { origins: pre.consent.origins, twitchCategories: pre.consent.twitchCategories },
+          {
+            origins: existing.consentedOrigins,
+            twitchCategories: existing.consentedMatchers,
+            artOrigin: prevDeclaredArtOrigin,
+          },
+          {
+            origins: pre.consent.origins,
+            twitchCategories: pre.consent.twitchCategories,
+            artOrigin: pre.consent.artOrigin,
+          },
         )
       : null;
 
     const finalizeRemoteAssets = async (
       finalApprovedOrigins: readonly string[],
+      artEnabled: boolean,
       assets: { catalogBytes: Uint8Array; bankBytes: Uint8Array; spatialBytes: Uint8Array | null },
     ): Promise<void> => {
       setBusy(true);
@@ -319,6 +354,8 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
           return;
         }
 
+        const parsedArtOrigin = packArtOrigin(parsed.manifest);
+        const allowArt = artEnabled && parsedArtOrigin !== null;
         const dbCommit = await openPackDb();
         try {
           const rec = await stageAndCommitValidatedPack(dbCommit, {
@@ -330,6 +367,8 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
             cardCount: parsed.cardCount,
             consentedOrigins: finalApprovedOrigins,
             consentedMatchers: pre.consent.twitchCategories,
+            artEnabled: allowArt,
+            approvedArtOrigin: allowArt ? parsedArtOrigin : null,
             manifestBytes: pre.manifestBytes,
             catalogBytes: assets.catalogBytes,
             bankBytes: assets.bankBytes,
@@ -348,7 +387,7 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       }
     };
 
-    const executeRemoteInstall = async (approvedOrigins: readonly string[]): Promise<void> => {
+    const executeRemoteInstall = async (approvedOrigins: readonly string[], artEnabled: boolean): Promise<void> => {
       setBusy(true);
       setStatus("info", "Downloading & SHA-256 verifying pack assets...");
       try {
@@ -371,14 +410,15 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
             summary: updatedSummary,
             diff: redirectCheck.diff,
             isUpdate: existing !== null,
-            onConfirm: async () => {
-              await finalizeRemoteAssets(redirectCheck.mergedOrigins, dl.assets);
+            initialArtEnabled: artEnabled,
+            onConfirm: async (confirmedArtEnabled) => {
+              await finalizeRemoteAssets(redirectCheck.mergedOrigins, confirmedArtEnabled, dl.assets);
             },
           });
           return;
         }
 
-        await finalizeRemoteAssets(redirectCheck.mergedOrigins, dl.assets);
+        await finalizeRemoteAssets(redirectCheck.mergedOrigins, artEnabled, dl.assets);
       } catch (err) {
         setStatus("error", `Download failed (existing pack unchanged): ${String(err)}`);
       } finally {
@@ -386,15 +426,22 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       }
     };
 
-    // On an existing remote pack update with zero origin/matcher changes, preserve valid
-    // previously consented companion CDN origins and proceed without a redundant prompt.
+    // On an existing remote pack update with zero origin/matcher/art-host changes, preserve valid
+    // previously consented companion CDN origins and verified card-art preference without a redundant prompt.
     if (existingForUpdate && diff && !diff.changed) {
       const carriedOrigins = resolveInstallApprovedOrigins({
         existingOrigins: existingForUpdate.consentedOrigins,
         preflightOrigins: pre.consent.origins,
         bypassConsent: true,
       });
-      await executeRemoteInstall(carriedOrigins);
+      const carriedArtEnabled = resolveInitialArtConsent({
+        artMode: pre.consent.artMode,
+        artOrigin: pre.consent.artOrigin,
+        existing: existingForUpdate,
+        prevDeclaredArtOrigin,
+        artOriginChanged: false,
+      });
+      await executeRemoteInstall(carriedOrigins, carriedArtEnabled);
       return;
     }
 
@@ -403,14 +450,22 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       preflightOrigins: pre.consent.origins,
       bypassConsent: false,
     });
+    const initialArtEnabled = resolveInitialArtConsent({
+      artMode: pre.consent.artMode,
+      artOrigin: pre.consent.artOrigin,
+      existing,
+      prevDeclaredArtOrigin,
+      artOriginChanged: diff?.artOriginChanged !== null && diff?.artOriginChanged !== undefined,
+    });
 
     clearStatus();
     showConsent({
       summary: pre.consent,
       diff,
       isUpdate: existing !== null,
-      onConfirm: async () => {
-        await executeRemoteInstall(approvedOrigins);
+      initialArtEnabled,
+      onConfirm: async (confirmedArtEnabled) => {
+        await executeRemoteInstall(approvedOrigins, confirmedArtEnabled);
       },
     });
   } finally {
@@ -521,9 +576,12 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
       summary,
       diff: null,
       isUpdate: false,
-      onConfirm: async () => {
+      initialArtEnabled: summary.artMode === "template" && summary.artOrigin !== null,
+      onConfirm: async (confirmedArtEnabled) => {
         setBusy(true);
         try {
+          const parsedArtOrigin = packArtOrigin(parsed.manifest);
+          const allowArt = confirmedArtEnabled && parsedArtOrigin !== null;
           const db = await openPackDb();
           try {
             const rec = await stageAndCommitValidatedPack(db, {
@@ -535,6 +593,8 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
               cardCount: parsed.cardCount,
               consentedOrigins: [],
               consentedMatchers: summary.twitchCategories,
+              artEnabled: allowArt,
+              approvedArtOrigin: allowArt ? parsedArtOrigin : null,
               manifestBytes,
               catalogBytes,
               bankBytes,
@@ -579,6 +639,19 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   card.appendChild(top);
 
   const details = makeEl("div", { className: "pack-details" });
+  const declaredArtOrigin = packArtOrigin(pack.manifest);
+  if (declaredArtOrigin) {
+    details.appendChild(
+      makeEl("p", {
+        text:
+          pack.artEnabled === true && pack.approvedArtOrigin === declaredArtOrigin
+            ? `Card art: On (${declaredArtOrigin})`
+            : `Card art: Off (names only · host ${declaredArtOrigin})`,
+      }),
+    );
+  } else {
+    details.appendChild(makeEl("p", { text: "Card art: Names only (no art host in pack)" }));
+  }
   if (pack.consentedOrigins.length > 0) {
     details.appendChild(makeEl("p", { text: `Origins: ${pack.consentedOrigins.join(", ")}` }));
   }
@@ -624,6 +697,29 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
     })();
   });
   actions.appendChild(toggleBtn);
+
+  if (declaredArtOrigin) {
+    const artOn = pack.artEnabled === true && pack.approvedArtOrigin === declaredArtOrigin;
+    const artBtn = makeEl("button", {
+      className: "btn btn-secondary",
+      text: artOn ? "Hide Card Art" : "Show Card Art",
+    });
+    artBtn.type = "button";
+    artBtn.addEventListener("click", () => {
+      void (async () => {
+        const nextOn = !artOn;
+        const db = await openPackDb();
+        try {
+          await db.setPackArtEnabled(pack.packKey, nextOn, nextOn ? declaredArtOrigin : null);
+        } finally {
+          db.close();
+        }
+        await notifyPacksChanged();
+        await renderAll();
+      })();
+    });
+    actions.appendChild(artBtn);
+  }
 
   if (pack.source === "remote" && pack.canonicalUrl) {
     const updateBtn = makeEl("button", { className: "btn btn-secondary", text: "Check Update" });
@@ -736,7 +832,9 @@ toyBtn.addEventListener("click", () => {
 consentConfirmBtn.addEventListener("click", () => {
   const current = pendingConsent;
   if (!current || busy) return;
-  void current.onConfirm();
+  const artBox = document.getElementById("consent-art-checkbox") as HTMLInputElement | null;
+  const artEnabled = artBox ? artBox.checked : false;
+  void current.onConfirm(artEnabled);
 });
 
 consentCancelBtn.addEventListener("click", () => {

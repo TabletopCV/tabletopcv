@@ -7,7 +7,7 @@
 
 ## 1. Reviewer Walkthrough (Works 100% Offline & Without GPU)
 
-TabletopCV is a local card-name hover overlay for trading card game streams and videos on YouTube
+TabletopCV is a local card hover overlay for trading card game streams and videos on YouTube
 and Twitch. All neural network inference runs locally inside the user's browser: **no video frames,
 URLs, browsing history, or analytics are ever transmitted to any server.**
 
@@ -32,9 +32,11 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
    - a top-right **Test on Toy Table** button for quick offline testing;
    - **Get Game Packs**:
      - **Browse Community Packs** (opens `https://tabletop.cv/packs/` for 1-click Consent Card
-       handoff via `externally_connectable`; Mode A tooltips always render `namesOnly` with zero
-       remote image requests, even when a community pack manifest also declares art URLs for web
-       Studio);
+       handoff via `externally_connectable`; packs with an attributed `art.mode: "template"` host
+       disclose that exact HTTPS image host on the Consent Card, enabled on fresh install unless
+       unchecked and defaulted off if an update introduces or changes the art host, loading
+       hovered card images directly with `referrerpolicy="no-referrer"` and falling back to
+       `namesOnly` whenever art is disabled, absent, or offline);
      - **Build a Pack in Browser (No CLI)** (opens `https://tabletop.cv/studio/#build`, where a
        user can drop card images locally in their browser, download a Hosted Pack `.zip` for
        GitHub Pages / Hugging Face or unzip it, and load it via **Load Local Folder**);
@@ -45,7 +47,8 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
      - **Load Local Folder** (loads an offline Pack v1 folder built in the browser studio or with
        the open-source CLI `tabletopcv pack build`);
    - **Installed Packs**: the built-in read-only **Toy Card Game (Built-in Demo)** pack, local
-     IndexedDB storage usage, and **Enable/Disable**, **Check Update**, and **Remove** controls.
+     IndexedDB storage usage, and **Enable/Disable**, **Show Card Art / Hide Card Art** (for
+     packs declaring an art host), **Check Update**, and **Remove** controls.
 
 ### Step C: YouTube Hover Test (Manual Activation)
 
@@ -73,9 +76,11 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
   `yolox_s_quad_v3_960x544-int8w.onnx`, `yolox_nano_quad_v3_640x384-fp16w.onnx`) is bundled inside
   the uploaded `.zip` package.
 - User-added Game Packs contain **static data only** (a JSON card-name catalog and fp16 numerical
-  embedding vectors). Packs cannot include JavaScript, WebAssembly, custom ONNX models, or HTML;
-  Mode A `v0.1` ignores any card art URL templates declared for web viewers and never fetches or
-  renders remote card images.
+  embedding vectors). Packs cannot include JavaScript, WebAssembly, custom ONNX models, or HTML.
+  If a user explicitly approves a pack's disclosed HTTPS `art.urlTemplate` host on the Consent
+  Card, the isolated `view.html` iframe loads hovered card images directly via `<img referrerpolicy="no-referrer">`
+  from that single approved HTTPS origin (with zero video URL or browsing context sent); unchecking
+  art or using a `namesOnly` pack makes zero external image requests.
 
 ## 3. Pre-Submission Checklist (Maintainer Sign-Off Required)
 
@@ -83,5 +88,5 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
 - [ ] Run live unpacked Chrome QA on `extension/dist/` (Toy Table on WebGPU + Force CPU WASM, Manager Browse Community Packs / Browser Studio links + local folder + HTTPS Consent Card + Hugging Face redirect + Remove, YouTube manual picker, Twitch category match).
 - [ ] Record & publish a 30-second public YouTube video of the synthetic Toy Game cards (zero third-party publisher IP) and paste its URL into Step C above.
 - [ ] Capture 1-2 store listing screenshots (Toy Table hover + Pack Manager Consent Card).
-- [ ] Confirm live `https://tabletop.cv/packs/`, `https://tabletop.cv/studio/#build`, and `https://tabletop.cv/privacy` return HTTP 200 and match the `v0.1` local-only / `namesOnly` posture.
+- [ ] Confirm live `https://tabletop.cv/packs/`, `https://tabletop.cv/studio/#build`, and `https://tabletop.cv/privacy/` return HTTP 200 and match the local-only inference + opt-in pack art host disclosures.
 - [ ] Submit to Chrome Web Store as **Unlisted** (maintainer action only).

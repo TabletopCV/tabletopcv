@@ -228,4 +228,29 @@ describe("PackDatabase (IndexedDB atomic staging-then-swap)", () => {
     expect(await db.getActivePackFiles(key)).toBeNull();
     expect(await db.listPacks()).toHaveLength(0);
   });
+
+  it("persists opt-in card art preference and clears approvedArtOrigin when disabled", async () => {
+    const db = await openPackDb(createMemoryIdbFactory());
+    const key = await remotePackKey("https://cdn.example.com/art-pack/tabletopcv-pack.json");
+    await db.stagePackFiles(key, 1, makeStagedFiles("v1"));
+    await db.commitPack(
+      makeRecord({
+        packKey: key,
+        artEnabled: true,
+        approvedArtOrigin: "https://cards.scryfall.io",
+      }),
+    );
+
+    const installed = await db.getPack(key);
+    expect(installed?.artEnabled).toBe(true);
+    expect(installed?.approvedArtOrigin).toBe("https://cards.scryfall.io");
+
+    const disabled = await db.setPackArtEnabled(key, false, "https://cards.scryfall.io");
+    expect(disabled?.artEnabled).toBe(false);
+    expect(disabled?.approvedArtOrigin).toBeNull();
+
+    const reEnabled = await db.setPackArtEnabled(key, true, "https://cards.scryfall.io");
+    expect(reEnabled?.artEnabled).toBe(true);
+    expect(reEnabled?.approvedArtOrigin).toBe("https://cards.scryfall.io");
+  });
 });

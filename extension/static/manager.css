@@ -274,6 +274,26 @@ code {
   word-break: break-all;
 }
 
+.consent-art-optin {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(196, 181, 253, 0.1);
+  border: 1px solid rgba(196, 181, 253, 0.35);
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  color: #f7f4fa;
+  cursor: pointer;
+}
+
+.consent-art-optin input {
+  margin-top: 2px;
+  accent-color: #c4b5fd;
+  flex-shrink: 0;
+}
+
 .consent-diff {
   padding: 10px 12px;
   border-radius: 8px;
