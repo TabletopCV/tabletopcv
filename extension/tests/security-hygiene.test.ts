@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Security, manifest, CSP, weight-pin parity, and bundle-purity guards:
 //   - H5: zero innerHTML / outerHTML / insertAdjacentHTML / eval / new Function in src/
-//   - H9: zero <img> in view.html (namesOnly, Twitch img-src CSP safe)
+//   - H9: isolated view.html enforces no-referrer + origin-locked opt-in card art resolution
 //   - Zero <input type="file"> in popup.html (folder picker strictly in manager.html)
 //   - Manifest invariants (permissions: ["storage"] only, no unlimitedStorage/offscreen/127.0.0.1)
 //   - Pinned v0.24.0 weight hashes match cardvision/release_assets.py verbatim
@@ -23,7 +23,7 @@ import { PINNED_WEIGHTS, SUPPORTED_MODEL_PROFILE } from "../src/constants.js";
 const extRoot = fileURLToPath(new URL("..", import.meta.url));
 const repoRoot = resolve(extRoot, "..");
 
-describe("security hygiene: H5 XSS, H9 namesOnly CSP, popup focus wall", () => {
+describe("security hygiene: H5 XSS, H9 origin-locked opt-in art, popup focus wall", () => {
   it("H5: zero innerHTML, outerHTML, insertAdjacentHTML, document.write, eval, or new Function in extension/src/", () => {
     const files = readdirSync(join(extRoot, "src")).filter((f) => f.endsWith(".ts"));
     expect(files.length).toBeGreaterThan(5);
@@ -34,11 +34,17 @@ describe("security hygiene: H5 XSS, H9 namesOnly CSP, popup focus wall", () => {
     }
   });
 
-  it("H9: view.html and view.ts emit zero <img> elements (namesOnly, Twitch CSP safe)", () => {
+  it("H9: isolated view.html and view.ts enforce no-referrer and origin-locked opt-in card art resolution", () => {
     const viewHtml = readFileSync(join(extRoot, "static", "view.html"), "utf-8");
     const viewTs = readFileSync(join(extRoot, "src", "view.ts"), "utf-8");
-    expect(/<img\b/i.test(viewHtml)).toBe(false);
-    expect(/createElement\s*\(\s*["']img["']/i.test(viewTs)).toBe(false);
+    const artResolverTs = readFileSync(join(extRoot, "src", "art-resolver.ts"), "utf-8");
+    expect(viewHtml).toContain('referrerpolicy="no-referrer"');
+    expect(viewTs).toContain('referrerPolicy = "no-referrer"');
+    expect(viewTs).toContain("resolveApprovedCardArt(");
+    expect(viewTs).toContain('removeAttribute("src")');
+    expect(artResolverTs).toContain("resolvePackCardArtUrl(");
+    expect(artResolverTs).toContain('parsed.protocol !== "https:"');
+    expect(artResolverTs).toContain("parsed.origin.toLowerCase() !== expectedOrigin");
   });
 
   it("popup.html contains NO file input (directory picker lives strictly in full-tab manager.html)", () => {

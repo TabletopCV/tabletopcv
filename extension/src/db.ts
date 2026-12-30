@@ -42,6 +42,8 @@ export interface InstalledPackRecord {
   readonly installedAt: number;
   readonly updatedAt: number;
   readonly enabled: boolean;
+  readonly artEnabled?: boolean;
+  readonly approvedArtOrigin?: string | null;
 }
 
 export interface StagedBlobEntry {
@@ -216,6 +218,29 @@ export class PackDatabase {
       return null;
     }
     const updated: InstalledPackRecord = { ...existing, enabled, updatedAt: Date.now() };
+    store.put(updated);
+    await txDone(tx);
+    return updated;
+  }
+
+  async setPackArtEnabled(
+    packKey: string,
+    artEnabled: boolean,
+    approvedArtOrigin: string | null,
+  ): Promise<InstalledPackRecord | null> {
+    const tx = this.db.transaction([PACKS_STORE], "readwrite");
+    const store = tx.objectStore(PACKS_STORE);
+    const existing = await reqPromise(store.get(packKey) as IDBRequest<InstalledPackRecord | undefined>);
+    if (!existing) {
+      await txDone(tx);
+      return null;
+    }
+    const updated: InstalledPackRecord = {
+      ...existing,
+      artEnabled,
+      approvedArtOrigin: artEnabled ? approvedArtOrigin : null,
+      updatedAt: Date.now(),
+    };
     store.put(updated);
     await txDone(tx);
     return updated;

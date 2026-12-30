@@ -6,7 +6,7 @@ import type { WatchSite } from "./stream-match.js";
 
 export const VIEW_TAG = "tabletopcv-view";
 
-/** Messages sent from content script -> view.html tooltip iframe (namesOnly). */
+/** Messages sent from content script -> view.html tooltip iframe (card identity only; art resolves inside extension origin). */
 export type ToViewMessage =
   | { readonly tag: typeof VIEW_TAG; readonly kind: "card"; readonly cardId: string; readonly name: string; readonly held?: true; readonly seq: number }
   | { readonly tag: typeof VIEW_TAG; readonly kind: "hide" };

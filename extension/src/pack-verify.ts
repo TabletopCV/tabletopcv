@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Thin Mode A v0.1 pack verification & remote fetch adapter over `@tabletopcv/core`'s Pack v1
-// primitives. Accepts namesOnly and validated template manifests while keeping runtime rendering
-// strictly namesOnly, universal-v0.24 profile, canonical-URL pack keys, HTTPS-only redirects
-// with CORS `*`, and Consent Card origin/matcher diffs.
+// Thin Mode A pack verification & remote fetch adapter over `@tabletopcv/core`'s Pack v1
+// primitives. Supports namesOnly and opt-in `art.mode: "template"` manifests with explicit
+// Consent Card art-origin disclosure, universal-v0.24 profile, canonical-URL pack keys,
+// HTTPS-only redirects with CORS `*`, and Consent Card origin/matcher diffs.
 
 import {
   fetchVerifiedPackBytes,
   PACK_LIMITS,
+  packArtOrigin,
   type PackBankEntry,
   type PackIssue,
   type PackManifestV1,
@@ -34,6 +35,8 @@ export interface ConsentSummary {
   readonly cardCount: number | null;
   readonly hasSpatial: boolean;
   readonly artMode: "namesOnly" | "template";
+  readonly artOrigin: string | null;
+  readonly artAttribution: string | null;
 }
 
 export interface ConsentDiff {
@@ -42,6 +45,7 @@ export interface ConsentDiff {
   readonly removedOrigins: readonly string[];
   readonly addedMatchers: readonly string[];
   readonly removedMatchers: readonly string[];
+  readonly artOriginChanged: { readonly prev: string | null; readonly next: string | null } | null;
 }
 
 export async function sha256Hex(bytes: ArrayBuffer | Uint8Array): Promise<string> {
@@ -95,8 +99,9 @@ export function safeHomepageHref(homepage: string | null | undefined): string | 
   }
 }
 
-/** All distinct HTTPS origins Mode A actually fetches (manifest, catalog, selected bank/spatial, redirects).
- *  Excludes `art.urlTemplate` and unselected banks because Mode A v0.1 renders names only and fetches only the active profile. */
+/** All distinct HTTPS origins Mode A fetches for pack files (manifest, catalog, selected bank/spatial, redirects).
+ *  Card art hosts (`art.urlTemplate`) are disclosed and consented separately on the Consent Card so
+ *  downloading pack binaries never contacts the art host and users can toggle card art per pack. */
 export function collectConsentOrigins(
   manifest: PackManifestV1,
   manifestUrl: string | null,
@@ -157,6 +162,8 @@ export function buildConsentSummary(
     cardCount: manifest.catalog.cardCount ?? null,
     hasSpatial: Boolean(bank.spatialUrl || bank.spatialPath),
     artMode: manifest.art.mode === "template" ? "template" : "namesOnly",
+    artOrigin: packArtOrigin(manifest),
+    artAttribution: manifest.art.mode === "template" ? manifest.art.attribution : null,
   };
 }
 
@@ -246,6 +253,7 @@ export function evaluateRemoteRedirectConsent(
     removedOrigins: [],
     addedMatchers: [],
     removedMatchers: [],
+    artOriginChanged: null,
   };
   return { needsReconsent: uncovered.length > 0, mergedOrigins, diff };
 }
@@ -256,15 +264,19 @@ export function evaluateRemoteRedirectConsent(
  * in the manifest, preventing spurious "Removed origins" warnings before assets are fetched.
  */
 export function diffPreflightConsent(
-  prev: { origins: readonly string[]; twitchCategories: readonly string[] },
-  next: { origins: readonly string[]; twitchCategories: readonly string[] },
+  prev: { origins: readonly string[]; twitchCategories: readonly string[]; artOrigin?: string | null },
+  next: { origins: readonly string[]; twitchCategories: readonly string[]; artOrigin?: string | null },
 ): ConsentDiff {
   const nextHasHf = next.origins.some((o) => o.toLowerCase() === HUGGING_FACE_ORIGIN);
   const prevComparableOrigins = nextHasHf
     ? prev.origins.filter((o) => !isHuggingFaceCdnOrigin(o))
     : prev.origins;
   return diffConsent(
-    { origins: prevComparableOrigins, twitchCategories: prev.twitchCategories },
+    {
+      origins: prevComparableOrigins,
+      twitchCategories: prev.twitchCategories,
+      ...(prev.artOrigin !== undefined ? { artOrigin: prev.artOrigin } : {}),
+    },
     next,
   );
 }
@@ -291,10 +303,10 @@ export function resolveInstallApprovedOrigins(opts: {
   return [...new Set([...normPreflight, ...carried])].sort();
 }
 
-/** Detect whether an update adds/removes any origin or Twitch matcher (triggers Consent Card re-prompt). */
+/** Detect whether an update adds/removes any origin, Twitch matcher, or declared card art host (triggers Consent Card re-prompt). */
 export function diffConsent(
-  prev: { origins: readonly string[]; twitchCategories: readonly string[] },
-  next: { origins: readonly string[]; twitchCategories: readonly string[] },
+  prev: { origins: readonly string[]; twitchCategories: readonly string[]; artOrigin?: string | null },
+  next: { origins: readonly string[]; twitchCategories: readonly string[]; artOrigin?: string | null },
 ): ConsentDiff {
   const prevO = new Set(prev.origins.map((s) => s.toLowerCase()));
   const nextO = new Set(next.origins.map((s) => s.toLowerCase()));
@@ -306,12 +318,22 @@ export function diffConsent(
   const addedMatchers = next.twitchCategories.filter((m) => !prevM.has(m.normalize("NFKC").trim().toLowerCase())).sort();
   const removedMatchers = prev.twitchCategories.filter((m) => !nextM.has(m.normalize("NFKC").trim().toLowerCase())).sort();
 
+  const normPrevArt = prev.artOrigin ? prev.artOrigin.toLowerCase() : null;
+  const normNextArt = next.artOrigin ? next.artOrigin.toLowerCase() : null;
+  const artOriginChanged = normPrevArt !== normNextArt ? { prev: normPrevArt, next: normNextArt } : null;
+
   return {
-    changed: addedOrigins.length > 0 || removedOrigins.length > 0 || addedMatchers.length > 0 || removedMatchers.length > 0,
+    changed:
+      addedOrigins.length > 0 ||
+      removedOrigins.length > 0 ||
+      addedMatchers.length > 0 ||
+      removedMatchers.length > 0 ||
+      artOriginChanged !== null,
     addedOrigins,
     removedOrigins,
     addedMatchers,
     removedMatchers,
+    artOriginChanged,
   };
 }
 

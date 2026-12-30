@@ -306,6 +306,8 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.consent.artMode).toBe("template");
+    expect(res.consent.artOrigin).toBe("https://cards.scryfall.io");
+    expect(res.consent.artAttribution).toBe("Card art via Scryfall");
     expect(res.consent.origins).toEqual([
       "https://cdn.example.com",
       "https://huggingface.co",
@@ -607,5 +609,28 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     if (!res.ok) {
       expect(res.issues.map((i) => i.code)).toContain("UNKNOWN_MODEL_PROFILE");
     }
+  });
+
+  it("triggers re-consent when declared card art origin is added, changed, or removed on update", () => {
+    const added = diffPreflightConsent(
+      { origins: ["https://huggingface.co"], twitchCategories: [], artOrigin: null },
+      { origins: ["https://huggingface.co"], twitchCategories: [], artOrigin: "https://cards.scryfall.io" },
+    );
+    expect(added.changed).toBe(true);
+    expect(added.artOriginChanged).toEqual({ prev: null, next: "https://cards.scryfall.io" });
+
+    const swapped = diffPreflightConsent(
+      { origins: ["https://huggingface.co"], twitchCategories: [], artOrigin: "https://cards.scryfall.io" },
+      { origins: ["https://huggingface.co"], twitchCategories: [], artOrigin: "https://evil.example.com" },
+    );
+    expect(swapped.changed).toBe(true);
+    expect(swapped.artOriginChanged).toEqual({ prev: "https://cards.scryfall.io", next: "https://evil.example.com" });
+
+    const unchanged = diffPreflightConsent(
+      { origins: ["https://huggingface.co", "https://us.aws.cdn.hf.co"], twitchCategories: [], artOrigin: "https://cards.scryfall.io" },
+      { origins: ["https://huggingface.co"], twitchCategories: [], artOrigin: "https://CARDS.SCRYFALL.IO" },
+    );
+    expect(unchanged.changed).toBe(false);
+    expect(unchanged.artOriginChanged).toBeNull();
   });
 });

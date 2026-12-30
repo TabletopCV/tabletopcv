@@ -29,10 +29,13 @@ Viewers load any community or local game via a portable **`tabletopcv-pack.json`
 2. Open the extension's full-tab **Pack Manager**, choose **Load local folder** or **Add pack
    by HTTPS URL** (verified against SHA-256 hashes, byte caps, CORS `*`, and an origin consent
    card before saving to IndexedDB), and enable your game.
-3. Hover cards on YouTube or Twitch. Tooltips are strictly `namesOnly` and `textContent`-only:
-   Mode A ignores any pack art links (such as `art.mode: "template"` entries used by the web
-   Studio) so zero publisher artwork is bundled or fetched by the extension, and permissions
-   stay minimal (`storage` only, scoped strictly to YouTube and Twitch).
+3. Hover cards on YouTube or Twitch. The extension bundles zero publisher artwork and requests
+   minimal permissions (`storage` only, scoped strictly to YouTube and Twitch). When a pack
+   declares an attributed HTTPS art host (`art.mode: "template"`), the Consent Card discloses
+   that exact host with an opt-in toggle so viewers can see full card art on hover (fetched
+   directly by the browser with `referrerpolicy="no-referrer"` inside the isolated `view.html`
+   iframe), or switch any pack to names-only at any time. Packs with `art.mode: "namesOnly"`
+   render card names and IDs with zero remote image requests.
 
 See [extension/README.md](../extension/README.md) to build and load the extension locally.
 

@@ -1,23 +1,200 @@
 // SPDX-License-Identifier: Apache-2.0
-// Isolated names-only tooltip iframe (`view.html`).
-// Renders strictly via `textContent` (zero `innerHTML`, zero `<img>`, zero remote requests).
+// Isolated extension-origin tooltip iframe (`view.html`).
+//
+// Renders card text strictly via `textContent` (zero `innerHTML`). When the active pack has
+// user-approved opt-in card art (`art.mode: "template"`), resolves the image URL strictly from
+// extension-origin IndexedDB via `resolveApprovedCardArt()` and loads it with
+// `referrerPolicy = "no-referrer"`. Falls back cleanly to a compact name-only card whenever art
+// is disabled, absent, or fails to load.
 
 import { allowedParentOrigin } from "@cardvision/host-settings";
+import type { PackManifestV1 } from "@tabletopcv/pack";
 
+import { parseCatalogExternalIds, resolveApprovedCardArt } from "./art-resolver.js";
 import { makeProductConfig } from "./config.js";
-import { type FromViewMessage, parseToView, VIEW_TAG } from "./messages.js";
+import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
+import { openPackDb } from "./db.js";
+import { type FromViewMessage, parseToView, type ToViewMessage, VIEW_TAG } from "./messages.js";
+
+interface PackArtContext {
+  readonly manifest: PackManifestV1;
+  readonly artEnabled: boolean;
+  readonly approvedArtOrigin: string | null;
+  readonly externalIdsByCardId: ReadonlyMap<string, Readonly<Record<string, string>>>;
+}
+
+type CardViewMessage = Extract<ToViewMessage, { readonly kind: "card" }>;
+
+const SLOW_IMAGE_FALLBACK_MS = 450;
 
 const config = makeProductConfig();
 const cardEl = document.getElementById("card") as HTMLElement;
+const artEl = document.getElementById("art") as HTMLImageElement;
 const nameEl = document.getElementById("name") as HTMLElement;
 const badgeEl = document.getElementById("badge") as HTMLElement;
 
+artEl.referrerPolicy = "no-referrer";
+
 const ancestor = (location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins?.[0];
 const parentOrigin = ancestor !== undefined && allowedParentOrigin(ancestor, config) ? ancestor : null;
+const packKey = new URLSearchParams(window.location.search).get("packKey") || BUILTIN_TOY_PACK_KEY;
+
+let artContext: PackArtContext | null = null;
+let lastCardMsg: CardViewMessage | null = null;
+let renderToken = 0;
+let slowTimer: number | null = null;
+
+function clearSlowTimer(): void {
+  if (slowTimer !== null) {
+    window.clearTimeout(slowTimer);
+    slowTimer = null;
+  }
+}
 
 function postParent(message: FromViewMessage): void {
   if (parentOrigin !== null) {
     window.parent.postMessage(message, parentOrigin);
+  }
+}
+
+function reportSize(msg: CardViewMessage): void {
+  const rect = cardEl.getBoundingClientRect();
+  const width = Math.min(320, Math.max(140, Math.ceil(Math.max(rect.width, cardEl.scrollWidth))));
+  const height = Math.min(440, Math.max(44, Math.ceil(Math.max(rect.height, cardEl.scrollHeight))));
+  postParent({
+    tag: VIEW_TAG,
+    kind: "size",
+    cardId: msg.cardId,
+    seq: msg.seq,
+    width,
+    height,
+  });
+}
+
+function showNamesOnly(msg: CardViewMessage, clearSrc = true): void {
+  if (clearSrc) {
+    artEl.removeAttribute("src");
+  }
+  artEl.hidden = true;
+  cardEl.classList.remove("has-art", "is-landscape");
+  nameEl.textContent = msg.name;
+  badgeEl.textContent = msg.held ? "TabletopCV · held" : "TabletopCV · names only";
+  cardEl.hidden = false;
+  reportSize(msg);
+}
+
+function showWithLoadedArt(msg: CardViewMessage, attribution: string): void {
+  const landscape = artEl.naturalWidth > artEl.naturalHeight * 1.08;
+  artEl.hidden = false;
+  cardEl.classList.add("has-art");
+  cardEl.classList.toggle("is-landscape", landscape);
+  nameEl.textContent = msg.name;
+  badgeEl.textContent = msg.held ? `${attribution} · held` : attribution;
+  cardEl.hidden = false;
+  reportSize(msg);
+}
+
+function renderCard(msg: CardViewMessage): void {
+  clearSlowTimer();
+  const token = ++renderToken;
+  lastCardMsg = msg;
+
+  const resolved = artContext
+    ? resolveApprovedCardArt({
+        manifest: artContext.manifest,
+        artEnabled: artContext.artEnabled,
+        approvedArtOrigin: artContext.approvedArtOrigin,
+        cardId: msg.cardId,
+        externalIdsByCardId: artContext.externalIdsByCardId,
+      })
+    : null;
+
+  if (!resolved) {
+    showNamesOnly(msg, true);
+    return;
+  }
+
+  artEl.referrerPolicy = "no-referrer";
+  artEl.alt = msg.name;
+
+  // Fast path: exact approved HTTPS URL is already loaded in the browser image cache.
+  if (artEl.getAttribute("src") === resolved.url && artEl.complete && artEl.naturalWidth > 0) {
+    showWithLoadedArt(msg, resolved.attribution);
+    return;
+  }
+
+  const onLoad = (): void => {
+    if (token !== renderToken) return;
+    clearSlowTimer();
+    if (artEl.naturalWidth > 0) {
+      showWithLoadedArt(msg, resolved.attribution);
+    } else {
+      showNamesOnly(msg, true);
+    }
+  };
+
+  const onError = (): void => {
+    if (token !== renderToken) return;
+    clearSlowTimer();
+    showNamesOnly(msg, true);
+  };
+
+  artEl.onload = onLoad;
+  artEl.onerror = onError;
+  artEl.hidden = true;
+  cardEl.classList.remove("has-art", "is-landscape");
+  artEl.src = resolved.url;
+
+  // If the remote art host is slow, surface the readable name-only card after 450ms, then
+  // seamlessly expand with artwork once `onload` completes for this hover.
+  slowTimer = window.setTimeout(() => {
+    if (token !== renderToken) return;
+    slowTimer = null;
+    if (artEl.hidden) {
+      showNamesOnly(msg, false);
+    }
+  }, SLOW_IMAGE_FALLBACK_MS);
+}
+
+async function loadPackArtContext(): Promise<void> {
+  if (packKey === BUILTIN_TOY_PACK_KEY) {
+    artContext = null;
+    return;
+  }
+  try {
+    const db = await openPackDb();
+    try {
+      const active = await db.getActivePackFiles(packKey);
+      if (!active || !active.record.enabled) {
+        artContext = null;
+      } else {
+        const artEnabled = active.record.artEnabled === true;
+        const approvedArtOrigin = active.record.approvedArtOrigin ?? null;
+        let externalIdsByCardId: ReadonlyMap<string, Readonly<Record<string, string>>> = new Map();
+        if (artEnabled && approvedArtOrigin && active.record.manifest.art.mode === "template") {
+          try {
+            const rawCatalog: unknown = JSON.parse(await active.catalogBlob.text());
+            externalIdsByCardId = parseCatalogExternalIds(rawCatalog);
+          } catch {
+            externalIdsByCardId = new Map();
+          }
+        }
+        artContext = {
+          manifest: active.record.manifest,
+          artEnabled,
+          approvedArtOrigin,
+          externalIdsByCardId,
+        };
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    artContext = null;
+  }
+
+  if (lastCardMsg !== null && !cardEl.hidden) {
+    renderCard(lastCardMsg);
   }
 }
 
@@ -28,21 +205,26 @@ window.addEventListener("message", (event) => {
   const msg = parseToView(event.data);
   if (!msg) return;
   if (msg.kind === "hide") {
+    clearSlowTimer();
+    renderToken += 1;
+    lastCardMsg = null;
+    artEl.onload = null;
+    artEl.onerror = null;
+    artEl.hidden = true;
+    cardEl.classList.remove("has-art", "is-landscape");
     cardEl.hidden = true;
     return;
   }
-  nameEl.textContent = msg.name;
-  badgeEl.textContent = msg.held ? "TabletopCV · held" : "TabletopCV · names only";
-  cardEl.hidden = false;
-  const rect = cardEl.getBoundingClientRect();
-  postParent({
-    tag: VIEW_TAG,
-    kind: "size",
-    cardId: msg.cardId,
-    seq: msg.seq,
-    width: Math.max(120, Math.ceil(rect.width)),
-    height: Math.max(44, Math.ceil(rect.height)),
-  });
+  renderCard(msg);
 });
 
+if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === "local" && changes[STORAGE_KEYS.packRevision]) {
+      void loadPackArtContext();
+    }
+  });
+}
+
+void loadPackArtContext();
 postParent({ tag: VIEW_TAG, kind: "ready" });

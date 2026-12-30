@@ -23,7 +23,7 @@ import {
   type WatchSite,
   youtubeChannelKey,
 } from "./stream-match.js";
-import { createNamesOnlyViewAdapter } from "./view-adapter.js";
+import { createCardViewAdapter } from "./view-adapter.js";
 
 function detectSite(): WatchSite | null {
   if (location.protocol !== "https:") return null;
@@ -111,10 +111,12 @@ if (site !== null) {
     return `compute.html?${parts.join("&")}`;
   };
 
+  const buildViewPath = (packKey: string): string => `view.html?packKey=${encodeURIComponent(packKey)}`;
+
   const mountHostForPack = (packKey: string): void => {
     stopHost();
     activePackKey = packKey;
-    const config = makeProductConfig(buildComputePath(packKey));
+    const config = makeProductConfig(buildComputePath(packKey), buildViewPath(packKey));
     activeHost = startPushHostContent({
       config,
       win: window,
@@ -122,7 +124,7 @@ if (site !== null) {
       extensionUrl: (path) => chrome.runtime.getURL(path),
       storage: chrome.storage.local,
       storageChanges: chrome.storage.onChanged,
-      view: createNamesOnlyViewAdapter(),
+      view: createCardViewAdapter(),
       sendNonce: (msg) => chrome.runtime.sendMessage(msg),
     });
   };
