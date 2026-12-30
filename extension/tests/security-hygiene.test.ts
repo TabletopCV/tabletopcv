@@ -45,6 +45,10 @@ describe("security hygiene: H5 XSS, H9 origin-locked opt-in art, popup focus wal
     expect(artResolverTs).toContain("resolvePackCardArtUrl(");
     expect(artResolverTs).toContain('parsed.protocol !== "https:"');
     expect(artResolverTs).toContain("parsed.origin.toLowerCase() !== expectedOrigin");
+    // Guard against overlapping loadPackArtContext() races and mid-load Hide Card Art leaks in view.ts.
+    expect(viewTs).toContain("contextLoadGen");
+    expect(viewTs).not.toContain("if (lastCardMsg !== null && !cardEl.hidden)");
+    expect(viewTs).toContain("if (lastCardMsg !== null)");
   });
 
   it("popup.html contains NO file input (directory picker lives strictly in full-tab manager.html)", () => {

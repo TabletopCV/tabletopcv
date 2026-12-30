@@ -33,8 +33,9 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
    - **Get Game Packs**:
      - **Browse Community Packs** (opens `https://tabletop.cv/packs/` for 1-click Consent Card
        handoff via `externally_connectable`; packs with an attributed `art.mode: "template"` host
-       disclose that exact HTTPS image host on the Consent Card with a per-pack opt-in toggle and
-       load hovered card images directly with `referrerpolicy="no-referrer"`, falling back to
+       disclose that exact HTTPS image host on the Consent Card, enabled on fresh install unless
+       unchecked and defaulted off if an update introduces or changes the art host, loading
+       hovered card images directly with `referrerpolicy="no-referrer"` and falling back to
        `namesOnly` whenever art is disabled, absent, or offline);
      - **Build a Pack in Browser (No CLI)** (opens `https://tabletop.cv/studio/#build`, where a
        user can drop card images locally in their browser, download a Hosted Pack `.zip` for
@@ -46,7 +47,8 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
      - **Load Local Folder** (loads an offline Pack v1 folder built in the browser studio or with
        the open-source CLI `tabletopcv pack build`);
    - **Installed Packs**: the built-in read-only **Toy Card Game (Built-in Demo)** pack, local
-     IndexedDB storage usage, and **Enable/Disable**, **Check Update**, and **Remove** controls.
+     IndexedDB storage usage, and **Enable/Disable**, **Show Card Art / Hide Card Art** (for
+     packs declaring an art host), **Check Update**, and **Remove** controls.
 
 ### Step C: YouTube Hover Test (Manual Activation)
 

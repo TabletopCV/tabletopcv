@@ -303,6 +303,29 @@ export function resolveInstallApprovedOrigins(opts: {
   return [...new Set([...normPreflight, ...carried])].sort();
 }
 
+/**
+ * Determine the initial card-art checkbox state for a Consent Card or unchanged auto-update:
+ * - Fresh installs of a `template` pack default checked (disclosed on Consent Card; uncheck for names only).
+ * - Updates that add or change the declared card art host ALWAYS default unchecked (never silently
+ *   reversing a prior opt-out or pre-approving a brand-new host).
+ * - Updates with an unchanged art host carry `true` only when the user previously enabled art AND
+ *   their recorded `approvedArtOrigin` matches the previously declared host.
+ */
+export function resolveInitialArtConsent(opts: {
+  readonly artMode: "namesOnly" | "template";
+  readonly artOrigin: string | null;
+  readonly existing: { readonly artEnabled?: boolean; readonly approvedArtOrigin?: string | null } | null;
+  readonly prevDeclaredArtOrigin: string | null;
+  readonly artOriginChanged: boolean;
+}): boolean {
+  if (opts.artMode !== "template" || !opts.artOrigin) return false;
+  if (opts.existing === null) return true;
+  if (opts.artOriginChanged) return false;
+  const normPrev = opts.prevDeclaredArtOrigin ? opts.prevDeclaredArtOrigin.toLowerCase() : null;
+  const normApproved = opts.existing.approvedArtOrigin ? opts.existing.approvedArtOrigin.toLowerCase() : null;
+  return opts.existing.artEnabled === true && normPrev !== null && normApproved === normPrev;
+}
+
 /** Detect whether an update adds/removes any origin, Twitch matcher, or declared card art host (triggers Consent Card re-prompt). */
 export function diffConsent(
   prev: { origins: readonly string[]; twitchCategories: readonly string[]; artOrigin?: string | null },

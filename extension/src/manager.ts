@@ -25,6 +25,7 @@ import {
   formatConsentOrigins,
   getLocalAssetBlob,
   preflightRemotePack,
+  resolveInitialArtConsent,
   resolveInstallApprovedOrigins,
   resolveLocalPackFiles,
   safeHomepageHref,
@@ -426,14 +427,21 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
     };
 
     // On an existing remote pack update with zero origin/matcher/art-host changes, preserve valid
-    // previously consented companion CDN origins and card-art preference without a redundant prompt.
+    // previously consented companion CDN origins and verified card-art preference without a redundant prompt.
     if (existingForUpdate && diff && !diff.changed) {
       const carriedOrigins = resolveInstallApprovedOrigins({
         existingOrigins: existingForUpdate.consentedOrigins,
         preflightOrigins: pre.consent.origins,
         bypassConsent: true,
       });
-      await executeRemoteInstall(carriedOrigins, existingForUpdate.artEnabled === true);
+      const carriedArtEnabled = resolveInitialArtConsent({
+        artMode: pre.consent.artMode,
+        artOrigin: pre.consent.artOrigin,
+        existing: existingForUpdate,
+        prevDeclaredArtOrigin,
+        artOriginChanged: false,
+      });
+      await executeRemoteInstall(carriedOrigins, carriedArtEnabled);
       return;
     }
 
@@ -442,12 +450,13 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       preflightOrigins: pre.consent.origins,
       bypassConsent: false,
     });
-    const initialArtEnabled =
-      pre.consent.artMode === "template" && pre.consent.artOrigin !== null
-        ? existing !== null && diff?.artOriginChanged === null
-          ? existing.artEnabled === true
-          : true
-        : false;
+    const initialArtEnabled = resolveInitialArtConsent({
+      artMode: pre.consent.artMode,
+      artOrigin: pre.consent.artOrigin,
+      existing,
+      prevDeclaredArtOrigin,
+      artOriginChanged: diff?.artOriginChanged !== null && diff?.artOriginChanged !== undefined,
+    });
 
     clearStatus();
     showConsent({

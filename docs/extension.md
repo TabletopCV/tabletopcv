@@ -32,10 +32,11 @@ Viewers load any community or local game via a portable **`tabletopcv-pack.json`
 3. Hover cards on YouTube or Twitch. The extension bundles zero publisher artwork and requests
    minimal permissions (`storage` only, scoped strictly to YouTube and Twitch). When a pack
    declares an attributed HTTPS art host (`art.mode: "template"`), the Consent Card discloses
-   that exact host with an opt-in toggle so viewers can see full card art on hover (fetched
-   directly by the browser with `referrerpolicy="no-referrer"` inside the isolated `view.html`
-   iframe), or switch any pack to names-only at any time. Packs with `art.mode: "namesOnly"`
-   render card names and IDs with zero remote image requests.
+   that exact host (enabled on fresh install unless unchecked; defaulted off whenever an update
+   introduces or changes the art host) so viewers see full card art on hover (fetched directly
+   by the browser with `referrerpolicy="no-referrer"` inside the isolated `view.html` iframe),
+   or switch any pack to names-only at any time via **Show/Hide Card Art**. Packs with
+   `art.mode: "namesOnly"` render card names and IDs with zero remote image requests.
 
 See [extension/README.md](../extension/README.md) to build and load the extension locally.
 

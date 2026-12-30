@@ -10,7 +10,7 @@
 import { allowedParentOrigin } from "@cardvision/host-settings";
 import type { PackManifestV1 } from "@tabletopcv/pack";
 
-import { parseCatalogExternalIds, resolveApprovedCardArt } from "./art-resolver.js";
+import { createLatestAsyncGuard, parseCatalogExternalIds, resolveApprovedCardArt } from "./art-resolver.js";
 import { makeProductConfig } from "./config.js";
 import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
 import { openPackDb } from "./db.js";
@@ -39,6 +39,7 @@ const ancestor = (location as Location & { ancestorOrigins?: DOMStringList }).an
 const parentOrigin = ancestor !== undefined && allowedParentOrigin(ancestor, config) ? ancestor : null;
 const packKey = new URLSearchParams(window.location.search).get("packKey") || BUILTIN_TOY_PACK_KEY;
 
+const contextLoadGen = createLatestAsyncGuard();
 let artContext: PackArtContext | null = null;
 let lastCardMsg: CardViewMessage | null = null;
 let renderToken = 0;
@@ -73,6 +74,8 @@ function reportSize(msg: CardViewMessage): void {
 
 function showNamesOnly(msg: CardViewMessage, clearSrc = true): void {
   if (clearSrc) {
+    artEl.onload = null;
+    artEl.onerror = null;
     artEl.removeAttribute("src");
   }
   artEl.hidden = true;
@@ -157,29 +160,34 @@ function renderCard(msg: CardViewMessage): void {
 }
 
 async function loadPackArtContext(): Promise<void> {
+  const gen = contextLoadGen.next();
   if (packKey === BUILTIN_TOY_PACK_KEY) {
     artContext = null;
+    if (lastCardMsg !== null) renderCard(lastCardMsg);
     return;
   }
+  let nextContext: PackArtContext | null = null;
   try {
     const db = await openPackDb();
     try {
+      if (!contextLoadGen.isCurrent(gen)) return;
       const active = await db.getActivePackFiles(packKey);
-      if (!active || !active.record.enabled) {
-        artContext = null;
-      } else {
+      if (!contextLoadGen.isCurrent(gen)) return;
+      if (active && active.record.enabled) {
         const artEnabled = active.record.artEnabled === true;
         const approvedArtOrigin = active.record.approvedArtOrigin ?? null;
         let externalIdsByCardId: ReadonlyMap<string, Readonly<Record<string, string>>> = new Map();
         if (artEnabled && approvedArtOrigin && active.record.manifest.art.mode === "template") {
           try {
-            const rawCatalog: unknown = JSON.parse(await active.catalogBlob.text());
+            const catalogText = await active.catalogBlob.text();
+            if (!contextLoadGen.isCurrent(gen)) return;
+            const rawCatalog: unknown = JSON.parse(catalogText);
             externalIdsByCardId = parseCatalogExternalIds(rawCatalog);
           } catch {
             externalIdsByCardId = new Map();
           }
         }
-        artContext = {
+        nextContext = {
           manifest: active.record.manifest,
           artEnabled,
           approvedArtOrigin,
@@ -190,10 +198,13 @@ async function loadPackArtContext(): Promise<void> {
       db.close();
     }
   } catch {
-    artContext = null;
+    nextContext = null;
   }
 
-  if (lastCardMsg !== null && !cardEl.hidden) {
+  if (!contextLoadGen.isCurrent(gen)) return;
+  artContext = nextContext;
+
+  if (lastCardMsg !== null) {
     renderCard(lastCardMsg);
   }
 }

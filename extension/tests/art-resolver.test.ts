@@ -4,7 +4,7 @@
 import type { PackManifestV1 } from "@tabletopcv/pack";
 import { describe, expect, it } from "vitest";
 
-import { parseCatalogExternalIds, resolveApprovedCardArt } from "../src/art-resolver.js";
+import { createLatestAsyncGuard, parseCatalogExternalIds, resolveApprovedCardArt } from "../src/art-resolver.js";
 
 function makeManifest(art: PackManifestV1["art"]): PackManifestV1 {
   return {
@@ -44,13 +44,14 @@ function makeManifest(art: PackManifestV1["art"]): PackManifestV1 {
 describe("parseCatalogExternalIds", () => {
   it("extracts clean string externalIds and strips prototype pollution keys", () => {
     const raw = JSON.parse(
-      '{"cards":[{"id":"C1","name":"One","externalIds":{"scryfallId":"abcd1234","__proto__":"evil","constructor":"bad","badNum":42}},{"id":"C2","name":"Two"}]}',
+      '{"cards":[{"id":"C1","name":"One","externalIds":{"scryfallId":"abcd1234","__proto__":"evil","constructor":"bad","prototype":"bad2","badNum":42}},{"id":"C2","name":"Two"}]}',
     ) as unknown;
     const map = parseCatalogExternalIds(raw);
     expect(map.size).toBe(1);
     expect(map.get("C1")?.scryfallId).toBe("abcd1234");
     expect(Object.prototype.hasOwnProperty.call(map.get("C1"), "__proto__")).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(map.get("C1"), "constructor")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(map.get("C1"), "prototype")).toBe(false);
     expect(map.get("C2")).toBeUndefined();
   });
 
@@ -170,5 +171,34 @@ describe("resolveApprovedCardArt", () => {
         externalIdsByCardId: new Map(),
       }),
     ).toBeNull();
+  });
+});
+
+describe("createLatestAsyncGuard (overlapping ON->OFF art context reload race)", () => {
+  it("prevents a slow earlier ON reload from overwriting a faster later OFF reload", async () => {
+    const guard = createLatestAsyncGuard();
+    let applied: string[] = [];
+
+    let resolveSlowOn!: () => void;
+    const slowOn = (async () => {
+      const gen = guard.next();
+      await new Promise<void>((r) => {
+        resolveSlowOn = r;
+      });
+      if (!guard.isCurrent(gen)) return;
+      applied.push("ON");
+    })();
+
+    const fastOff = (async () => {
+      const gen = guard.next();
+      await Promise.resolve();
+      if (!guard.isCurrent(gen)) return;
+      applied.push("OFF");
+    })();
+
+    await fastOff;
+    resolveSlowOn();
+    await slowOn;
+    expect(applied).toEqual(["OFF"]);
   });
 });

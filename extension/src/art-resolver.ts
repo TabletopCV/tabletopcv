@@ -5,6 +5,25 @@
 
 import { packArtOrigin, type PackManifestV1, resolvePackCardArtUrl } from "@tabletopcv/pack";
 
+export interface LatestAsyncGuard {
+  next(): number;
+  isCurrent(gen: number): boolean;
+}
+
+/** Monotonic generation guard preventing stale async context reloads from overwriting newer ones. */
+export function createLatestAsyncGuard(): LatestAsyncGuard {
+  let latest = 0;
+  return {
+    next() {
+      latest += 1;
+      return latest;
+    },
+    isCurrent(gen: number) {
+      return gen === latest;
+    },
+  };
+}
+
 export interface ResolvedCardArt {
   readonly url: string;
   readonly attribution: string;
