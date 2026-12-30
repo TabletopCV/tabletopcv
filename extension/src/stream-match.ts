@@ -9,8 +9,6 @@
 //     Activates from a per-tab override, a remembered per-channel pref, or the user's explicit
 //     sticky global active pack.
 
-import { BUILTIN_TOY_PACK_KEY } from "./constants.js";
-
 export type WatchSite = "youtube" | "twitch";
 
 export interface MatchablePack {
@@ -87,7 +85,6 @@ export function twitchChannelKey(pathname: string): string | null {
 }
 
 function isSelectablePack(packKey: string, packs: readonly MatchablePack[]): boolean {
-  if (packKey === BUILTIN_TOY_PACK_KEY) return true;
   return packs.some((p) => p.packKey === packKey && p.enabled);
 }
 

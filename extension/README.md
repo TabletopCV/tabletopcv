@@ -30,12 +30,11 @@ weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v3_960x544-int8w.onnx`
   `url:<sha256(canonicalPackUrl)>` or `local:<uuid>` (never raw `packId`). Updates stage under
   `activeGen + 1` and swap atomically in one transaction so failed updates keep the prior pack intact.
 - **Consent-gated card art with strict origin lock & `textContent`-only rendering:** Zero
-  `innerHTML` and zero bundled card artwork. Packs declaring `art.mode: "template"` surface their
-  exact HTTPS art host on the Consent Card (enabled on fresh install unless unchecked, defaulted
-  off whenever an update introduces or changes the art host) with a per-pack **Show/Hide Card
-  Art** toggle and adjustable hover card size (`70%` to `140%`); approved card images load strictly
-  inside the isolated `view.html` iframe with `referrerpolicy="no-referrer"`, falling back cleanly
-  to names only when disabled, absent, or offline.
+  `innerHTML` and zero bundled card artwork. All 6 Reference Packs declare an HTTPS `art.urlTemplate`
+  host disclosed on the Consent Card before install (and re-prompted if an update changes the art
+  host); approved card images load strictly inside the isolated `view.html` iframe with
+  `referrerpolicy="no-referrer"`, scalable from `70%` to `140%`, falling back cleanly to names only
+  if an image host is unreachable or offline.
 - **Sticky active pack & collapsible in-player drawer (`Alt+Shift+T`):** Your active game pack
   persists across YouTube SPA video clicks, navigation, and new tabs until you switch games or
   pause (`Off`), controllable from the toolbar popup on any tab or from a collapsible Shadow-DOM

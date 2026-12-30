@@ -7,7 +7,6 @@
 // (tooltip iframe sits at z-index 2147483646; drawer sits at 2147483644).
 
 import {
-  BUILTIN_TOY_PACK_KEY,
   CARD_SIZE_DEFAULT,
   CARD_SIZE_MAX,
   CARD_SIZE_MIN,
@@ -40,7 +39,6 @@ export interface PlayerDrawerState {
 
 export interface PlayerDrawerCallbacks {
   readonly onSelectGlobalPack: (packKey: string) => void;
-  readonly onSetPackArtEnabled: (packKey: string, artEnabled: boolean) => void;
   readonly onSetCardSizePct: (pct: number) => void;
   readonly onSetTwitchAutoMatch: (enabled: boolean) => void;
   readonly onOpenManager: () => void;
@@ -108,31 +106,60 @@ function makeEl<K extends keyof HTMLElementTagNameMap>(
 
 function createBrandMarkSvg(doc: Document): SVGSVGElement {
   const svg = doc.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("viewBox", "0 0 128 128");
   svg.setAttribute("aria-hidden", "true");
 
-  const card = doc.createElementNS(SVG_NS, "polygon");
-  card.setAttribute("points", "4,3 16,4 15,17 3,16");
-  card.setAttribute("fill", "rgba(196, 181, 253, 0.16)");
-  card.setAttribute("stroke", "#c4b5fd");
-  card.setAttribute("stroke-width", "1.6");
-  card.setAttribute("stroke-linejoin", "round");
-  svg.appendChild(card);
+  const backGroup = doc.createElementNS(SVG_NS, "g");
+  backGroup.setAttribute("transform", "translate(50 64) rotate(-14)");
+  const backCard = doc.createElementNS(SVG_NS, "rect");
+  backCard.setAttribute("x", "-28");
+  backCard.setAttribute("y", "-42");
+  backCard.setAttribute("width", "56");
+  backCard.setAttribute("height", "84");
+  backCard.setAttribute("rx", "10");
+  backCard.setAttribute("fill", "#8b5cf6");
+  backGroup.appendChild(backCard);
+  svg.appendChild(backGroup);
 
-  const corners: ReadonlyArray<readonly [string, string, string]> = [
-    ["4", "3", "#f7f4fa"],
-    ["16", "4", "#5ce1e6"],
-    ["15", "17", "#f7f4fa"],
-    ["3", "16", "#ff6b9d"],
-  ];
-  for (const [cx, cy, fill] of corners) {
-    const dot = doc.createElementNS(SVG_NS, "circle");
-    dot.setAttribute("cx", cx);
-    dot.setAttribute("cy", cy);
-    dot.setAttribute("r", "1.8");
-    dot.setAttribute("fill", fill);
-    svg.appendChild(dot);
-  }
+  const frontGroup = doc.createElementNS(SVG_NS, "g");
+  frontGroup.setAttribute("transform", "translate(72 67) rotate(11)");
+  const cutout = doc.createElementNS(SVG_NS, "rect");
+  cutout.setAttribute("x", "-32");
+  cutout.setAttribute("y", "-46");
+  cutout.setAttribute("width", "64");
+  cutout.setAttribute("height", "92");
+  cutout.setAttribute("rx", "13");
+  cutout.setAttribute("fill", "#0e0d14");
+  frontGroup.appendChild(cutout);
+
+  const frontCard = doc.createElementNS(SVG_NS, "rect");
+  frontCard.setAttribute("x", "-28");
+  frontCard.setAttribute("y", "-42");
+  frontCard.setAttribute("width", "56");
+  frontCard.setAttribute("height", "84");
+  frontCard.setAttribute("rx", "10");
+  frontCard.setAttribute("fill", "#f7f4fa");
+  frontGroup.appendChild(frontCard);
+
+  const brackets = doc.createElementNS(SVG_NS, "path");
+  brackets.setAttribute("d", "M-17 -13 V-24 H-6 M6 -24 H17 V-13 M-17 13 V24 H-6 M6 24 H17 V13");
+  brackets.setAttribute("fill", "none");
+  brackets.setAttribute("stroke", "#14121b");
+  brackets.setAttribute("stroke-width", "6.5");
+  brackets.setAttribute("stroke-linecap", "square");
+  brackets.setAttribute("stroke-linejoin", "miter");
+  frontGroup.appendChild(brackets);
+
+  const center = doc.createElementNS(SVG_NS, "rect");
+  center.setAttribute("x", "-8");
+  center.setAttribute("y", "-8");
+  center.setAttribute("width", "16");
+  center.setAttribute("height", "16");
+  center.setAttribute("rx", "1.5");
+  center.setAttribute("fill", "#7c3aed");
+  frontGroup.appendChild(center);
+
+  svg.appendChild(frontGroup);
   return svg;
 }
 
@@ -588,9 +615,6 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
   let statusPill: HTMLElement | null = null;
   let packHintEl: HTMLElement | null = null;
   let packListEl: HTMLElement | null = null;
-  let artRowEl: HTMLElement | null = null;
-  let artCheckEl: HTMLInputElement | null = null;
-  let artMetaEl: HTMLElement | null = null;
   let sizeInputEl: HTMLInputElement | null = null;
   let sizeValEl: HTMLElement | null = null;
   let twitchRowEl: HTMLElement | null = null;
@@ -694,7 +718,7 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
   };
 
   const renderState = (): void => {
-    if (!shadow || !handleDot || !statusPill || !packHintEl || !packListEl || !artRowEl || !artCheckEl || !artMetaEl || !twitchRowEl || !twitchCheckEl || !recentSectionEl || !recentListEl) {
+    if (!shadow || !handleDot || !statusPill || !packHintEl || !packListEl || !twitchRowEl || !twitchCheckEl || !recentSectionEl || !recentListEl) {
       return;
     }
 
@@ -706,15 +730,11 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     if (state.site === "twitch" && state.reason === "twitch-category" && state.twitchCategory) {
       packHintEl.textContent = `Auto-matched Twitch category: ${state.twitchCategory}`;
       packHintEl.hidden = false;
-    } else if (state.globalActivePackKey === "off") {
-      packHintEl.textContent = "Hover recognition paused. Pick a game below to resume.";
-      packHintEl.hidden = false;
-    } else if (isActive) {
-      packHintEl.textContent = "Stays active as you browse videos until you switch or pause.";
+    } else if (state.packs.filter((p) => p.enabled).length === 0) {
+      packHintEl.textContent = "Install a game pack in Pack Manager to hover cards.";
       packHintEl.hidden = false;
     } else {
-      packHintEl.textContent = "Pick a game pack to start hovering cards on videos.";
-      packHintEl.hidden = false;
+      packHintEl.hidden = true;
     }
 
     // Active game pack buttons (memoized so 350ms MutationObserver ticks never drop focus or clicks).
@@ -722,7 +742,7 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     const packListSig = JSON.stringify({
       activePackKey: state.activePackKey,
       globalActivePackKey: state.globalActivePackKey,
-      packs: enabledPacks.map((p) => [p.packKey, p.displayName, p.cardCount ?? null, p.artOrigin ?? null, p.artEnabled === true]),
+      packs: enabledPacks.map((p) => [p.packKey, p.displayName, p.cardCount ?? null]),
     });
 
     if (packListSig !== lastPackListSig) {
@@ -749,37 +769,13 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
 
       for (const pack of enabledPacks) {
         const countText = typeof pack.cardCount === "number" ? `${pack.cardCount.toLocaleString()} cards` : "Installed pack";
-        const artTag = pack.artOrigin ? (pack.artEnabled ? "Card art on" : "Art off") : "Names only";
         addPackButton(
           pack.packKey,
           pack.displayName,
-          `${countText} · ${artTag}`,
+          countText,
           state.activePackKey === pack.packKey,
         );
       }
-
-      addPackButton(
-        BUILTIN_TOY_PACK_KEY,
-        "Toy Card Game (Built-in Demo)",
-        "20 synthetic cards · offline",
-        state.activePackKey === BUILTIN_TOY_PACK_KEY,
-      );
-    }
-
-    // Active pack card art toggle
-    const activePack = state.activePackKey ? state.packs.find((p) => p.packKey === state.activePackKey) ?? null : null;
-    if (activePack && activePack.artOrigin) {
-      artRowEl.hidden = false;
-      artCheckEl.disabled = false;
-      artCheckEl.checked = activePack.artEnabled === true;
-      artMetaEl.textContent = `Host: ${activePack.artOrigin} (no referrer sent)`;
-    } else if (activePack) {
-      artRowEl.hidden = false;
-      artCheckEl.disabled = true;
-      artCheckEl.checked = false;
-      artMetaEl.textContent = "This pack is names-only (no art host configured).";
-    } else {
-      artRowEl.hidden = true;
     }
 
     // Card size slider
@@ -880,22 +876,6 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     // Section 2: Hover Display
     const displaySection = makeEl(doc, "section", { className: "tcv-section" });
     displaySection.appendChild(makeEl(doc, "div", { className: "tcv-section-label", text: "Hover Display" }));
-
-    artRowEl = makeEl(doc, "div", { className: "tcv-control-row" });
-    const artLabel = makeEl(doc, "label", { className: "tcv-toggle-label" });
-    artLabel.appendChild(makeEl(doc, "span", { text: "Show card artwork" }));
-    artCheckEl = doc.createElement("input");
-    artCheckEl.type = "checkbox";
-    artCheckEl.addEventListener("change", () => {
-      if (state.activePackKey) {
-        callbacks.onSetPackArtEnabled(state.activePackKey, artCheckEl!.checked);
-      }
-    });
-    artLabel.appendChild(artCheckEl);
-    artRowEl.appendChild(artLabel);
-    artMetaEl = makeEl(doc, "p", { className: "tcv-hint" });
-    artRowEl.appendChild(artMetaEl);
-    displaySection.appendChild(artRowEl);
 
     const sizeRow = makeEl(doc, "div", { className: "tcv-control-row" });
     const sizeHead = makeEl(doc, "div", { className: "tcv-slider-head" });

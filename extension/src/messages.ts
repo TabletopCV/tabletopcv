@@ -85,7 +85,6 @@ export type InternalMessage =
   | { readonly type: "open-manager"; readonly installUrl?: string }
   | { readonly type: "open-toy-table" }
   | { readonly type: "packs-changed"; readonly removedPackKey?: string }
-  | { readonly type: "set-pack-art-enabled"; readonly packKey: string; readonly artEnabled: boolean }
   | { readonly type: "get-tab-status" }
   | { readonly type: "set-tab-pack"; readonly packKey: string | null }
   | { readonly type: "list-matchable-packs" };

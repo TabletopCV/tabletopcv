@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Toolbar popup (`popup.html`) controlling the sticky global active game pack, hover card size,
-// and active pack card-art toggle from ANY browser tab (zero file inputs; folder picking stays in manager.html).
+// and Twitch auto-match from ANY browser tab (zero file inputs; folder picking stays in manager.html).
 
 import {
-  BUILTIN_TOY_PACK_KEY,
   CARD_SIZE_MAX,
   CARD_SIZE_MIN,
   clampCardSizePct,
@@ -20,27 +19,22 @@ function byId<T extends HTMLElement>(id: string): T {
 }
 
 const statusPill = byId<HTMLElement>("status-pill");
+const statusBox = byId<HTMLElement>("status-box");
 const statusLine = byId<HTMLElement>("status-line");
 const detailLine = byId<HTMLElement>("detail-line");
 const pickerSection = byId<HTMLElement>("picker-section");
 const packSelect = byId<HTMLSelectElement>("pack-select");
 const sizeRange = byId<HTMLInputElement>("size-range");
 const sizeVal = byId<HTMLElement>("size-val");
-const artWrap = byId<HTMLElement>("art-wrap");
-const artCheck = byId<HTMLInputElement>("art-check");
-const artLabel = byId<HTMLElement>("art-label");
 const twitchAutoWrap = byId<HTMLElement>("twitch-auto-wrap");
 const twitchAutoCheck = byId<HTMLInputElement>("twitch-auto-check");
 const actionsWrap = byId<HTMLElement>("actions");
 const browseBtn = byId<HTMLButtonElement>("browse-btn");
-const toyBtn = byId<HTMLButtonElement>("toy-btn");
 const managerBtn = byId<HTMLButtonElement>("manager-btn");
 
 let currentTabId: number | null = null;
 let currentTabStatus: TabWatchStatus | null = null;
-let loadedPacks: MatchablePack[] = [];
 let loadedChannelPrefs: ChannelPackPrefs = {};
-let selectedPackKey: string | null = null;
 let loadSeq = 0;
 
 function clearSelect(sel: HTMLSelectElement): void {
@@ -73,15 +67,13 @@ async function fetchPacks(): Promise<MatchablePack[]> {
   }
 }
 
-function renderActionHierarchy(hasUserPacks: boolean): void {
-  if (!hasUserPacks) {
+function renderActionHierarchy(hasEnabledPacks: boolean, hasDisabledOnly: boolean): void {
+  if (!hasEnabledPacks) {
     actionsWrap.className = "actions actions-empty";
     managerBtn.className = "btn btn-primary btn-manager";
-    managerBtn.textContent = "Install Game Packs";
+    managerBtn.textContent = hasDisabledOnly ? "Open Pack Manager" : "Install Game Packs";
     browseBtn.className = "btn btn-secondary btn-browse";
     browseBtn.textContent = "Browse Game Packs";
-    toyBtn.className = "btn btn-secondary btn-toy";
-    toyBtn.textContent = "Test on Toy Table";
     return;
   }
   actionsWrap.className = "actions actions-ready";
@@ -89,13 +81,11 @@ function renderActionHierarchy(hasUserPacks: boolean): void {
   managerBtn.textContent = "Manage / Add Packs";
   browseBtn.className = "btn btn-secondary btn-browse";
   browseBtn.textContent = "Web Pack Hub";
-  toyBtn.className = "btn btn-quiet btn-toy";
-  toyBtn.textContent = "Test on Toy Table";
 }
 
 function isSelectable(key: string | null, enabledPacks: readonly MatchablePack[]): key is string {
   if (!key || key === "off") return false;
-  return key === BUILTIN_TOY_PACK_KEY || enabledPacks.some((p) => p.packKey === key);
+  return enabledPacks.some((p) => p.packKey === key);
 }
 
 async function loadState(): Promise<void> {
@@ -126,7 +116,6 @@ async function loadState(): Promise<void> {
   }
   if (seq !== loadSeq) return;
 
-  loadedPacks = packs;
   currentTabId = tabId;
   currentTabStatus = tabStatus;
   const rawPrefs = stored[STORAGE_KEYS.channelPrefs];
@@ -134,8 +123,9 @@ async function loadState(): Promise<void> {
     typeof rawPrefs === "object" && rawPrefs !== null && !Array.isArray(rawPrefs) ? (rawPrefs as ChannelPackPrefs) : {};
 
   const enabledPacks = packs.filter((p) => p.enabled);
-  const hasUserPacks = packs.length > 0;
-  renderActionHierarchy(hasUserPacks);
+  const hasEnabledPacks = enabledPacks.length > 0;
+  const hasDisabledOnly = packs.length > 0 && !hasEnabledPacks;
+  renderActionHierarchy(hasEnabledPacks, hasDisabledOnly);
 
   const rawGlobal = stored[STORAGE_KEYS.activePackKey];
   const globalActivePackKey = typeof rawGlobal === "string" && rawGlobal.length > 0 ? rawGlobal : null;
@@ -143,13 +133,17 @@ async function loadState(): Promise<void> {
   const cardSizePct = clampCardSizePct(stored[STORAGE_KEYS.cardSizePct]);
   syncSliderUi(cardSizePct);
 
-  // Always show the game pack picker whenever at least one pack is installed OR on a YouTube/Twitch tab.
-  if (!hasUserPacks && !tabStatus) {
+  if (!hasEnabledPacks) {
     pickerSection.hidden = true;
-    statusPill.className = "pill pill-info";
-    statusPill.textContent = "Get Started";
-    statusLine.textContent = "Install a game pack to hover cards on YouTube and Twitch.";
-    detailLine.textContent = "One-click install inside Pack Manager, or test offline on the Toy Table.";
+    statusBox.hidden = false;
+    statusPill.className = hasDisabledOnly ? "pill pill-idle" : "pill pill-info";
+    statusPill.textContent = hasDisabledOnly ? "Packs Off" : "Get Started";
+    statusLine.textContent = hasDisabledOnly
+      ? "All installed packs are currently disabled."
+      : "Install a game pack to hover cards on YouTube and Twitch.";
+    detailLine.textContent = hasDisabledOnly
+      ? "Re-enable a pack in Pack Manager to resume card hovers."
+      : "All 6 reference packs include full card art with 1-click install.";
     return;
   }
 
@@ -160,86 +154,43 @@ async function loadState(): Promise<void> {
     const tag = tabStatus?.matchingPackKeys.includes(p.packKey) ? " *" : "";
     addOption(packSelect, p.packKey, `${p.displayName}${tag}`);
   }
-  addOption(packSelect, BUILTIN_TOY_PACK_KEY, "Toy Card Game (Built-in Demo)");
 
   const rawEffective = tabStatus ? tabStatus.activePackKey : globalActivePackKey;
   const effectiveKey = isSelectable(rawEffective, enabledPacks) ? rawEffective : null;
-  selectedPackKey = effectiveKey;
   packSelect.value = effectiveKey ?? "off";
 
-  // Active pack card art toggle
-  const activePackRecord = effectiveKey ? loadedPacks.find((p) => p.packKey === effectiveKey) ?? null : null;
-  if (activePackRecord && activePackRecord.artOrigin) {
-    artWrap.hidden = false;
-    artCheck.disabled = false;
-    artCheck.checked = activePackRecord.artEnabled === true;
-    artLabel.textContent = `Show card art (${activePackRecord.artOrigin})`;
-  } else if (activePackRecord) {
-    artWrap.hidden = false;
-    artCheck.disabled = true;
-    artCheck.checked = false;
-    artLabel.textContent = "Names only (this pack has no art host)";
-  } else {
-    artWrap.hidden = true;
-  }
-
-  // Twitch auto-match toggle
-  twitchAutoWrap.hidden = !hasUserPacks;
+  twitchAutoWrap.hidden = false;
   twitchAutoCheck.checked = twitchAutoMatch;
 
-  // Header status summary
-  if (tabStatus) {
-    if (tabStatus.state === "active") {
-      statusPill.className = "pill pill-active";
-      statusPill.textContent = "Active";
-      statusLine.textContent = tabStatus.activePackName ?? "Active game pack";
-      detailLine.textContent =
-        tabStatus.reason === "twitch-category" && tabStatus.twitchCategory
-          ? `Twitch auto-match · ${tabStatus.twitchCategory}`
-          : tabStatus.site === "youtube"
-            ? "Active on YouTube · persists across videos"
-            : "Active on Twitch · hover any card";
-    } else if (tabStatus.state === "ambiguous") {
-      statusPill.className = "pill pill-warn";
-      statusPill.textContent = "Pick pack";
-      statusLine.textContent = `${tabStatus.matchingPackKeys.length} packs match this Twitch game.`;
-      detailLine.textContent = "Choose the active pack below.";
-    } else {
-      const isPaused = globalActivePackKey === "off" || tabStatus.reason === "forced-off";
-      statusPill.className = "pill pill-idle";
-      statusPill.textContent = isPaused ? "Paused" : "Idle";
-      if (!hasUserPacks) {
-        statusLine.textContent = "No game packs installed yet.";
-        detailLine.textContent = "Click Install Game Packs below for 1-click setup.";
-      } else if (isPaused) {
-        statusLine.textContent = "Card hovering is paused.";
-        detailLine.textContent = "Pick a game pack below (or press Alt+Shift+T on a video).";
-      } else {
-        statusLine.textContent =
-          tabStatus.site === "twitch" ? "No matching pack for this stream." : "Pick a game pack to hover cards.";
-        detailLine.textContent =
-          tabStatus.site === "twitch" && tabStatus.twitchCategory
-            ? `Twitch category: ${tabStatus.twitchCategory}`
-            : "Choose a pack below or press Alt+Shift+T on the video.";
-      }
-    }
+  // Avoid duplicating the dropdown selection: only surface statusBox when context adds new info
+  // (Twitch auto-match active or Twitch category collision).
+  if (tabStatus?.state === "ambiguous") {
+    statusPill.className = "pill pill-warn";
+    statusPill.textContent = "Pick pack";
+    statusBox.hidden = false;
+    statusLine.textContent = `${tabStatus.matchingPackKeys.length} packs match this Twitch game.`;
+    detailLine.textContent = tabStatus.twitchCategory
+      ? `Category: ${tabStatus.twitchCategory}. Choose one below.`
+      : "Choose the active pack below.";
+    return;
+  }
+
+  if (tabStatus?.state === "active" && tabStatus.reason === "twitch-category" && tabStatus.twitchCategory) {
+    statusPill.className = "pill pill-active";
+    statusPill.textContent = "Auto";
+    statusBox.hidden = false;
+    statusLine.textContent = `Auto-matched: ${tabStatus.twitchCategory}`;
+    detailLine.textContent = "Switch below to override for this stream.";
+    return;
+  }
+
+  statusBox.hidden = true;
+  if (effectiveKey) {
+    statusPill.className = "pill pill-active";
+    statusPill.textContent = "Active";
   } else {
-    if (effectiveKey) {
-      const name =
-        effectiveKey === BUILTIN_TOY_PACK_KEY
-          ? "Toy Card Game (Built-in Demo)"
-          : loadedPacks.find((p) => p.packKey === effectiveKey)?.displayName ?? "Selected pack";
-      statusPill.className = "pill pill-active";
-      statusPill.textContent = "Ready";
-      statusLine.textContent = `${name} is active`;
-      detailLine.textContent = "Open any YouTube or Twitch video and hover a card.";
-    } else {
-      const isPaused = globalActivePackKey === "off";
-      statusPill.className = "pill pill-idle";
-      statusPill.textContent = isPaused ? "Paused" : "Standby";
-      statusLine.textContent = isPaused ? "Card hovering is paused" : "Pick your active game pack";
-      detailLine.textContent = `${enabledPacks.length} pack(s) ready · works across YouTube & Twitch tabs.`;
-    }
+    statusPill.className = "pill pill-idle";
+    statusPill.textContent = globalActivePackKey === "off" ? "Paused" : "Off";
   }
 }
 
@@ -276,14 +227,6 @@ sizeRange.addEventListener("input", () => {
   void chrome.storage.local.set({ [STORAGE_KEYS.cardSizePct]: next });
 });
 
-artCheck.addEventListener("change", () => {
-  if (!selectedPackKey) return;
-  void chrome.runtime
-    .sendMessage({ type: "set-pack-art-enabled", packKey: selectedPackKey, artEnabled: artCheck.checked })
-    .then(() => loadState())
-    .catch(() => loadState());
-});
-
 twitchAutoCheck.addEventListener("change", () => {
   void chrome.storage.local.set({ [STORAGE_KEYS.twitchAutoMatch]: twitchAutoCheck.checked }).then(() => loadState());
 });
@@ -295,11 +238,6 @@ managerBtn.addEventListener("click", () => {
 
 browseBtn.addEventListener("click", () => {
   void chrome.tabs.create({ url: COMMUNITY_PACKS_URL, active: true });
-  window.close();
-});
-
-toyBtn.addEventListener("click", () => {
-  void chrome.runtime.sendMessage({ type: "open-toy-table" });
   window.close();
 });
 

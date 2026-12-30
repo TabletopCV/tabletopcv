@@ -9,13 +9,13 @@
 //     sticky global active pack if set.
 //   - YouTube: NEVER auto-activates from video titles.
 //   - Mounts a collapsible right-edge Shadow-DOM player drawer (`Alt+Shift+T`) inside the active
-//     video player for 1-click pack switching, card art toggle, hover card size, and recent cards.
+//     video player for 1-click pack switching, hover card size, and recent cards.
 
 import { type HostContent, startPushHostContent } from "@cardvision/host-content";
 import type { ExecutionProvider } from "@tabletopcv/providers";
 
 import { makeProductConfig } from "./config.js";
-import { BUILTIN_TOY_PACK_KEY, CARD_SIZE_DEFAULT, clampCardSizePct, STORAGE_KEYS } from "./constants.js";
+import { CARD_SIZE_DEFAULT, clampCardSizePct, STORAGE_KEYS } from "./constants.js";
 import type { TabWatchStatus } from "./messages.js";
 import { createPlayerDrawer, findPlayerContainer, type RecentCardEntry, recordRecentCard } from "./player-drawer.js";
 import { excludeQuery, planRecovery, RECOVERY_FAILURE_LIMIT } from "./recovery.js";
@@ -120,7 +120,6 @@ if (site !== null) {
 
   const packNameFor = (key: string | null): string | null => {
     if (!key) return null;
-    if (key === BUILTIN_TOY_PACK_KEY) return "Toy Card Game (Built-in Demo)";
     return packs.find((p) => p.packKey === key)?.displayName ?? null;
   };
 
@@ -160,18 +159,6 @@ if (site !== null) {
       }
       void chrome.storage.local.set(updates);
       evaluate();
-    },
-    onSetPackArtEnabled(packKey, artEnabled) {
-      void chrome.runtime
-        .sendMessage({ type: "set-pack-art-enabled", packKey, artEnabled })
-        .then((res: unknown) => {
-          if (typeof res !== "object" || res === null || (res as { ok?: unknown }).ok !== true) {
-            void refreshAll();
-          }
-        })
-        .catch(() => {
-          void refreshAll();
-        });
     },
     onSetCardSizePct(pct) {
       const clamped = clampCardSizePct(pct);

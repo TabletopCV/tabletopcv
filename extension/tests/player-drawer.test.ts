@@ -10,47 +10,22 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { PackManifestV1 } from "@tabletopcv/pack";
 import { describe, expect, it } from "vitest";
 
-import { applyPackArtToggle, bumpPackRevision, createMutationQueue, type StorageLike } from "../src/background.js";
-import { CARD_SIZE_DEFAULT, CARD_SIZE_MAX, CARD_SIZE_MIN, clampCardSizePct, FEATURED_REFERENCE_PACKS, STORAGE_KEYS } from "../src/constants.js";
+import { bumpPackRevision, clearStaleBuiltinToySelection, createMutationQueue, type StorageLike } from "../src/background.js";
+import {
+  BUILTIN_TOY_PACK_KEY,
+  CARD_SIZE_DEFAULT,
+  CARD_SIZE_MAX,
+  CARD_SIZE_MIN,
+  clampCardSizePct,
+  FEATURED_REFERENCE_PACKS,
+  STORAGE_KEYS,
+} from "../src/constants.js";
 import { matchFeaturedInstalledPack, shouldActivateAfterInstall } from "../src/pack-verify.js";
 import { recordRecentCard } from "../src/player-drawer.js";
 
 const extRoot = fileURLToPath(new URL("..", import.meta.url));
-
-function makeManifestWithArt(urlTemplate: string | null): PackManifestV1 {
-  return {
-    schemaVersion: 1,
-    packId: "demo",
-    displayName: "Demo Pack",
-    shortName: "Demo",
-    version: "1.0.0",
-    cardFormat: "standard",
-    languages: ["en"],
-    catalog: { url: "https://example.com/catalog.json", sha256: "a".repeat(64), bytes: 100, cardCount: 1 },
-    banks: [
-      {
-        modelProfile: "universal-v0.24",
-        recognizerId: "univ-occ-v4b-soup50-dinov2-s",
-        dim: 256,
-        url: "https://example.com/bank.bin",
-        sha256: "b".repeat(64),
-        bytes: 100,
-        acceptTau: 0.56,
-        acceptDelta: 0.05,
-        rotationRetry: true,
-      },
-    ],
-    art: urlTemplate
-      ? { mode: "template", urlTemplate, attribution: "Art via Example" }
-      : { mode: "namesOnly" },
-    streamMatchers: { twitchCategories: [], youtubeTitlePatterns: [] },
-    homepage: null,
-    license: "Apache-2.0",
-  };
-}
 
 describe("player-drawer & UX helpers", () => {
   it("deduplicates and caps ephemeral recent hovered cards newest-first", () => {
@@ -91,7 +66,7 @@ describe("player-drawer & UX helpers", () => {
     expect(matchFeaturedInstalledPack([spoofedLocal, official], refUrl)).toBe(official);
   });
 
-  it("serializes concurrent packRevision bumps and derives art origin strictly from stored manifest", async () => {
+  it("serializes concurrent packRevision bumps and clears stale legacy builtin:toy-game selections", async () => {
     const mem: Record<string, unknown> = { [STORAGE_KEYS.packRevision]: 5, [STORAGE_KEYS.activePackKey]: "url:p1" };
     const writtenRevs: number[] = [];
     const storage: StorageLike = {
@@ -120,39 +95,21 @@ describe("player-drawer & UX helpers", () => {
     expect(writtenRevs).toEqual([6, 7, 8]);
     expect(mem[STORAGE_KEYS.activePackKey]).toBeNull();
 
-    // Authoritative art-origin derivation from manifest in extension-origin DB:
-    const saved: Array<{ key: string; enabled: boolean; origin: string | null }> = [];
-    const fakeDb = {
-      async getPack(packKey: string) {
-        if (packKey === "url:art") return { manifest: makeManifestWithArt("https://cdn.example.com/cards/{cardId}.png") };
-        if (packKey === "url:names") return { manifest: makeManifestWithArt(null) };
-        return null;
-      },
-      async setPackArtEnabled(key: string, enabled: boolean, origin: string | null) {
-        saved.push({ key, enabled, origin });
-      },
-    };
-
-    const onRes = await applyPackArtToggle(fakeDb, storage, "url:art", true);
-    expect(onRes).toEqual({ ok: true, artEnabled: true, approvedArtOrigin: "https://cdn.example.com" });
-
-    const namesRes = await applyPackArtToggle(fakeDb, storage, "url:names", true);
-    expect(namesRes).toEqual({ ok: true, artEnabled: false, approvedArtOrigin: null });
-
-    const missingRes = await applyPackArtToggle(fakeDb, storage, "url:missing", true);
-    expect(missingRes).toEqual({ ok: false, artEnabled: false, approvedArtOrigin: null });
-
-    expect(saved).toEqual([
-      { key: "url:art", enabled: true, origin: "https://cdn.example.com" },
-      { key: "url:names", enabled: false, origin: null },
-    ]);
+    // Upgrading users with stale builtin:toy-game selection are cleanly migrated to unset.
+    mem[STORAGE_KEYS.activePackKey] = BUILTIN_TOY_PACK_KEY;
+    mem[STORAGE_KEYS.channelPrefs] = { "yt:@legacy": BUILTIN_TOY_PACK_KEY, "yt:@keep": "url:p2" };
+    expect(await clearStaleBuiltinToySelection(storage)).toBe(true);
+    expect(mem[STORAGE_KEYS.activePackKey]).toBeNull();
+    expect(mem[STORAGE_KEYS.channelPrefs]).toEqual({ "yt:@keep": "url:p2" });
+    expect(await clearStaleBuiltinToySelection(storage)).toBe(false);
   });
 
-  it("lists all 6 featured reference packs with valid HTTPS manifest URLs", () => {
+  it("lists all 6 featured reference packs with valid HTTPS manifest URLs and full card art", () => {
     expect(FEATURED_REFERENCE_PACKS).toHaveLength(6);
     for (const ref of FEATURED_REFERENCE_PACKS) {
       expect(ref.manifestUrl.startsWith("https://")).toBe(true);
       expect(ref.manifestUrl.endsWith("-pack.json")).toBe(true);
+      expect(ref.hasArt).toBe(true);
     }
   });
 
@@ -162,13 +119,20 @@ describe("player-drawer & UX helpers", () => {
     expect(managerHtml).toContain('closedby="any"');
     expect(managerHtml).not.toContain('role="dialog"');
     expect(managerHtml).not.toContain("aria-modal");
+    expect(managerHtml).not.toContain("consent-art-optin");
+    expect(managerHtml).not.toContain("Test on Toy Table");
     expect((managerHtml.match(/<h1[\s>]/g) ?? []).length).toBe(1);
+
+    const managerTs = readFileSync(join(extRoot, "src", "manager.ts"), "utf-8");
+    expect(managerTs).toContain("canBypassUpdateConsent(");
 
     const contentTs = readFileSync(join(extRoot, "src", "content.ts"), "utf-8");
     expect(contentTs).toContain("createPlayerDrawer(");
     expect(contentTs).toContain("planManualPackSelection(");
 
     const drawerTs = readFileSync(join(extRoot, "src", "player-drawer.ts"), "utf-8");
+    expect(drawerTs).not.toContain("Toy Card Game");
+    expect(drawerTs).not.toContain("Show card art");
     const greenCheck = /#[0-9a-f]{6}\b/gi;
     for (const m of drawerTs.matchAll(greenCheck)) {
       const hex = m[0].slice(1);

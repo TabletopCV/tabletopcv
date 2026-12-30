@@ -103,13 +103,36 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
 
     const ytTabOverride = resolveStreamActivation({
       site: "youtube",
-      packs: [PACK_A],
+      packs: [PACK_A, PACK_B],
       twitchCategory: null,
       channelKey: "yt:@cardcreator",
-      tabOverride: BUILTIN_TOY_PACK_KEY,
+      tabOverride: "url:bbb",
       channelPrefs: { "yt:@cardcreator": "url:aaa" },
     });
-    expect(ytTabOverride).toEqual({ kind: "active", packKey: BUILTIN_TOY_PACK_KEY, reason: "tab-override" });
+    expect(ytTabOverride).toEqual({ kind: "active", packKey: "url:bbb", reason: "tab-override" });
+
+    // Stale BUILTIN_TOY_PACK_KEY from earlier versions must never activate on YouTube or Twitch.
+    expect(
+      resolveStreamActivation({
+        site: "youtube",
+        packs: [PACK_A],
+        twitchCategory: null,
+        channelKey: "yt:@cardcreator",
+        tabOverride: null,
+        channelPrefs: {},
+        globalActivePackKey: BUILTIN_TOY_PACK_KEY,
+      }),
+    ).toEqual({ kind: "idle", reason: "youtube-manual-only" });
+    expect(
+      resolveStreamActivation({
+        site: "youtube",
+        packs: [PACK_A],
+        twitchCategory: null,
+        channelKey: "yt:@cardcreator",
+        tabOverride: BUILTIN_TOY_PACK_KEY,
+        channelPrefs: { "yt:@cardcreator": BUILTIN_TOY_PACK_KEY },
+      }),
+    ).toEqual({ kind: "idle", reason: "youtube-manual-only" });
 
     const ytForcedOff = resolveStreamActivation({
       site: "youtube",

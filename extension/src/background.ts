@@ -6,15 +6,13 @@
 //     manager.html?install=... for explicit Consent Card review; NEVER installs silently).
 //   - Serve installed pack metadata (MatchablePack[]) from extension-origin IndexedDB to content
 //     scripts on youtube.com / twitch.tv.
-//   - Update per-pack opt-in card art preference authoritatively inside extension origin (deriving
-//     approvedArtOrigin exclusively from stored manifest, never trusting page/content-script input).
 //   - Serialize packRevision/storage mutations so concurrent updates never drop a revision bump.
-//   - Sweep orphaned staged IndexedDB blobs on install/startup and prune channel/global prefs on removal.
+//   - Sweep orphaned staged IndexedDB blobs and clear stale built-in toy selections on install.
 
 import { packArtOrigin } from "@tabletopcv/pack";
 
-import { EXTERNAL_CONNECTABLE_ORIGIN, STORAGE_KEYS } from "./constants.js";
-import { type InstalledPackRecord, openPackDb } from "./db.js";
+import { BUILTIN_TOY_PACK_KEY, EXTERNAL_CONNECTABLE_ORIGIN, STORAGE_KEYS } from "./constants.js";
+import { openPackDb } from "./db.js";
 import { type InternalMessage, parseExternalSiteMessage } from "./messages.js";
 import { canonicalizePackUrl } from "./pack-verify.js";
 import { type ChannelPackPrefs, type MatchablePack, pruneRemovedPackFromPrefs } from "./stream-match.js";
@@ -35,11 +33,6 @@ export function createMutationQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
 export interface StorageLike {
   get(keys: string[]): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
-}
-
-export interface ArtToggleDbLike {
-  getPack(packKey: string): Promise<Pick<InstalledPackRecord, "manifest"> | null>;
-  setPackArtEnabled(packKey: string, artEnabled: boolean, approvedArtOrigin: string | null): Promise<unknown>;
 }
 
 const enqueueStorageMutation = createMutationQueue();
@@ -108,21 +101,24 @@ export async function bumpPackRevision(storage: StorageLike, removedPackKey?: st
   return nextRev;
 }
 
-/** Derive approved art origin exclusively from the stored manifest in extension-origin IDB. */
-export async function applyPackArtToggle(
-  db: ArtToggleDbLike,
-  storage: StorageLike,
-  packKey: string,
-  artEnabled: boolean,
-): Promise<{ ok: boolean; artEnabled: boolean; approvedArtOrigin: string | null }> {
-  const existing = await db.getPack(packKey);
-  if (!existing) return { ok: false, artEnabled: false, approvedArtOrigin: null };
-  const declaredArtOrigin = packArtOrigin(existing.manifest);
-  const nextEnabled = artEnabled && declaredArtOrigin !== null;
-  const approvedOrigin = nextEnabled ? declaredArtOrigin : null;
-  await db.setPackArtEnabled(packKey, nextEnabled, approvedOrigin);
-  await bumpPackRevision(storage);
-  return { ok: true, artEnabled: nextEnabled, approvedArtOrigin: approvedOrigin };
+/** Clear any legacy `builtin:toy-game` selection left in storage from earlier versions. */
+export async function clearStaleBuiltinToySelection(storage: StorageLike): Promise<boolean> {
+  const stored = await storage.get([STORAGE_KEYS.activePackKey, STORAGE_KEYS.channelPrefs]);
+  const updates: Record<string, unknown> = {};
+  if (stored[STORAGE_KEYS.activePackKey] === BUILTIN_TOY_PACK_KEY) {
+    updates[STORAGE_KEYS.activePackKey] = null;
+  }
+  const rawPrefs = stored[STORAGE_KEYS.channelPrefs];
+  if (typeof rawPrefs === "object" && rawPrefs !== null && !Array.isArray(rawPrefs)) {
+    const prefs = rawPrefs as ChannelPackPrefs;
+    const pruned = pruneRemovedPackFromPrefs(prefs, BUILTIN_TOY_PACK_KEY);
+    if (Object.keys(pruned).length !== Object.keys(prefs).length) {
+      updates[STORAGE_KEYS.channelPrefs] = pruned;
+    }
+  }
+  if (Object.keys(updates).length === 0) return false;
+  await storage.set(updates);
+  return true;
 }
 
 async function listMatchablePacks(): Promise<MatchablePack[]> {
@@ -148,18 +144,6 @@ async function listMatchablePacks(): Promise<MatchablePack[]> {
   }
 }
 
-function handleSetPackArtEnabled(packKey: string, artEnabled: boolean): Promise<{ ok: boolean; artEnabled: boolean }> {
-  return enqueueStorageMutation(async () => {
-    const db = await openPackDb();
-    try {
-      const res = await applyPackArtToggle(db, chrome.storage.local, packKey, artEnabled);
-      return { ok: res.ok, artEnabled: res.artEnabled };
-    } finally {
-      db.close();
-    }
-  });
-}
-
 function handlePacksChanged(removedPackKey?: string): Promise<void> {
   return enqueueStorageMutation(async () => {
     await bumpPackRevision(chrome.storage.local, removedPackKey);
@@ -168,6 +152,7 @@ function handlePacksChanged(removedPackKey?: string): Promise<void> {
 
 if (typeof chrome !== "undefined" && chrome.runtime) {
   chrome.runtime.onInstalled.addListener(() => {
+    void enqueueStorageMutation(() => clearStaleBuiltinToySelection(chrome.storage.local)).catch(() => undefined);
     void openPackDb()
       .then(async (db) => {
         try {
@@ -221,16 +206,6 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
         void listMatchablePacks()
           .then((packs) => sendResponse({ ok: true, packs }))
           .catch((err) => sendResponse({ ok: false, error: String(err), packs: [] }));
-        return true;
-      }
-      case "set-pack-art-enabled": {
-        if (typeof msg.packKey !== "string" || typeof msg.artEnabled !== "boolean") {
-          sendResponse({ ok: false, error: "invalid-args" });
-          return false;
-        }
-        void handleSetPackArtEnabled(msg.packKey, msg.artEnabled)
-          .then((res) => sendResponse(res))
-          .catch((err) => sendResponse({ ok: false, error: String(err) }));
         return true;
       }
       case "packs-changed": {

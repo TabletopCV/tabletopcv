@@ -64,7 +64,8 @@ describe("security hygiene: H5 XSS, H9 origin-locked opt-in art, popup focus wal
     expect(popupHtml).toContain('id="browse-btn"');
     expect(popupHtml).toContain("Browse Game Packs");
     expect(popupHtml).toContain('id="manager-btn"');
-    expect(popupHtml).toContain('id="toy-btn"');
+    expect(popupHtml).not.toContain('id="toy-btn"');
+    expect(popupHtml).not.toContain('id="art-check"');
 
     expect(managerHtml).toContain('id="browse-packs-btn"');
     expect(managerHtml).toContain("Browse Community Packs");

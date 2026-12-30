@@ -20,29 +20,20 @@ async function ensureWasm() {
   wasmReady = true;
 }
 
-/** Holo Violet + Rose TabletopCV card-reticle mark (pure vector shapes, no fonts needed). */
+/** Clean fanned-cards + bold reticle TabletopCV mark in Palette #1 (obsidian, violet, warm white). */
 export function iconSvgMarkup() {
   return [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">',
-    "  <defs>",
-    '    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">',
-    '      <stop offset="0%" stop-color="#171521"/>',
-    '      <stop offset="100%" stop-color="#0e0d14"/>',
-    "    </linearGradient>",
-    '    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1">',
-    '      <stop offset="0%" stop-color="#c4b5fd"/>',
-    '      <stop offset="55%" stop-color="#7c3aed"/>',
-    '      <stop offset="100%" stop-color="#ff6b9d"/>',
-    "    </linearGradient>",
-    "  </defs>",
-    '  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#bg)" stroke="#5b21b6" stroke-width="4"/>',
-    '  <rect x="33" y="20" width="62" height="88" rx="9" fill="#1e1b2e" stroke="url(#card)" stroke-width="6"/>',
-    '  <rect x="43" y="31" width="42" height="30" rx="4" fill="#2c2547" stroke="#c4b5fd" stroke-width="2.5"/>',
-    '  <circle cx="64" cy="46" r="9" fill="none" stroke="#ff6b9d" stroke-width="3.5"/>',
-    '  <circle cx="64" cy="46" r="3" fill="#c4b5fd"/>',
-    '  <path d="M22 36 V22 H36 M92 22 H106 V36 M22 92 V106 H36 M92 106 H106 V92" fill="none" stroke="#c4b5fd" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>',
-    '  <rect x="44" y="72" width="40" height="6" rx="3" fill="#c4b5fd" opacity="0.85"/>',
-    '  <rect x="44" y="84" width="28" height="6" rx="3" fill="#ff6b9d" opacity="0.9"/>',
+    '  <rect width="128" height="128" rx="28" fill="#0e0d14"/>',
+    '  <g transform="translate(50 64) rotate(-14)">',
+    '    <rect x="-28" y="-42" width="56" height="84" rx="10" fill="#8b5cf6"/>',
+    "  </g>",
+    '  <g transform="translate(72 67) rotate(11)">',
+    '    <rect x="-32" y="-46" width="64" height="92" rx="13" fill="#0e0d14"/>',
+    '    <rect x="-28" y="-42" width="56" height="84" rx="10" fill="#f7f4fa"/>',
+    '    <path d="M-17 -13 V-24 H-6 M6 -24 H17 V-13 M-17 13 V24 H-6 M6 24 H17 V13" fill="none" stroke="#14121b" stroke-width="6.5" stroke-linecap="square" stroke-linejoin="miter"/>',
+    '    <rect x="-8" y="-8" width="16" height="16" rx="1.5" fill="#7c3aed"/>',
+    "  </g>",
     "</svg>",
   ].join("\n");
 }

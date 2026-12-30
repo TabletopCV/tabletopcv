@@ -13,9 +13,8 @@
     <header class="topbar">
       <div>
         <h1>TabletopCV Pack Manager</h1>
-        <p class="subtitle">Local ONNX card recognition · opt-in card art from approved pack hosts · zero artwork bundled</p>
+        <p class="subtitle">Local ONNX card recognition · full card art from pack hosts · zero artwork bundled</p>
       </div>
-      <button id="open-toy-btn" type="button" class="btn btn-secondary">Test on Toy Table</button>
     </header>
 
     <div id="status-banner" class="banner" role="status" aria-live="polite" hidden></div>
@@ -35,7 +34,7 @@
       <div class="section-header-row">
         <div>
           <h2>Reference Packs</h2>
-          <p class="help">Install in one click with a centered Consent Card right here. No tab switching required.</p>
+          <p class="help">All 6 packs include full card art. Click Install Pack to review and add in one step.</p>
         </div>
         <div class="section-header-actions">
           <button id="browse-packs-btn" type="button" class="btn btn-secondary">Browse Community Packs</button>
@@ -62,7 +61,7 @@
 
         <div class="add-box">
           <h3>Load Local Folder</h3>
-          <p class="help">Choose an unzipped Pack v1 folder (from Browser Studio or CLI) containing <code>tabletopcv-pack.json</code>, <code>catalog.json</code>, and <code>bank.bin</code>. Runs 100% offline.</p>
+          <p class="help">Choose an unzipped Pack v1 folder (from Browser Studio or CLI) containing <code>tabletopcv-pack.json</code>, <code>catalog.json</code>, and <code>bank.bin</code>.</p>
           <label class="file-btn">
             <span>Choose Local Pack Folder</span>
             <input id="local-folder-input" type="file" webkitdirectory multiple />
@@ -70,6 +69,11 @@
         </div>
       </div>
     </section>
+
+    <footer class="manager-footer">
+      <span>Local ONNX inference · zero telemetry</span>
+      <button id="open-toy-btn" type="button" class="link-btn">Offline self-test</button>
+    </footer>
   </div>
 
   <!-- Native modal dialog. -->

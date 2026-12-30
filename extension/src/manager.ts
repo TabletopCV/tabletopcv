@@ -12,7 +12,6 @@
 import { PACK_LIMITS, packArtOrigin, type PackBankEntry, type PackIssue, type PackManifestV1, selectPackBank, validatePackManifest } from "@tabletopcv/pack";
 
 import {
-  BUILTIN_TOY_PACK_KEY,
   COMMUNITY_PACKS_URL,
   FEATURED_REFERENCE_PACKS,
   MODE_A_PARSE_CEILINGS,
@@ -23,6 +22,7 @@ import {
 import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry } from "./db.js";
 import {
   buildConsentSummary,
+  canBypassUpdateConsent,
   type ConsentDiff,
   type ConsentSummary,
   diffPreflightConsent,
@@ -32,7 +32,6 @@ import {
   getLocalAssetBlob,
   matchFeaturedInstalledPack,
   preflightRemotePack,
-  resolveInitialArtConsent,
   resolveInstallApprovedOrigins,
   resolveLocalPackFiles,
   safeHomepageHref,
@@ -83,9 +82,8 @@ interface PendingConsent {
   readonly summary: ConsentSummary;
   readonly diff: ConsentDiff | null;
   readonly isUpdate: boolean;
-  readonly initialArtEnabled: boolean;
   readonly initialActivate: boolean;
-  readonly onConfirm: (artEnabled: boolean, activateAfter: boolean) => Promise<void>;
+  readonly onConfirm: (activateAfter: boolean) => Promise<void>;
 }
 
 const urlInput = byId<HTMLInputElement>("pack-url-input");
@@ -183,8 +181,8 @@ function showConsent(pending: PendingConsent): void {
   addRow(
     "Card Art Host",
     s.artMode === "template" && s.artOrigin
-      ? `${s.artOrigin}${s.artAttribution ? ` (${s.artAttribution})` : ""}`
-      : "None (names only)",
+      ? `${s.artOrigin}${s.artAttribution ? ` (${s.artAttribution})` : ""} · fetched directly with no referrer`
+      : "None",
   );
   addRow("Download Origins", formatConsentOrigins(s.origins));
   addRow(
@@ -192,20 +190,6 @@ function showConsent(pending: PendingConsent): void {
     s.twitchCategories.length > 0 ? s.twitchCategories.join(", ") : "None (uses active game pack)",
   );
   consentBody.appendChild(metaList);
-
-  if (s.artMode === "template" && s.artOrigin) {
-    const label = makeEl("label", { className: "consent-art-optin" });
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.id = "consent-art-checkbox";
-    checkbox.checked = pending.initialArtEnabled;
-    label.appendChild(checkbox);
-    const textSpan = makeEl("span", {
-      text: `Show card artwork from ${s.artOrigin} when hovering cards (fetched directly with no referrer or video URL sent; toggle off anytime).`,
-    });
-    label.appendChild(textSpan);
-    consentBody.appendChild(label);
-  }
 
   const activateLabel = makeEl("label", { className: "consent-activate-opt" });
   const activateBox = document.createElement("input");
@@ -403,7 +387,6 @@ async function startRemoteInspect(
 
     const finalizeRemoteAssets = async (
       finalApprovedOrigins: readonly string[],
-      artEnabled: boolean,
       activateAfter: boolean,
       assets: { catalogBytes: Uint8Array; bankBytes: Uint8Array; spatialBytes: Uint8Array | null },
     ): Promise<void> => {
@@ -424,7 +407,7 @@ async function startRemoteInspect(
         }
 
         const parsedArtOrigin = packArtOrigin(parsed.manifest);
-        const allowArt = artEnabled && parsedArtOrigin !== null;
+        const allowArt = parsedArtOrigin !== null;
         const dbCommit = await openPackDb();
         let rec: InstalledPackRecord;
         try {
@@ -474,7 +457,6 @@ async function startRemoteInspect(
 
     const executeRemoteInstall = async (
       approvedOrigins: readonly string[],
-      artEnabled: boolean,
       activateAfter: boolean,
     ): Promise<void> => {
       setBusy(true);
@@ -505,16 +487,15 @@ async function startRemoteInspect(
             summary: updatedSummary,
             diff: redirectCheck.diff,
             isUpdate: existing !== null,
-            initialArtEnabled: artEnabled,
             initialActivate: activateAfter,
-            onConfirm: async (confirmedArtEnabled, confirmedActivate) => {
-              await finalizeRemoteAssets(redirectCheck.mergedOrigins, confirmedArtEnabled, confirmedActivate, dl.assets);
+            onConfirm: async (confirmedActivate) => {
+              await finalizeRemoteAssets(redirectCheck.mergedOrigins, confirmedActivate, dl.assets);
             },
           });
           return;
         }
 
-        await finalizeRemoteAssets(redirectCheck.mergedOrigins, artEnabled, activateAfter, dl.assets);
+        await finalizeRemoteAssets(redirectCheck.mergedOrigins, activateAfter, dl.assets);
       } catch (err) {
         hideConsent();
         setStatus("error", `Download failed (existing pack unchanged): ${String(err)}`);
@@ -523,20 +504,22 @@ async function startRemoteInspect(
       }
     };
 
-    if (existingForUpdate && diff && !diff.changed) {
+    if (
+      existingForUpdate &&
+      diff &&
+      canBypassUpdateConsent({
+        diffChanged: diff.changed,
+        nextArtOrigin: pre.consent.artOrigin,
+        existingArtEnabled: existingForUpdate.artEnabled,
+        existingApprovedArtOrigin: existingForUpdate.approvedArtOrigin,
+      })
+    ) {
       const carriedOrigins = resolveInstallApprovedOrigins({
         existingOrigins: existingForUpdate.consentedOrigins,
         preflightOrigins: pre.consent.origins,
         bypassConsent: true,
       });
-      const carriedArtEnabled = resolveInitialArtConsent({
-        artMode: pre.consent.artMode,
-        artOrigin: pre.consent.artOrigin,
-        existing: existingForUpdate,
-        prevDeclaredArtOrigin,
-        artOriginChanged: false,
-      });
-      await executeRemoteInstall(carriedOrigins, carriedArtEnabled, currentActivePackKey === existingForUpdate.packKey);
+      await executeRemoteInstall(carriedOrigins, currentActivePackKey === existingForUpdate.packKey);
       return;
     }
 
@@ -545,13 +528,6 @@ async function startRemoteInspect(
       preflightOrigins: pre.consent.origins,
       bypassConsent: false,
     });
-    const initialArtEnabled = resolveInitialArtConsent({
-      artMode: pre.consent.artMode,
-      artOrigin: pre.consent.artOrigin,
-      existing,
-      prevDeclaredArtOrigin,
-      artOriginChanged: diff?.artOriginChanged !== null && diff?.artOriginChanged !== undefined,
-    });
 
     clearStatus();
     setBusy(false);
@@ -559,10 +535,9 @@ async function startRemoteInspect(
       summary: pre.consent,
       diff,
       isUpdate: existing !== null,
-      initialArtEnabled,
       initialActivate: existing === null || currentActivePackKey === null || currentActivePackKey === existing.packKey,
-      onConfirm: async (confirmedArtEnabled, confirmedActivate) => {
-        await executeRemoteInstall(approvedOrigins, confirmedArtEnabled, confirmedActivate);
+      onConfirm: async (confirmedActivate) => {
+        await executeRemoteInstall(approvedOrigins, confirmedActivate);
       },
     });
   } finally {
@@ -674,14 +649,13 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
       summary,
       diff: null,
       isUpdate: false,
-      initialArtEnabled: summary.artMode === "template" && summary.artOrigin !== null,
       initialActivate: true,
-      onConfirm: async (confirmedArtEnabled, confirmedActivate) => {
+      onConfirm: async (confirmedActivate) => {
         setBusy(true);
         setModalProgress("Saving verified pack to local IndexedDB...");
         try {
           const parsedArtOrigin = packArtOrigin(parsed.manifest);
-          const allowArt = confirmedArtEnabled && parsedArtOrigin !== null;
+          const allowArt = parsedArtOrigin !== null;
           const db = await openPackDb();
           let rec: InstalledPackRecord;
           try {
@@ -820,16 +794,7 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   const details = makeEl("div", { className: "pack-details" });
   const declaredArtOrigin = packArtOrigin(pack.manifest);
   if (declaredArtOrigin) {
-    details.appendChild(
-      makeEl("p", {
-        text:
-          pack.artEnabled === true && pack.approvedArtOrigin === declaredArtOrigin
-            ? `Card art: On (${declaredArtOrigin})`
-            : `Card art: Off (names only · host ${declaredArtOrigin})`,
-      }),
-    );
-  } else {
-    details.appendChild(makeEl("p", { text: "Card art: Names only (no art host in pack)" }));
+    details.appendChild(makeEl("p", { text: `Card art host: ${declaredArtOrigin}` }));
   }
   const safeHome = safeHomepageHref(pack.homepage);
   if (safeHome) {
@@ -878,29 +843,6 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
       })();
     });
     actions.appendChild(activateBtn);
-  }
-
-  if (declaredArtOrigin) {
-    const artOn = pack.artEnabled === true && pack.approvedArtOrigin === declaredArtOrigin;
-    const artBtn = makeEl("button", {
-      className: "btn btn-sm btn-secondary",
-      text: artOn ? "Hide Card Art" : "Show Card Art",
-    });
-    artBtn.type = "button";
-    artBtn.addEventListener("click", () => {
-      void (async () => {
-        const nextOn = !artOn;
-        const db = await openPackDb();
-        try {
-          await db.setPackArtEnabled(pack.packKey, nextOn, nextOn ? declaredArtOrigin : null);
-        } finally {
-          db.close();
-        }
-        await notifyPacksChanged();
-        await renderAll();
-      })();
-    });
-    actions.appendChild(artBtn);
   }
 
   const toggleBtn = makeEl("button", {
@@ -1002,31 +944,6 @@ async function renderAll(): Promise<void> {
       packListEl.appendChild(renderPackCard(pack));
     }
   }
-
-  // Compact built-in offline demo card at the bottom of Installed Packs.
-  const toyActive = currentActivePackKey === BUILTIN_TOY_PACK_KEY;
-  const toyCard = makeEl("article", {
-    className: toyActive ? "pack-card pack-card-builtin pack-card-active" : "pack-card pack-card-builtin",
-  });
-  const toyTop = makeEl("div", { className: "pack-card-top" });
-  const toyTitleWrap = makeEl("div");
-  toyTitleWrap.appendChild(makeEl("h3", { className: "pack-name", text: "Toy Card Game (Built-in Demo)" }));
-  toyTitleWrap.appendChild(makeEl("p", { className: "pack-sub", text: "20 synthetic cards · Apache-2.0 · 100% offline" }));
-  toyTop.appendChild(toyTitleWrap);
-  const toyPills = makeEl("div", { className: "pack-pills" });
-  if (toyActive) toyPills.appendChild(makeEl("span", { className: "pill pill-cyan", text: "Active Game" }));
-  toyPills.appendChild(makeEl("span", { className: "pill pill-builtin", text: "Built-in" }));
-  toyTop.appendChild(toyPills);
-  toyCard.appendChild(toyTop);
-  const toyActions = makeEl("div", { className: "pack-actions" });
-  const openToy = makeEl("button", { className: "btn btn-sm btn-secondary", text: "Test on Toy Table" });
-  openToy.type = "button";
-  openToy.addEventListener("click", () => {
-    void chrome.runtime.sendMessage({ type: "open-toy-table" });
-  });
-  toyActions.appendChild(openToy);
-  toyCard.appendChild(toyActions);
-  packListEl.appendChild(toyCard);
 }
 
 // URL input usability: clear button + select existing text on focus so pasting replaces cleanly.
@@ -1072,11 +989,9 @@ toyBtn.addEventListener("click", () => {
 consentConfirmBtn.addEventListener("click", () => {
   const current = pendingConsent;
   if (!current || busy) return;
-  const artBox = document.getElementById("consent-art-checkbox") as HTMLInputElement | null;
-  const artEnabled = artBox ? artBox.checked : false;
   const actBox = document.getElementById("consent-activate-checkbox") as HTMLInputElement | null;
   const activateAfter = actBox ? actBox.checked : true;
-  void current.onConfirm(artEnabled, activateAfter);
+  void current.onConfirm(activateAfter);
 });
 
 const cancelConsentDialog = (): void => {

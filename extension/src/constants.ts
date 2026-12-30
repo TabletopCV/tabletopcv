@@ -73,16 +73,16 @@ export interface FeaturedReferencePack {
 }
 
 const HF_DEMO_PACKS_BASE =
-  "https://huggingface.co/ryangdev/tabletopcv-demo-v024/resolve/ad4074a9e688fd3d32770a1a86024e6589ad1360";
+  "https://huggingface.co/ryangdev/tabletopcv-demo-v024/resolve/6559a54e1a5aae57440b60dd542c310d7ff75661";
 
-/** Built-in directory of official reference packs (each still goes through the full HTTPS Consent Card). */
+/** Built-in directory of official reference packs (all include full card art; each opens the HTTPS Consent Card). */
 export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object.freeze([
   Object.freeze({
     packId: "riftbound",
     displayName: "Riftbound",
     cardCountLabel: "1,534 cards",
     indexLabel: "Vector + spatial",
-    artLabel: "Card art (RiftSight)",
+    artLabel: "RiftSight art",
     hasArt: true,
     manifestUrl: `${HF_DEMO_PACKS_BASE}/riftbound-pack.json`,
   }),
@@ -91,7 +91,7 @@ export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object
     displayName: "Magic: The Gathering",
     cardCountLabel: "54,091 cards",
     indexLabel: "Vector index",
-    artLabel: "Card art (Scryfall)",
+    artLabel: "Scryfall art",
     hasArt: true,
     manifestUrl: `${HF_DEMO_PACKS_BASE}/mtg-pack.json`,
   }),
@@ -100,7 +100,7 @@ export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object
     displayName: "Pokémon TCG",
     cardCountLabel: "19,800 cards",
     indexLabel: "Vector index",
-    artLabel: "Card art (TCGdex)",
+    artLabel: "TCGdex art",
     hasArt: true,
     manifestUrl: `${HF_DEMO_PACKS_BASE}/pokemon-pack.json`,
   }),
@@ -109,7 +109,7 @@ export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object
     displayName: "Disney Lorcana",
     cardCountLabel: "3,515 cards",
     indexLabel: "Vector index",
-    artLabel: "Card art (Lorcast)",
+    artLabel: "Lorcast art",
     hasArt: true,
     manifestUrl: `${HF_DEMO_PACKS_BASE}/lorcana-pack.json`,
   }),
@@ -118,8 +118,8 @@ export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object
     displayName: "One Piece Card Game",
     cardCountLabel: "5,880 cards",
     indexLabel: "Vector + spatial",
-    artLabel: "Names only",
-    hasArt: false,
+    artLabel: "Kenbunshoku art",
+    hasArt: true,
     manifestUrl: `${HF_DEMO_PACKS_BASE}/onepiece-pack.json`,
   }),
   Object.freeze({
@@ -127,8 +127,8 @@ export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object
     displayName: "Yu-Gi-Oh!",
     cardCountLabel: "14,639 cards",
     indexLabel: "Vector index",
-    artLabel: "Names only",
-    hasArt: false,
+    artLabel: "DuelSight art",
+    hasArt: true,
     manifestUrl: `${HF_DEMO_PACKS_BASE}/yugioh-pack.json`,
   }),
 ]);
