@@ -693,4 +693,41 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
       }),
     ).toBe(true);
   });
+
+  it("propagates AbortSignal and idleTimeoutMs cleanly through preflight and download", async () => {
+    const ac = new AbortController();
+    ac.abort(new Error("user cancelled"));
+    const pre = await preflightRemotePack("https://cdn.example.com/tabletopcv-pack.json", {
+      signal: ac.signal,
+      idleTimeoutMs: 50,
+      fetchFn: async () => {
+        throw new Error("should not run after abort");
+      },
+    });
+    expect(pre.ok).toBe(false);
+    if (!pre.ok) {
+      expect(pre.issues[0]?.code).toBe("FETCH_ERROR");
+      expect(pre.issues[0]?.message).toMatch(/cancel|abort/i);
+    }
+
+    const catBytes = new TextEncoder().encode("{}");
+    const bankBytes = new Uint8Array(8);
+    const manifest = makeValidRemoteManifest(catBytes, bankBytes);
+    const dl = await downloadRemotePackAssets(
+      manifest as unknown as Parameters<typeof downloadRemotePackAssets>[0],
+      manifest.banks[0] as unknown as Parameters<typeof downloadRemotePackAssets>[1],
+      {
+        idleTimeoutMs: 30,
+        fetchFn: (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+          }),
+      },
+    );
+    expect(dl.ok).toBe(false);
+    if (!dl.ok) {
+      expect(dl.issues[0]?.code).toBe("FETCH_ERROR");
+      expect(dl.issues[0]?.message).toMatch(/timed out|abort/i);
+    }
+  });
 });

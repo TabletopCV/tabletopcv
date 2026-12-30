@@ -6,12 +6,15 @@
 import { describe, expect, it } from "vitest";
 
 import { BUILTIN_TOY_PACK_KEY } from "../src/constants.js";
+import { readScopedTwitchCategory, readScopedYouTubeChannel } from "../src/page-selectors.js";
 import {
+  isActiveWatchPage,
   type MatchablePack,
   planManualPackSelection,
   pruneRemovedPackFromPrefs,
   resolveStreamActivation,
   twitchChannelKey,
+  twitchNavigationKey,
   youtubeChannelKey,
 } from "../src/stream-match.js";
 
@@ -315,5 +318,181 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
     });
     expect(pausePlan.tabOverride).toBeNull();
     expect(pausePlan.globalActivePackKey).toBe("off");
+  });
+
+  it("keeps tabOverride on a second consecutive manual switch on Twitch (category match and ambiguous tie)", () => {
+    const packC: MatchablePack = {
+      packKey: "url:ccc",
+      displayName: "Gamma TCG",
+      enabled: true,
+      twitchCategories: ["Gamma TCG"],
+    };
+
+    // 1. Category matches Pack A -> user picks Pack B -> user switches again to Pack C.
+    const first = planManualPackSelection({
+      site: "twitch",
+      selectedPackKey: "url:bbb",
+      currentState: "active",
+      currentReason: "twitch-category",
+      channelKey: "tw:streamer1",
+      channelPrefs: {},
+    });
+    const afterFirst = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, packC, { ...PACK_B, twitchCategories: ["Beta TCG"] }],
+      twitchCategory: "Alpha Card Game",
+      channelKey: "tw:streamer1",
+      tabOverride: first.tabOverride,
+      channelPrefs: {},
+      globalActivePackKey: first.globalActivePackKey,
+      twitchAutoMatch: true,
+    });
+    expect(afterFirst).toEqual({ kind: "active", packKey: "url:bbb", reason: "tab-override" });
+
+    const second = planManualPackSelection({
+      site: "twitch",
+      selectedPackKey: "url:ccc",
+      currentState: afterFirst.kind,
+      currentReason: afterFirst.kind === "active" ? afterFirst.reason : null,
+      channelKey: "tw:streamer1",
+      channelPrefs: {},
+    });
+    expect(second.tabOverride).toBe("url:ccc");
+    const afterSecond = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, packC, { ...PACK_B, twitchCategories: ["Beta TCG"] }],
+      twitchCategory: "Alpha Card Game",
+      channelKey: "tw:streamer1",
+      tabOverride: second.tabOverride,
+      channelPrefs: {},
+      globalActivePackKey: second.globalActivePackKey,
+      twitchAutoMatch: true,
+    });
+    expect(afterSecond).toEqual({ kind: "active", packKey: "url:ccc", reason: "tab-override" });
+
+    // 2. Ambiguous tie (A & B both match) -> user picks A -> user switches to B.
+    const tieFirst = planManualPackSelection({
+      site: "twitch",
+      selectedPackKey: "url:aaa",
+      currentState: "ambiguous",
+      currentReason: "multiple-packs-match",
+      channelKey: "tw:streamer1",
+      channelPrefs: {},
+    });
+    const afterTieFirst = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, PACK_B],
+      twitchCategory: "Alpha Card Game",
+      channelKey: "tw:streamer1",
+      tabOverride: tieFirst.tabOverride,
+      channelPrefs: {},
+      globalActivePackKey: tieFirst.globalActivePackKey,
+      twitchAutoMatch: true,
+    });
+    expect(afterTieFirst).toEqual({ kind: "active", packKey: "url:aaa", reason: "tab-override" });
+
+    const tieSecond = planManualPackSelection({
+      site: "twitch",
+      selectedPackKey: "url:bbb",
+      currentState: afterTieFirst.kind,
+      currentReason: afterTieFirst.kind === "active" ? afterTieFirst.reason : null,
+      channelKey: "tw:streamer1",
+      channelPrefs: {},
+    });
+    expect(tieSecond.tabOverride).toBe("url:bbb");
+    const afterTieSecond = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, PACK_B],
+      twitchCategory: "Alpha Card Game",
+      channelKey: "tw:streamer1",
+      tabOverride: tieSecond.tabOverride,
+      channelPrefs: {},
+      globalActivePackKey: tieSecond.globalActivePackKey,
+      twitchAutoMatch: true,
+    });
+    expect(afterTieSecond).toEqual({ kind: "active", packKey: "url:bbb", reason: "tab-override" });
+  });
+
+  it("distinguishes Twitch VODs, clips, and channels via twitchNavigationKey and gates non-watch routes", () => {
+    expect(twitchNavigationKey("/videos/111")).toBe("vod:111");
+    expect(twitchNavigationKey("/videos/222")).toBe("vod:222");
+    expect(twitchNavigationKey("/videos/111")).not.toBe(twitchNavigationKey("/videos/222"));
+    expect(twitchNavigationKey("/streamer/clip/abc")).toBe("clip:streamer:abc");
+    expect(twitchNavigationKey("/streamer/clip/def")).toBe("clip:streamer:def");
+    expect(twitchNavigationKey("/Streamer/")).toBe("tw:streamer");
+
+    expect(isActiveWatchPage({ pathname: "/watch" }, { active: true, site: "youtube", route: "yt-watch" })).toBe(true);
+    expect(isActiveWatchPage({ pathname: "/" }, { active: false })).toBe(false);
+    expect(isActiveWatchPage({ pathname: "/shorts/abc" }, { active: false })).toBe(false);
+    expect(isActiveWatchPage({ pathname: "/videos/123" }, { active: true, site: "twitch", route: "tw-video" })).toBe(true);
+    expect(isActiveWatchPage({ pathname: "/streamer" }, { active: true, site: "twitch", route: "tw-channel" })).toBe(true);
+    for (const nonWatch of [
+      "/",
+      "/directory",
+      "/directory/category/magic",
+      "/settings",
+      "/payments",
+      "/wallet",
+      "/search",
+      "/subscriptions",
+      "/inventory",
+      "/following",
+      "/downloads",
+      "/turbo",
+      "/p/about",
+      "/jobs",
+      "/bits",
+      "/broadcast",
+      "/creatorcamp",
+      "/drops",
+      "/friends",
+      "/messages",
+      "/moderator/streamer",
+      "/popout/streamer/chat",
+      "/prime",
+      "/privacy",
+      "/products",
+      "/store",
+      "/u/streamer",
+    ]) {
+      expect(isActiveWatchPage({ pathname: nonWatch }, { active: true, site: "twitch", route: "tw-other" }), nonWatch).toBe(false);
+    }
+    expect(isActiveWatchPage({ pathname: "/collections/abc123" }, { active: true, site: "twitch", route: "tw-other" })).toBe(true);
+    expect(isActiveWatchPage({ pathname: "/team/cardteam" }, { active: true, site: "twitch", route: "tw-other" })).toBe(true);
+  });
+
+  it("scopes Twitch category and YouTube channel selectors away from sidebars and feeds", () => {
+    const sidebarLink = {
+      textContent: "Unrelated Sidebar Game",
+      closest: () => ({}),
+    };
+    const mainLink = {
+      textContent: "Riftbound",
+      closest: () => null,
+    };
+    const mockTwitchDoc = {
+      querySelectorAll(sel: string) {
+        if (sel === 'a[data-a-target="stream-game-link"]') return [sidebarLink, mainLink];
+        return [];
+      },
+    } as unknown as Pick<Document, "querySelectorAll">;
+    expect(readScopedTwitchCategory(mockTwitchDoc)).toBe("Riftbound");
+
+    const sidebarOnlyDoc = {
+      querySelectorAll() {
+        return [sidebarLink];
+      },
+    } as unknown as Pick<Document, "querySelectorAll">;
+    expect(readScopedTwitchCategory(sidebarOnlyDoc)).toBeNull();
+
+    let capturedSel = "";
+    const mockYtDoc = {
+      querySelector(sel: string) {
+        capturedSel = sel;
+        return { getAttribute: () => "/@CardCreator", textContent: "Card Creator", href: "/@CardCreator" };
+      },
+    } as unknown as Pick<Document, "querySelector">;
+    expect(readScopedYouTubeChannel(mockYtDoc)).toEqual({ key: "yt:@cardcreator", label: "Card Creator" });
+    expect(capturedSel).not.toMatch(/(?:^|,)\s*ytd-channel-name\s+a\[href\]/);
   });
 });

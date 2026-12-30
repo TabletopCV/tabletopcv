@@ -12,7 +12,7 @@
 import { packArtOrigin } from "@tabletopcv/pack";
 
 import { BUILTIN_TOY_PACK_KEY, EXTERNAL_CONNECTABLE_ORIGIN, STORAGE_KEYS } from "./constants.js";
-import { openPackDb } from "./db.js";
+import { openPackDb, withPackDbLock } from "./db.js";
 import { type InternalMessage, parseExternalSiteMessage } from "./messages.js";
 import { canonicalizePackUrl } from "./pack-verify.js";
 import { type ChannelPackPrefs, type MatchablePack, pruneRemovedPackFromPrefs } from "./stream-match.js";
@@ -37,24 +37,70 @@ export interface StorageLike {
 
 const enqueueStorageMutation = createMutationQueue();
 
-/** Open an extension page tab, or focus an existing one (and its browser window) matching `basePath`. */
-async function openOrFocusExtensionPage(basePath: string, query = ""): Promise<void> {
-  const baseUrl = chrome.runtime.getURL(basePath);
+export interface OpenPageDeps {
+  getUrl(path: string): string;
+  queryTabs(queryInfo: { url: string }): Promise<Array<{ id?: number; windowId?: number }>>;
+  updateTab(tabId: number, props: { url?: string; active?: boolean }): Promise<unknown>;
+  createTab(props: { url: string; active: boolean }): Promise<{ windowId?: number }>;
+  sendTabMessage(tabId: number, message: Record<string, unknown>): Promise<unknown>;
+  focusWindow?: (windowId: number) => Promise<unknown>;
+}
+
+/** Focus an existing extension page tab (delivering `?install=...` via in-page message so active
+ *  downloads are never aborted by a forced reload), or create a new tab if none exists. */
+export async function focusOrOpenExtensionPage(
+  basePath: string,
+  query: string,
+  deps: OpenPageDeps,
+): Promise<void> {
+  const baseUrl = deps.getUrl(basePath);
   const fullUrl = query ? `${baseUrl}?${query}` : baseUrl;
-  const existing = await chrome.tabs.query({ url: `${baseUrl}*` });
+  const existing = await deps.queryTabs({ url: `${baseUrl}*` });
   const first = existing[0];
   if (first?.id !== undefined) {
+    const installParam = query ? new URLSearchParams(query).get("install") : null;
+    if (installParam) {
+      await deps.updateTab(first.id, { active: true });
+      if (first.windowId !== undefined && deps.focusWindow) {
+        await deps.focusWindow(first.windowId).catch(() => undefined);
+      }
+      let handled = false;
+      try {
+        const reply = (await deps.sendTabMessage(first.id, { type: "open-install-url", url: installParam })) as
+          | { ok?: boolean }
+          | undefined;
+        handled = reply?.ok === true;
+      } catch {
+        handled = false;
+      }
+      if (!handled) {
+        await deps.updateTab(first.id, { url: fullUrl, active: true });
+      }
+      return;
+    }
     const updateProps: { url?: string; active?: boolean } = query ? { url: fullUrl, active: true } : { active: true };
-    await chrome.tabs.update(first.id, updateProps);
-    if (first.windowId !== undefined && chrome.windows?.update) {
-      await chrome.windows.update(first.windowId, { focused: true }).catch(() => undefined);
+    await deps.updateTab(first.id, updateProps);
+    if (first.windowId !== undefined && deps.focusWindow) {
+      await deps.focusWindow(first.windowId).catch(() => undefined);
     }
     return;
   }
-  const created = await chrome.tabs.create({ url: fullUrl, active: true });
-  if (created.windowId !== undefined && chrome.windows?.update) {
-    await chrome.windows.update(created.windowId, { focused: true }).catch(() => undefined);
+  const created = await deps.createTab({ url: fullUrl, active: true });
+  if (created.windowId !== undefined && deps.focusWindow) {
+    await deps.focusWindow(created.windowId).catch(() => undefined);
   }
+}
+
+/** Open an extension page tab, or focus an existing one (and its browser window) matching `basePath`. */
+async function openOrFocusExtensionPage(basePath: string, query = ""): Promise<void> {
+  await focusOrOpenExtensionPage(basePath, query, {
+    getUrl: (path) => chrome.runtime.getURL(path),
+    queryTabs: (info) => chrome.tabs.query(info),
+    updateTab: (tabId, props) => chrome.tabs.update(tabId, props),
+    createTab: (props) => chrome.tabs.create(props),
+    sendTabMessage: (tabId, msg) => chrome.tabs.sendMessage(tabId, msg),
+    ...(chrome.windows?.update ? { focusWindow: (windowId: number) => chrome.windows.update(windowId, { focused: true }) } : {}),
+  });
 }
 
 /** Validate an incoming externally_connectable message strictly against https://tabletop.cv. */
@@ -159,15 +205,14 @@ function handlePacksChanged(removedPackKey?: string): Promise<void> {
 if (typeof chrome !== "undefined" && chrome.runtime) {
   chrome.runtime.onInstalled.addListener(() => {
     void enqueueStorageMutation(() => clearStaleBuiltinToySelection(chrome.storage.local)).catch(() => undefined);
-    void openPackDb()
-      .then(async (db) => {
-        try {
-          await db.sweepOrphanBlobs();
-        } finally {
-          db.close();
-        }
-      })
-      .catch(() => undefined);
+    void withPackDbLock(async () => {
+      const db = await openPackDb();
+      try {
+        await db.sweepOrphanBlobs();
+      } finally {
+        db.close();
+      }
+    }).catch(() => undefined);
   });
 
   chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
@@ -222,6 +267,7 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       }
       case "get-tab-status":
       case "set-tab-pack":
+      case "open-install-url":
         return false;
     }
   });

@@ -179,7 +179,10 @@ export async function validateUntrustedPackPayload(req: ParseWorkerRequest): Pro
   if (bankCeilingErr) {
     return { id: req.id, ok: false, issues: [bankCeilingErr] };
   }
-  const bankIssues = await validatePackBankBytes(bankU8, bankSelection.bank, { catalogCardIds: catRes.cardIds });
+  const bankIssues = await validatePackBankBytes(bankU8, bankSelection.bank, {
+    catalogCardIds: catRes.cardIds,
+    expectedPreprocessing: "dinov2_224",
+  });
   if (bankIssues.length > 0) {
     return { id: req.id, ok: false, issues: bankIssues };
   }

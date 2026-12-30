@@ -84,6 +84,61 @@ export function twitchChannelKey(pathname: string): string | null {
   return `tw:${login}`;
 }
 
+/** Canonical Twitch navigation key distinguishing channels, VODs (`/videos/<id>`), and clips. */
+export function twitchNavigationKey(pathname: string): string {
+  const normalized = pathname.replace(/\/+$/, "") || "/";
+  const vod = /^\/videos\/(\d+)$/i.exec(normalized);
+  if (vod?.[1]) return `vod:${vod[1]}`;
+  const clip = /^\/([A-Za-z0-9_]{1,25})\/clip\/([A-Za-z0-9_-]+)$/.exec(normalized);
+  if (clip?.[1] && clip?.[2]) return `clip:${clip[1].toLowerCase()}:${clip[2]}`;
+  const ch = twitchChannelKey(normalized);
+  if (ch) return ch;
+  return `path:${normalized.toLowerCase()}`;
+}
+
+const NON_WATCH_TWITCH_SEGMENTS = new Set([
+  "bits",
+  "broadcast",
+  "creatorcamp",
+  "directory",
+  "downloads",
+  "drops",
+  "following",
+  "friends",
+  "inventory",
+  "jobs",
+  "messages",
+  "moderator",
+  "p",
+  "payments",
+  "popout",
+  "prime",
+  "privacy",
+  "products",
+  "search",
+  "settings",
+  "store",
+  "subscriptions",
+  "turbo",
+  "u",
+  "wallet",
+]);
+
+/** Gate drawer mounting and active status to real watch pages (excluding YouTube miniplayers,
+ *  the Twitch homepage carousel, and non-watch Twitch routes while keeping shared site-policy
+ *  contracts intact). */
+export function isActiveWatchPage(
+  url: Pick<URL, "pathname">,
+  policy: { readonly active: boolean; readonly site?: string; readonly route?: string },
+): boolean {
+  if (!policy.active) return false;
+  if (policy.site === "twitch" && policy.route === "tw-other") {
+    const first = url.pathname.split("/").filter(Boolean)[0]?.toLowerCase() ?? "";
+    if (first === "" || NON_WATCH_TWITCH_SEGMENTS.has(first)) return false;
+  }
+  return true;
+}
+
 function isSelectablePack(packKey: string, packs: readonly MatchablePack[]): boolean {
   return packs.some((p) => p.packKey === packKey && p.enabled);
 }
@@ -184,7 +239,9 @@ export function planManualPackSelection(opts: {
   const needsTwitchTabOverride =
     !isPause &&
     opts.site === "twitch" &&
-    (opts.currentState === "ambiguous" || opts.currentReason === "twitch-category");
+    (opts.currentState === "ambiguous" ||
+      opts.currentReason === "twitch-category" ||
+      opts.currentReason === "tab-override");
 
   let nextChannelPrefs: ChannelPackPrefs | null = null;
   if (opts.channelKey && Object.prototype.hasOwnProperty.call(opts.channelPrefs, opts.channelKey)) {

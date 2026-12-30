@@ -13,12 +13,12 @@
 //   - Synchronizes storage and popup IPC synchronously (no IDB race on pack toggle) and degrades
 //     cleanly with a Refresh prompt if the extension is reloaded while a tab is open.
 
-import { type HostContent, startPushHostContent } from "@cardvision/host-content";
-import type { ExecutionProvider } from "@tabletopcv/providers";
+import { type HostContent, pagePolicy, startPushHostContent } from "@cardvision/host-content";
 
 import { makeProductConfig } from "./config.js";
 import { CARD_SIZE_DEFAULT, clampCardSizePct, STORAGE_KEYS } from "./constants.js";
 import type { TabWatchStatus } from "./messages.js";
+import { readScopedTwitchCategory, readScopedYouTubeChannel } from "./page-selectors.js";
 import {
   createPlayerDrawer,
   findPlayerContainer,
@@ -26,16 +26,16 @@ import {
   type RecentCardEntry,
   recordRecentCard,
 } from "./player-drawer.js";
-import { excludeQuery, planRecovery, RECOVERY_FAILURE_LIMIT } from "./recovery.js";
+import { createPackRecoveryTracker, excludeQuery } from "./recovery.js";
 import {
   type ActivationDecision,
   type ChannelPackPrefs,
+  isActiveWatchPage,
   type MatchablePack,
   planManualPackSelection,
   resolveStreamActivation,
-  twitchChannelKey,
+  twitchNavigationKey,
   type WatchSite,
-  youtubeChannelKey,
 } from "./stream-match.js";
 import { type CardViewAdapter, createCardViewAdapter } from "./view-adapter.js";
 
@@ -54,36 +54,10 @@ function isContextValid(): boolean {
   }
 }
 
-/** Read current Twitch category link safely using textContent only (zero HTML parsing). */
-function readTwitchCategory(): string | null {
-  const selectors = [
-    'a[data-a-target="stream-game-link"]',
-    'a[href^="/directory/category/"]',
-    'a[href^="/directory/game/"]',
-  ];
-  for (const sel of selectors) {
-    const el = document.querySelector(sel);
-    const text = el?.textContent?.trim();
-    if (text) return text;
-  }
-  return null;
-}
-
-/** Read canonical YouTube channel handle/ID and display name safely via DOM properties. */
-function readYouTubeChannel(): { key: string | null; label: string | null } {
-  const link = document.querySelector<HTMLAnchorElement>(
-    'ytd-video-owner-renderer a[href*="/@"], ytd-video-owner-renderer a[href*="/channel/"], ytd-channel-name a[href]',
-  );
-  if (!link) return { key: null, label: null };
-  const key = youtubeChannelKey(link.getAttribute("href") ?? link.href);
-  const label = link.textContent?.trim() || null;
-  return { key, label };
-}
-
 function readChannelInfo(site: WatchSite): { key: string | null; label: string | null } {
-  if (site === "youtube") return readYouTubeChannel();
-  const key = twitchChannelKey(location.pathname);
-  return { key, label: key ? key.slice(3) : null };
+  if (site === "youtube") return readScopedYouTubeChannel(document);
+  const navKey = twitchNavigationKey(location.pathname);
+  return { key: navKey.startsWith("tw:") ? navKey : null, label: navKey.startsWith("tw:") ? navKey.slice(3) : null };
 }
 
 async function fetchMatchablePacks(): Promise<MatchablePack[]> {
@@ -140,10 +114,20 @@ if (site !== null) {
   let activePackKey: string | null = null;
   let activeHost: HostContent | null = null;
   let activeViewAdapter: CardViewAdapter | null = null;
-  let excludedProviders: ExecutionProvider[] = [];
-  let consecutiveFailures = 0;
+  const recovery = createPackRecoveryTracker();
   let recentCards: RecentCardEntry[] = [];
   let invalidated = false;
+  const routeConfig = makeProductConfig();
+  const prefsWriteSeq = { active: 0, auto: 0, prefs: 0, size: 0 };
+
+  const isOnActiveWatchRoute = (): boolean => {
+    try {
+      const parsed = new URL(location.href);
+      return isActiveWatchPage(parsed, pagePolicy(parsed, routeConfig));
+    } catch {
+      return false;
+    }
+  };
 
   const packNameFor = (key: string | null): string | null => {
     if (!key) return null;
@@ -214,6 +198,10 @@ if (site !== null) {
 
   const syncDrawer = (): void => {
     if (invalidated) return;
+    if (!isOnActiveWatchRoute()) {
+      drawer.setContainer(null);
+      return;
+    }
     const playerContainer = findPlayerContainer(document, site);
     drawer.setContainer(playerContainer);
     drawer.updateState({
@@ -222,7 +210,7 @@ if (site !== null) {
       activePackKey: lastDecision.kind === "active" ? lastDecision.packKey : null,
       globalActivePackKey,
       reason: lastDecision.kind === "ambiguous" ? "multiple-packs-match" : lastDecision.reason,
-      twitchCategory: site === "twitch" ? readTwitchCategory() : null,
+      twitchCategory: site === "twitch" ? readScopedTwitchCategory(document) : null,
       twitchAutoMatch,
       cardSizePct,
       recentCards,
@@ -254,9 +242,12 @@ if (site !== null) {
       });
       tabOverride = plan.tabOverride;
       globalActivePackKey = plan.globalActivePackKey;
+      prefsWriteSeq.active += 1;
+      recovery.resetFailed();
       const updates: Record<string, unknown> = { [STORAGE_KEYS.activePackKey]: plan.globalActivePackKey };
       if (plan.nextChannelPrefs !== null) {
         channelPrefs = plan.nextChannelPrefs;
+        prefsWriteSeq.prefs += 1;
         updates[STORAGE_KEYS.channelPrefs] = plan.nextChannelPrefs;
       }
       if (!safeStorageSet(updates)) return;
@@ -264,11 +255,13 @@ if (site !== null) {
     },
     onSetCardSizePct(pct) {
       const clamped = clampCardSizePct(pct);
+      prefsWriteSeq.size += 1;
       applyCardSize(clamped);
       safeStorageSet({ [STORAGE_KEYS.cardSizePct]: clamped });
     },
     onSetTwitchAutoMatch(enabled) {
       twitchAutoMatch = enabled;
+      prefsWriteSeq.auto += 1;
       if (!safeStorageSet({ [STORAGE_KEYS.twitchAutoMatch]: enabled })) return;
       evaluate();
     },
@@ -282,12 +275,25 @@ if (site !== null) {
 
   const buildComputePath = (packKey: string): string => {
     const parts = [`packKey=${encodeURIComponent(packKey)}`];
-    const ex = excludeQuery(excludedProviders);
+    const ex = excludeQuery(recovery.excluded());
     if (ex) parts.push(ex);
     return `compute.html?${parts.join("&")}`;
   };
 
   const buildViewPath = (packKey: string): string => `view.html?packKey=${encodeURIComponent(packKey)}`;
+
+  const handleRuntimeFailure = (reason: string, backend: string | null): boolean => {
+    if (!activePackKey) return false;
+    const plan = recovery.onFailure(activePackKey, backend, reason);
+    if (plan.kind === "ignore") return false;
+    if (plan.kind === "recreate") {
+      mountHostForPack(activePackKey);
+      return true;
+    }
+    console.warn(`TabletopCV: vision stopped after runtime failure (${reason}).`);
+    stopHost();
+    return true;
+  };
 
   const mountHostForPack = (packKey: string): void => {
     if (!isContextValid()) {
@@ -315,31 +321,9 @@ if (site !== null) {
       storageChanges: chrome.storage.onChanged,
       view: viewAdapter,
       sendNonce: (msg) => chrome.runtime.sendMessage(msg),
+      onRuntimeFailure: (reason, info) => handleRuntimeFailure(reason, info.backend),
     });
   };
-
-  /** Trigger GPU-loss recovery by recreating the compute iframe without WebGPU. */
-  const handleRuntimeFailure = (): void => {
-    consecutiveFailures += 1;
-    if (consecutiveFailures < RECOVERY_FAILURE_LIMIT || !activePackKey) return;
-    consecutiveFailures = 0;
-    const plan = planRecovery(
-      { executionProviders: ["webgpu", "wasm"], inUse: ["webgpu"], hasFallbackTier: true },
-      excludedProviders,
-    );
-    if (plan.kind === "recreate") {
-      excludedProviders = plan.exclude;
-      mountHostForPack(activePackKey);
-    } else {
-      stopHost();
-    }
-  };
-
-  window.addEventListener("error", (ev) => {
-    if (activeHost && typeof ev.message === "string" && /webgpu|device lost/i.test(ev.message)) {
-      handleRuntimeFailure();
-    }
-  });
 
   const evaluate = (): void => {
     if (invalidated) return;
@@ -347,7 +331,13 @@ if (site !== null) {
       handleContextInvalidated();
       return;
     }
-    const twitchCategory = site === "twitch" ? readTwitchCategory() : null;
+    if (!isOnActiveWatchRoute()) {
+      lastDecision = { kind: "idle", reason: site === "youtube" ? "youtube-manual-only" : "no-match" };
+      stopHost();
+      drawer.setContainer(null);
+      return;
+    }
+    const twitchCategory = site === "twitch" ? readScopedTwitchCategory(document) : null;
     const channel = readChannelInfo(site);
     const decision = resolveStreamActivation({
       site,
@@ -362,8 +352,9 @@ if (site !== null) {
     lastDecision = decision;
 
     if (decision.kind === "active") {
-      if (activePackKey !== decision.packKey || !activeHost) {
-        consecutiveFailures = 0;
+      if (!recovery.shouldMount(decision.packKey)) {
+        stopHost();
+      } else if (activePackKey !== decision.packKey || !activeHost) {
         mountHostForPack(decision.packKey);
       }
     } else {
@@ -390,6 +381,7 @@ if (site !== null) {
       return;
     }
     packs = nextPacks;
+    recovery.resetFailed();
     if (tabOverride !== null && tabOverride !== "off" && !packs.some((p) => p.packKey === tabOverride && p.enabled)) {
       tabOverride = null;
     }
@@ -398,6 +390,7 @@ if (site !== null) {
 
   const refreshAll = async (): Promise<void> => {
     const seq = ++packFetchSeq;
+    const startSeq = { ...prefsWriteSeq };
     const [nextPacks, prefs] = await Promise.all([fetchMatchablePacks(), readViewerPrefs()]);
     if (invalidated || seq !== packFetchSeq) return;
     if (!prefs || !isContextValid()) {
@@ -405,10 +398,10 @@ if (site !== null) {
       return;
     }
     packs = nextPacks;
-    channelPrefs = prefs.channelPrefs;
-    globalActivePackKey = prefs.globalActivePackKey;
-    twitchAutoMatch = prefs.twitchAutoMatch;
-    applyCardSize(prefs.cardSizePct);
+    if (prefsWriteSeq.prefs === startSeq.prefs) channelPrefs = prefs.channelPrefs;
+    if (prefsWriteSeq.active === startSeq.active) globalActivePackKey = prefs.globalActivePackKey;
+    if (prefsWriteSeq.auto === startSeq.auto) twitchAutoMatch = prefs.twitchAutoMatch;
+    if (prefsWriteSeq.size === startSeq.size) applyCardSize(prefs.cardSizePct);
     evaluate();
   };
 
@@ -421,9 +414,11 @@ if (site !== null) {
 
     const activeChange = changes[STORAGE_KEYS.activePackKey];
     if (activeChange) {
+      prefsWriteSeq.active += 1;
       const nextActive = typeof activeChange.newValue === "string" && activeChange.newValue.length > 0 ? activeChange.newValue : null;
       if (nextActive !== globalActivePackKey || tabOverride !== null) {
         globalActivePackKey = nextActive;
+        recovery.resetFailed();
         // Global switch (especially Pause/"off") clears stale per-tab overrides immediately unless
         // set-tab-pack sets a fresh Twitch override synchronously right after.
         if (nextActive === "off" || site !== "twitch") {
@@ -435,12 +430,14 @@ if (site !== null) {
 
     const autoChange = changes[STORAGE_KEYS.twitchAutoMatch];
     if (autoChange) {
+      prefsWriteSeq.auto += 1;
       twitchAutoMatch = autoChange.newValue !== false;
       shouldEvaluate = true;
     }
 
     const prefsChange = changes[STORAGE_KEYS.channelPrefs];
     if (prefsChange) {
+      prefsWriteSeq.prefs += 1;
       const raw = prefsChange.newValue;
       channelPrefs = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as ChannelPackPrefs) : {};
       shouldEvaluate = true;
@@ -448,6 +445,7 @@ if (site !== null) {
 
     const sizeChange = changes[STORAGE_KEYS.cardSizePct];
     if (sizeChange) {
+      prefsWriteSeq.size += 1;
       applyCardSize(clampCardSizePct(sizeChange.newValue));
       shouldSyncDrawer = true;
     }
@@ -464,7 +462,7 @@ if (site !== null) {
 
   // Watch SPA navigation & player container swaps cleanly without wiping YouTube active game selection.
   let lastHref = location.href;
-  let lastTwitchChannel = site === "twitch" ? twitchChannelKey(location.pathname) : null;
+  let lastTwitchNavKey = site === "twitch" ? twitchNavigationKey(location.pathname) : null;
   observer = new MutationObserver(() => {
     if (invalidated) return;
     if (!isContextValid()) {
@@ -476,9 +474,9 @@ if (site !== null) {
       // Reset ephemeral recent-card history when moving to a new video; keep global active pack sticky!
       recentCards = [];
       if (site === "twitch") {
-        const nextTw = twitchChannelKey(location.pathname);
-        if (nextTw !== lastTwitchChannel) {
-          lastTwitchChannel = nextTw;
+        const nextTw = twitchNavigationKey(location.pathname);
+        if (nextTw !== lastTwitchNavKey) {
+          lastTwitchNavKey = nextTw;
           tabOverride = null;
         }
       }
@@ -502,7 +500,7 @@ if (site !== null) {
         state: lastDecision.kind,
         reason: lastDecision.kind === "ambiguous" ? "multiple-packs-match" : lastDecision.reason,
         matchingPackKeys: lastDecision.kind === "ambiguous" ? lastDecision.matchingPackKeys : [],
-        twitchCategory: site === "twitch" ? readTwitchCategory() : null,
+        twitchCategory: site === "twitch" ? readScopedTwitchCategory(document) : null,
         channelKey: channel.key,
         channelLabel: channel.label,
         tabOverride,
@@ -515,6 +513,7 @@ if (site !== null) {
     }
     if (m.type === "set-tab-pack") {
       tabOverride = typeof m.packKey === "string" ? m.packKey : null;
+      recovery.resetFailed();
       if ("globalActivePackKey" in m) {
         globalActivePackKey =
           typeof m.globalActivePackKey === "string" && m.globalActivePackKey.length > 0

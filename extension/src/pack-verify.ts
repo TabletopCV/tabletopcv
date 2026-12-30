@@ -376,7 +376,7 @@ export interface PreflightResult {
  */
 export async function preflightRemotePack(
   rawUrl: string,
-  opts: { fetchFn?: typeof fetch } = {},
+  opts: { fetchFn?: typeof fetch; signal?: AbortSignal; idleTimeoutMs?: number } = {},
 ): Promise<PreflightResult | { readonly ok: false; readonly issues: readonly PackIssue[] }> {
   const canon = canonicalizePackUrl(rawUrl);
   if (!canon.ok) return { ok: false, issues: [canon.issue] };
@@ -386,6 +386,8 @@ export async function preflightRemotePack(
     requireCorsWildcard: true,
     forbidOnnx: true,
     ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.idleTimeoutMs !== undefined ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
   });
   if (!fetched.ok) return { ok: false, issues: [fetched.issue] };
 
@@ -449,9 +451,18 @@ function originOf(url: string): string {
 export async function downloadRemotePackAssets(
   manifest: PackManifestV1,
   bank: PackBankEntry,
-  opts: { fetchFn?: typeof fetch; onProgress?: (stage: string) => void } = {},
+  opts: {
+    fetchFn?: typeof fetch;
+    onProgress?: (stage: string) => void;
+    signal?: AbortSignal;
+    idleTimeoutMs?: number;
+  } = {},
 ): Promise<{ readonly ok: true; readonly assets: DownloadedRemoteAssets } | { readonly ok: false; readonly issues: readonly PackIssue[] }> {
-  const fetchOpts = opts.fetchFn ? { fetchFn: opts.fetchFn } : {};
+  const fetchOpts = {
+    ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.idleTimeoutMs !== undefined ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
+  };
   if (!manifest.catalog.url || !bank.url) {
     return { ok: false, issues: [{ code: "MIXED_URL_PATH", path: "manifest", message: "remote pack is missing asset URLs" }] };
   }

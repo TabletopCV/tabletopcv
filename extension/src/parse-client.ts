@@ -118,23 +118,30 @@ export function parsePackInIsolatedWorker(
       }
     };
 
-    const manifestBuf = copyToBuffer(input.manifestBytes);
-    const catalogBuf = copyToBuffer(input.catalogBytes);
-    const bankBuf = copyToBuffer(input.bankBytes);
-    const spatialBuf = input.spatialBytes ? copyToBuffer(input.spatialBytes) : null;
-    const transfers: Transferable[] = [manifestBuf, catalogBuf, bankBuf];
-    if (spatialBuf) transfers.push(spatialBuf);
+    try {
+      const manifestBuf = copyToBuffer(input.manifestBytes);
+      const catalogBuf = copyToBuffer(input.catalogBytes);
+      const bankBuf = copyToBuffer(input.bankBytes);
+      const spatialBuf = input.spatialBytes ? copyToBuffer(input.spatialBytes) : null;
+      const transfers: Transferable[] = [manifestBuf, catalogBuf, bankBuf];
+      if (spatialBuf) transfers.push(spatialBuf);
 
-    worker.postMessage(
-      {
-        id: reqId,
-        expectedMode: input.expectedMode,
-        manifestBytes: manifestBuf,
-        catalogBytes: catalogBuf,
-        bankBytes: bankBuf,
-        spatialBytes: spatialBuf,
-      },
-      transfers,
-    );
+      worker.postMessage(
+        {
+          id: reqId,
+          expectedMode: input.expectedMode,
+          manifestBytes: manifestBuf,
+          catalogBytes: catalogBuf,
+          bankBytes: bankBuf,
+          spatialBytes: spatialBuf,
+        },
+        transfers,
+      );
+    } catch (error) {
+      finish({
+        ok: false,
+        issues: [{ code: "INVALID_SCHEMA", path: "worker", message: `parse worker postMessage failed: ${String(error)}` }],
+      });
+    }
   });
 }

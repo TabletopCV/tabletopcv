@@ -19,7 +19,7 @@ import {
   STORAGE_KEYS,
   SUPPORTED_MODEL_PROFILE,
 } from "./constants.js";
-import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry } from "./db.js";
+import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry, withPackDbLock } from "./db.js";
 import {
   buildConsentSummary,
   canBypassUpdateConsent,
@@ -108,9 +108,11 @@ const packListEl = byId<HTMLElement>("pack-list");
 
 let pendingConsent: PendingConsent | null = null;
 let busy = false;
+let activeFetchAbort: AbortController | null = null;
 let currentActivePackKey: string | null = null;
 let renderSeq = 0;
 let activeWriteSeq = 0;
+const REMOTE_FETCH_IDLE_TIMEOUT_MS = 30_000;
 
 function syncUrlClearVisibility(): void {
   clearUrlBtn.hidden = urlInput.value.length === 0;
@@ -137,15 +139,23 @@ function setModalProgress(text: string | null): void {
   consentProgressText.textContent = text;
 }
 
+function syncCancelControls(): void {
+  const canAbortDownload = busy && activeFetchAbort !== null;
+  consentDialog.setAttribute("closedby", busy ? "none" : "any");
+  consentCancelBtn.disabled = busy && !canAbortDownload;
+  consentCloseBtn.disabled = busy && !canAbortDownload;
+}
+
 function setBusy(next: boolean): void {
   busy = next;
-  consentDialog.setAttribute("closedby", next ? "none" : "any");
   inspectUrlBtn.disabled = next;
   folderInput.disabled = next;
   consentConfirmBtn.disabled = next;
-  consentCancelBtn.disabled = next;
-  consentCloseBtn.disabled = next;
-  for (const btn of featuredGridEl.querySelectorAll<HTMLButtonElement>("button[data-featured-install]")) {
+  syncCancelControls();
+  for (const btn of featuredGridEl.querySelectorAll<HTMLButtonElement>("button[data-featured-install], button[data-pack-mutate]")) {
+    btn.disabled = next;
+  }
+  for (const btn of packListEl.querySelectorAll<HTMLButtonElement>("button[data-pack-mutate]")) {
     btn.disabled = next;
   }
 }
@@ -271,14 +281,13 @@ async function stageAndCommitValidatedPack(
     consentedMatchers: readonly string[];
     artEnabled: boolean;
     approvedArtOrigin: string | null;
+    requireExisting?: boolean;
     manifestBytes: Uint8Array;
     catalogBytes: Uint8Array;
     bankBytes: Uint8Array;
     spatialBytes: Uint8Array | null;
   },
 ): Promise<InstalledPackRecord> {
-  const existing = await db.getPack(opts.packKey);
-  const nextGen = (existing?.activeGen ?? 0) + 1;
   const manifestSha = await sha256Hex(opts.manifestBytes);
 
   const toStage: Omit<StagedBlobEntry, "packKey" | "gen">[] = [
@@ -310,37 +319,24 @@ async function stageAndCommitValidatedPack(
     });
   }
 
-  await db.stagePackFiles(opts.packKey, nextGen, toStage);
-
-  const now = Date.now();
-  const totalBytes = toStage.reduce((sum, f) => sum + f.bytes, 0);
-  const record: InstalledPackRecord = {
-    packKey: opts.packKey,
-    source: opts.source,
-    canonicalUrl: opts.canonicalUrl,
-    packId: opts.manifest.packId,
-    displayName: opts.manifest.displayName,
-    shortName: opts.manifest.shortName,
-    version: opts.manifest.version,
-    homepage: safeHomepageHref(opts.manifest.homepage),
-    license: opts.manifest.license,
-    cardCount: opts.cardCount,
-    twitchCategories: [...opts.consentedMatchers],
-    consentedOrigins: [...opts.consentedOrigins],
-    consentedMatchers: [...opts.consentedMatchers],
-    manifest: opts.manifest,
-    bank: opts.bank,
-    hasSpatial: opts.spatialBytes !== null,
-    activeGen: nextGen,
-    totalBytes,
-    installedAt: existing?.installedAt ?? now,
-    updatedAt: now,
-    enabled: existing?.enabled ?? true,
-    artEnabled: opts.artEnabled,
-    approvedArtOrigin: opts.artEnabled ? opts.approvedArtOrigin : null,
-  };
-
-  await db.commitPack(record);
+  const record = await withPackDbLock(() =>
+    db.commitValidatedPackFiles({
+      packKey: opts.packKey,
+      source: opts.source,
+      canonicalUrl: opts.canonicalUrl,
+      homepage: safeHomepageHref(opts.manifest.homepage),
+      manifest: opts.manifest,
+      bank: opts.bank,
+      cardCount: opts.cardCount,
+      consentedOrigins: opts.consentedOrigins,
+      consentedMatchers: opts.consentedMatchers,
+      artEnabled: opts.artEnabled,
+      approvedArtOrigin: opts.approvedArtOrigin,
+      hasSpatial: opts.spatialBytes !== null,
+      ...(opts.requireExisting ? { requireExisting: true } : {}),
+      files: toStage,
+    }),
+  );
   await notifyPacksChanged();
   return record;
 }
@@ -352,12 +348,23 @@ async function startRemoteInspect(
 ): Promise<void> {
   if (busy) return;
   hideConsent();
+  const preflightAbort = new AbortController();
+  activeFetchAbort = preflightAbort;
   setBusy(true);
   setStatus("info", "Inspecting pack manifest over HTTPS (CORS)...");
   try {
-    const pre = await preflightRemotePack(rawUrl);
+    const pre = await preflightRemotePack(rawUrl, {
+      signal: preflightAbort.signal,
+      idleTimeoutMs: REMOTE_FETCH_IDLE_TIMEOUT_MS,
+    });
+    activeFetchAbort = null;
+    syncCancelControls();
     if (!pre.ok) {
-      setStatus("error", `Pack rejected: ${formatIssues(pre.issues)}`);
+      if (preflightAbort.signal.aborted) {
+        setStatus("info", "Inspection cancelled.");
+      } else {
+        setStatus("error", `Pack rejected: ${formatIssues(pre.issues)}`);
+      }
       return;
     }
 
@@ -422,6 +429,7 @@ async function startRemoteInspect(
             consentedMatchers: pre.consent.twitchCategories,
             artEnabled: allowArt,
             approvedArtOrigin: allowArt ? parsedArtOrigin : null,
+            requireExisting: existing !== null,
             manifestBytes: pre.manifestBytes,
             catalogBytes: assets.catalogBytes,
             bankBytes: assets.bankBytes,
@@ -459,6 +467,8 @@ async function startRemoteInspect(
       approvedOrigins: readonly string[],
       activateAfter: boolean,
     ): Promise<void> => {
+      const downloadAbort = new AbortController();
+      activeFetchAbort = downloadAbort;
       setBusy(true);
       const reportProgress = (msg: string): void => {
         if (consentDialog.open) {
@@ -470,11 +480,19 @@ async function startRemoteInspect(
       reportProgress("Downloading & SHA-256 verifying pack assets...");
       try {
         const dl = await downloadRemotePackAssets(pre.manifest, pre.bank, {
+          signal: downloadAbort.signal,
+          idleTimeoutMs: REMOTE_FETCH_IDLE_TIMEOUT_MS,
           onProgress: (stage) => reportProgress(stage),
         });
+        activeFetchAbort = null;
+        syncCancelControls();
         if (!dl.ok) {
           hideConsent();
-          setStatus("error", `Download failed (existing pack unchanged): ${formatIssues(dl.issues)}`);
+          if (downloadAbort.signal.aborted) {
+            setStatus("info", "Download cancelled (existing pack unchanged).");
+          } else {
+            setStatus("error", `Download failed (existing pack unchanged): ${formatIssues(dl.issues)}`);
+          }
           return;
         }
 
@@ -498,8 +516,13 @@ async function startRemoteInspect(
         await finalizeRemoteAssets(redirectCheck.mergedOrigins, activateAfter, dl.assets);
       } catch (err) {
         hideConsent();
-        setStatus("error", `Download failed (existing pack unchanged): ${String(err)}`);
+        if (downloadAbort.signal.aborted) {
+          setStatus("info", "Download cancelled (existing pack unchanged).");
+        } else {
+          setStatus("error", `Download failed (existing pack unchanged): ${String(err)}`);
+        }
       } finally {
+        if (activeFetchAbort === downloadAbort) activeFetchAbort = null;
         setBusy(false);
       }
     };
@@ -541,6 +564,7 @@ async function startRemoteInspect(
       },
     });
   } finally {
+    activeFetchAbort = null;
     setBusy(false);
   }
 }
@@ -730,15 +754,20 @@ function renderFeaturedPacks(installedPacks: readonly InstalledPackRecord[]): vo
     } else if (installed) {
       const setActiveBtn = makeEl("button", { className: "btn btn-sm btn-secondary", text: "Set Active" });
       setActiveBtn.type = "button";
+      setActiveBtn.dataset.packMutate = "true";
+      setActiveBtn.disabled = busy;
       setActiveBtn.addEventListener("click", () => {
+        if (busy) return;
         void (async () => {
           if (!installed.enabled) {
-            const db = await openPackDb();
-            try {
-              await db.setPackEnabled(installed.packKey, true);
-            } finally {
-              db.close();
-            }
+            await withPackDbLock(async () => {
+              const db = await openPackDb();
+              try {
+                await db.setPackEnabled(installed.packKey, true);
+              } finally {
+                db.close();
+              }
+            });
             await notifyPacksChanged();
           }
           await setGlobalActivePackKey(installed.packKey);
@@ -793,8 +822,15 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
 
   const details = makeEl("div", { className: "pack-details" });
   const declaredArtOrigin = packArtOrigin(pack.manifest);
-  if (declaredArtOrigin) {
+  const artActive = declaredArtOrigin !== null && pack.artEnabled === true && pack.approvedArtOrigin === declaredArtOrigin;
+  if (artActive) {
     details.appendChild(makeEl("p", { text: `Card art host: ${declaredArtOrigin}` }));
+  } else if (declaredArtOrigin !== null) {
+    const actionHint =
+      pack.source === "local"
+        ? `re-import this pack to approve ${declaredArtOrigin}`
+        : `click Check Update to approve ${declaredArtOrigin}`;
+    details.appendChild(makeEl("p", { text: `Card art: off (${actionHint})` }));
   }
   const safeHome = safeHomepageHref(pack.homepage);
   if (safeHome) {
@@ -815,7 +851,10 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   if (isActive) {
     const pauseBtn = makeEl("button", { className: "btn btn-sm btn-active-pill", text: "Active · Pause" });
     pauseBtn.type = "button";
+    pauseBtn.dataset.packMutate = "true";
+    pauseBtn.disabled = busy;
     pauseBtn.addEventListener("click", () => {
+      if (busy) return;
       void (async () => {
         await setGlobalActivePackKey("off");
         setStatus("info", "Card hovering paused. Click Set Active on any pack to resume.");
@@ -826,15 +865,20 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   } else {
     const activateBtn = makeEl("button", { className: "btn btn-sm btn-primary", text: "Set Active" });
     activateBtn.type = "button";
+    activateBtn.dataset.packMutate = "true";
+    activateBtn.disabled = busy;
     activateBtn.addEventListener("click", () => {
+      if (busy) return;
       void (async () => {
         if (!pack.enabled) {
-          const db = await openPackDb();
-          try {
-            await db.setPackEnabled(pack.packKey, true);
-          } finally {
-            db.close();
-          }
+          await withPackDbLock(async () => {
+            const db = await openPackDb();
+            try {
+              await db.setPackEnabled(pack.packKey, true);
+            } finally {
+              db.close();
+            }
+          });
           await notifyPacksChanged();
         }
         await setGlobalActivePackKey(pack.packKey);
@@ -850,14 +894,19 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
     text: pack.enabled ? "Disable" : "Enable",
   });
   toggleBtn.type = "button";
+  toggleBtn.dataset.packMutate = "true";
+  toggleBtn.disabled = busy;
   toggleBtn.addEventListener("click", () => {
+    if (busy) return;
     void (async () => {
-      const db = await openPackDb();
-      try {
-        await db.setPackEnabled(pack.packKey, !pack.enabled);
-      } finally {
-        db.close();
-      }
+      await withPackDbLock(async () => {
+        const db = await openPackDb();
+        try {
+          await db.setPackEnabled(pack.packKey, !pack.enabled);
+        } finally {
+          db.close();
+        }
+      });
       if (pack.enabled && currentActivePackKey === pack.packKey) {
         await setGlobalActivePackKey(null);
       }
@@ -870,7 +919,10 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   if (pack.source === "remote" && pack.canonicalUrl) {
     const updateBtn = makeEl("button", { className: "btn btn-sm btn-secondary", text: "Check Update" });
     updateBtn.type = "button";
+    updateBtn.dataset.packMutate = "true";
+    updateBtn.disabled = busy;
     updateBtn.addEventListener("click", () => {
+      if (busy) return;
       void startRemoteInspect(pack.canonicalUrl!, pack);
     });
     actions.appendChild(updateBtn);
@@ -878,14 +930,19 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
 
   const removeBtn = makeEl("button", { className: "btn btn-sm btn-danger", text: "Remove" });
   removeBtn.type = "button";
+  removeBtn.dataset.packMutate = "true";
+  removeBtn.disabled = busy;
   removeBtn.addEventListener("click", () => {
+    if (busy) return;
     void (async () => {
-      const db = await openPackDb();
-      try {
-        await db.removePack(pack.packKey);
-      } finally {
-        db.close();
-      }
+      await withPackDbLock(async () => {
+        const db = await openPackDb();
+        try {
+          await db.removePack(pack.packKey);
+        } finally {
+          db.close();
+        }
+      });
       if (currentActivePackKey === pack.packKey) {
         await setGlobalActivePackKey(null);
       }
@@ -995,7 +1052,12 @@ consentConfirmBtn.addEventListener("click", () => {
 });
 
 const cancelConsentDialog = (): void => {
-  if (busy) return;
+  if (busy) {
+    if (activeFetchAbort) {
+      activeFetchAbort.abort(new Error("cancelled by user"));
+    }
+    return;
+  }
   hideConsent();
   setStatus("info", "Installation cancelled.");
 };
@@ -1003,10 +1065,13 @@ const cancelConsentDialog = (): void => {
 consentCancelBtn.addEventListener("click", cancelConsentDialog);
 consentCloseBtn.addEventListener("click", cancelConsentDialog);
 
-// Prevent dismissing the modal while a download/verification is actively running.
+// Abort active downloads on Esc instead of trapping the user in the modal.
 consentDialog.addEventListener("cancel", (ev) => {
   if (busy) {
     ev.preventDefault();
+    if (activeFetchAbort) {
+      activeFetchAbort.abort(new Error("cancelled by user"));
+    }
     return;
   }
   pendingConsent = null;
@@ -1051,19 +1116,50 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
   });
 }
 
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id) return false;
+    if (typeof message !== "object" || message === null) return false;
+    const m = message as { type?: unknown; url?: unknown };
+    if (m.type !== "open-install-url" || typeof m.url !== "string" || m.url.length === 0) return false;
+    if (busy) {
+      setStatus("info", "A pack download or check is already in progress. Finish or cancel it before opening another pack.");
+    } else {
+      urlInput.value = m.url;
+      syncUrlClearVisibility();
+      void startRemoteInspect(m.url, undefined, { clearUrlInput: true });
+    }
+    sendResponse({ ok: true });
+    return false;
+  });
+}
+
 // Boot: sweep any interrupted staging blobs, render list, and inspect ?install= handoff if present.
 void (async () => {
   syncUrlClearVisibility();
-  const db = await openPackDb();
   try {
-    await db.sweepOrphanBlobs();
-  } finally {
-    db.close();
+    await withPackDbLock(async () => {
+      const db = await openPackDb();
+      try {
+        await db.sweepOrphanBlobs();
+      } finally {
+        db.close();
+      }
+    });
+    await renderAll();
+  } catch (err) {
+    storageSummaryEl.textContent = "Storage unavailable";
+    setStatus("error", `Failed to open pack storage: ${String(err)}`);
+    return;
   }
-  await renderAll();
 
   const installParam = new URLSearchParams(window.location.search).get("install");
   if (installParam) {
+    try {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.hash}`);
+    } catch {
+      // ignore history errors
+    }
     urlInput.value = installParam;
     syncUrlClearVisibility();
     await startRemoteInspect(installParam, undefined, { clearUrlInput: true });

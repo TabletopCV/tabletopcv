@@ -1239,11 +1239,15 @@ export async function validatePackCatalog(
   return { issues, cardIds: issues.length === 0 ? cardIds : null };
 }
 
-/** Verify bank bytes (cap, size, SHA-256, pre-allocation binary header checks, dim/model parity). */
+/** Verify bank bytes (cap, size, SHA-256, pre-allocation binary header checks, dim/model/version/tau parity). */
 export async function validatePackBankBytes(
   bytes: Uint8Array,
   bankRef: PackBankEntry,
-  opts: { catalogCardIds?: Iterable<string>; digestSha256Hex?: (buf: ArrayBuffer) => Promise<string> } = {},
+  opts: {
+    catalogCardIds?: Iterable<string>;
+    digestSha256Hex?: (buf: ArrayBuffer) => Promise<string>;
+    expectedPreprocessing?: string;
+  } = {},
 ): Promise<PackIssue[]> {
   const digest = opts.digestSha256Hex ?? sha256HexWebCrypto;
   const issues = await verifySizeAndHash(bytes, bankRef.bytes, bankRef.sha256, PACK_LIMITS.bankBytes, "bank", digest);
@@ -1286,6 +1290,13 @@ export async function validatePackBankBytes(
     if (!bank) return [{ code: "ASSET_MISMATCH", path: "bank", message: "JSON bank failed vector validation" }];
   }
 
+  if (!isInt(bank.version) || bank.version < 1) {
+    issues.push({
+      code: "ASSET_MISMATCH",
+      path: "bank.version",
+      message: `bank version ${JSON.stringify(bank.version)} must be a positive integer`,
+    });
+  }
   if (bank.dim !== bankRef.dim) {
     issues.push({ code: "ASSET_MISMATCH", path: "bank.dim", message: `bank dim ${bank.dim} != manifest ${bankRef.dim}` });
   }
@@ -1294,6 +1305,21 @@ export async function validatePackBankBytes(
       code: "ASSET_MISMATCH",
       path: "bank.recognizerId",
       message: `bank model ${JSON.stringify(bank.model)} != manifest ${JSON.stringify(bankRef.recognizerId)}`,
+    });
+  }
+  if (opts.expectedPreprocessing !== undefined && bank.preprocessing !== opts.expectedPreprocessing) {
+    issues.push({
+      code: "ASSET_MISMATCH",
+      path: "bank.preprocessing",
+      message: `bank preprocessing ${JSON.stringify(bank.preprocessing)} != expected ${JSON.stringify(opts.expectedPreprocessing)}`,
+    });
+  }
+  const effectiveTau = clampPackAccept(bankRef.acceptTau, bankRef.acceptDelta).acceptTau;
+  if (bank.tau !== null && bank.tau !== effectiveTau) {
+    issues.push({
+      code: "ASSET_MISMATCH",
+      path: "bank.tau",
+      message: `bank records tau ${bank.tau}, accept.tau is ${effectiveTau}`,
     });
   }
   if (opts.catalogCardIds !== undefined) {
@@ -1346,10 +1372,45 @@ export interface FetchVerifiedPackOptions {
   readonly forbidOnnx?: boolean;
   readonly fetchFn?: typeof fetch;
   readonly digestSha256Hex?: (buf: ArrayBuffer) => Promise<string>;
+  /** Optional caller abort signal (e.g. Cancel button). */
+  readonly signal?: AbortSignal;
+  /** Maximum idle wait (ms) for initial headers or between streamed body chunks. Default 30_000. */
+  readonly idleTimeoutMs?: number;
+}
+
+const DEFAULT_FETCH_IDLE_TIMEOUT_MS = 30_000;
+
+function abortMessage(reason: unknown): string {
+  if (reason instanceof Error && reason.message) return reason.message;
+  if (typeof reason === "string" && reason.length > 0) return reason;
+  return "fetch aborted";
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error("fetch aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason ?? new Error("fetch aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** Stream-fetch a remote pack asset, enforcing HTTPS-only redirects, decoded byte caps,
- *  CORS validation (`mode: "cors"`), exact byte length, and SHA-256 before returning. */
+ *  CORS validation (`mode: "cors"`), idle timeout / abort signal, exact byte length, and SHA-256
+ *  before returning. */
 export async function fetchVerifiedPackBytes(
   url: string,
   path: string,
@@ -1358,80 +1419,72 @@ export async function fetchVerifiedPackBytes(
   const urlErr = validatePackHttpsUrl(url, path, { forbidOnnx: opts.forbidOnnx ?? true });
   if (urlErr) return { ok: false, issue: urlErr };
 
-  const fetchImpl = opts.fetchFn ?? fetch;
-  let resp: Response;
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      issue: { code: "FETCH_ERROR", path, message: `fetch cancelled: ${abortMessage(opts.signal.reason)}` },
+    };
+  }
+
+  const idleTimeoutMs =
+    typeof opts.idleTimeoutMs === "number" && Number.isFinite(opts.idleTimeoutMs) && opts.idleTimeoutMs > 0
+      ? opts.idleTimeoutMs
+      : DEFAULT_FETCH_IDLE_TIMEOUT_MS;
+
+  const controller = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const armIdleTimer = (): void => {
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`fetch timed out after ${idleTimeoutMs} ms`));
+    }, idleTimeoutMs);
+  };
+  const onCallerAbort = (): void => {
+    controller.abort(opts.signal?.reason ?? new Error("fetch cancelled"));
+  };
+  opts.signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+  const formatFetchAbort = (err: unknown): PackIssue => {
+    if (timedOut) {
+      return { code: "FETCH_ERROR", path, message: `fetch timed out after ${idleTimeoutMs} ms` };
+    }
+    if (controller.signal.aborted) {
+      return { code: "FETCH_ERROR", path, message: `fetch cancelled: ${abortMessage(controller.signal.reason)}` };
+    }
+    return { code: "FETCH_ERROR", path, message: `fetch failed (network error or blocked by CORS): ${String(err)}` };
+  };
+
   try {
-    resp = await fetchImpl(url, {
-      mode: "cors",
-      redirect: "follow",
-      credentials: "omit",
-      referrerPolicy: "no-referrer",
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      issue: { code: "FETCH_ERROR", path, message: `fetch failed (network error or blocked by CORS): ${String(err)}` },
-    };
-  }
-
-  if (opts.requireCorsWildcard && (resp.type === "opaque" || resp.type === "opaqueredirect")) {
+    const fetchImpl = opts.fetchFn ?? fetch;
+    let resp: Response;
+    armIdleTimer();
     try {
-      await resp.body?.cancel();
-    } catch {
-      // ignore cancel errors
+      resp = await raceWithAbort(
+        fetchImpl(url, {
+          mode: "cors",
+          redirect: "follow",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          signal: controller.signal,
+        }),
+        controller.signal,
+      );
+    } catch (err) {
+      return { ok: false, issue: formatFetchAbort(err) };
+    } finally {
+      clearIdleTimer();
     }
-    return {
-      ok: false,
-      issue: {
-        code: "CORS_MISSING",
-        path,
-        message: `received ${resp.type} response; remote pack host must send Access-Control-Allow-Origin: *`,
-      },
-    };
-  }
 
-  if (!resp.ok) {
-    return { ok: false, issue: { code: "FETCH_ERROR", path, message: `HTTP ${resp.status}` } };
-  }
-
-  // Verify final redirect URL stays HTTPS on a public non-IP host (e.g., HF resolve -> us.aws.cdn.hf.co).
-  const finalUrl = resp.url || url;
-  const finalErr = validatePackHttpsUrl(finalUrl, path, { forbidOnnx: opts.forbidOnnx ?? true });
-  if (finalErr) {
-    try {
-      await resp.body?.cancel();
-    } catch {
-      // ignore cancel errors
-    }
-    return { ok: false, issue: finalErr };
-  }
-
-  if (opts.requireCorsWildcard) {
-    const acao = resp.headers?.get("access-control-allow-origin")?.trim() || null;
-    const rawOrigin = typeof globalThis.location?.origin === "string" ? globalThis.location.origin.trim() : "";
-    const pageOrigin = rawOrigin !== "" && rawOrigin !== "null" ? rawOrigin : null;
-    const allowedEcho = resp.type === "cors" && pageOrigin !== null && acao === pageOrigin;
-    if (acao !== null) {
-      if (acao !== "*" && !allowedEcho) {
-        try {
-          await resp.body?.cancel();
-        } catch {
-          // ignore cancel errors
-        }
-        return {
-          ok: false,
-          issue: {
-            code: "CORS_MISSING",
-            path,
-            message: `expected Access-Control-Allow-Origin: *${pageOrigin ? ` or ${pageOrigin}` : ""} (got ${JSON.stringify(acao)})`,
-          },
-        };
-      }
-    } else if (resp.type !== "cors") {
-      // Per the Fetch Living Standard, Access-Control-Allow-Origin is not a CORS-safelisted
-      // response header, so browsers strip it from JS resp.headers after enforcing CORS natively
-      // on cross-origin mode:"cors" fetches (resp.type === "cors"). Non-browser / same-origin
-      // responses ("default" / "basic") must expose Access-Control-Allow-Origin: * explicitly.
+    if (opts.requireCorsWildcard && (resp.type === "opaque" || resp.type === "opaqueredirect")) {
       try {
         await resp.body?.cancel();
       } catch {
@@ -1442,66 +1495,145 @@ export async function fetchVerifiedPackBytes(
         issue: {
           code: "CORS_MISSING",
           path,
-          message: `expected Access-Control-Allow-Origin: * (got null; response type ${JSON.stringify(resp.type ?? null)})`,
+          message: `received ${resp.type} response; remote pack host must send Access-Control-Allow-Origin: *`,
         },
       };
     }
-  }
 
-  const hardLimit = opts.expectedBytes !== undefined ? Math.min(opts.maxBytes, opts.expectedBytes) : opts.maxBytes;
-  let bytes: Uint8Array;
-  if (resp.body && typeof resp.body.getReader === "function") {
-    const reader = resp.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        total += value.byteLength;
-        if (total > hardLimit) {
-          await reader.cancel();
-          const code: PackErrorCode = total > opts.maxBytes ? "BYTE_CAP_EXCEEDED" : "BYTE_MISMATCH";
+    if (!resp.ok) {
+      return { ok: false, issue: { code: "FETCH_ERROR", path, message: `HTTP ${resp.status}` } };
+    }
+
+    // Verify final redirect URL stays HTTPS on a public non-IP host (e.g., HF resolve -> us.aws.cdn.hf.co).
+    const finalUrl = resp.url || url;
+    const finalErr = validatePackHttpsUrl(finalUrl, path, { forbidOnnx: opts.forbidOnnx ?? true });
+    if (finalErr) {
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+      return { ok: false, issue: finalErr };
+    }
+
+    if (opts.requireCorsWildcard) {
+      const acao = resp.headers?.get("access-control-allow-origin")?.trim() || null;
+      const rawOrigin = typeof globalThis.location?.origin === "string" ? globalThis.location.origin.trim() : "";
+      const pageOrigin = rawOrigin !== "" && rawOrigin !== "null" ? rawOrigin : null;
+      const allowedEcho = resp.type === "cors" && pageOrigin !== null && acao === pageOrigin;
+      if (acao !== null) {
+        if (acao !== "*" && !allowedEcho) {
+          try {
+            await resp.body?.cancel();
+          } catch {
+            // ignore cancel errors
+          }
           return {
             ok: false,
-            issue: { code, path, message: `streamed decoded size exceeded limit ${hardLimit} bytes` },
+            issue: {
+              code: "CORS_MISSING",
+              path,
+              message: `expected Access-Control-Allow-Origin: *${pageOrigin ? ` or ${pageOrigin}` : ""} (got ${JSON.stringify(acao)})`,
+            },
           };
         }
-        chunks.push(value);
+      } else if (resp.type !== "cors") {
+        // Per the Fetch Living Standard, Access-Control-Allow-Origin is not a CORS-safelisted
+        // response header, so browsers strip it from JS resp.headers after enforcing CORS natively
+        // on cross-origin mode:"cors" fetches (resp.type === "cors"). Non-browser / same-origin
+        // responses ("default" / "basic") must expose Access-Control-Allow-Origin: * explicitly.
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        return {
+          ok: false,
+          issue: {
+            code: "CORS_MISSING",
+            path,
+            message: `expected Access-Control-Allow-Origin: * (got null; response type ${JSON.stringify(resp.type ?? null)})`,
+          },
+        };
       }
-    } finally {
-      reader.releaseLock();
     }
-    bytes = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      bytes.set(c, off);
-      off += c.byteLength;
-    }
-  } else {
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength > opts.maxBytes) {
-      return { ok: false, issue: { code: "BYTE_CAP_EXCEEDED", path, message: `${buf.byteLength} bytes exceeds hard cap ${opts.maxBytes}` } };
-    }
-    bytes = new Uint8Array(buf);
-  }
 
-  if (opts.expectedBytes !== undefined && bytes.byteLength !== opts.expectedBytes) {
-    return {
-      ok: false,
-      issue: { code: "BYTE_MISMATCH", path, message: `got ${bytes.byteLength} bytes, manifest declares ${opts.expectedBytes}` },
-    };
-  }
-  if (opts.expectedSha256 !== undefined) {
-    const digest = opts.digestSha256Hex ?? sha256HexWebCrypto;
-    const actualSha = await digest(toArrayBuffer(bytes));
-    if (actualSha !== opts.expectedSha256) {
+    const hardLimit = opts.expectedBytes !== undefined ? Math.min(opts.maxBytes, opts.expectedBytes) : opts.maxBytes;
+    let bytes: Uint8Array;
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          armIdleTimer();
+          let step: ReadableStreamReadResult<Uint8Array>;
+          try {
+            step = await raceWithAbort(reader.read(), controller.signal);
+          } catch (err) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: false, issue: formatFetchAbort(err) };
+          } finally {
+            clearIdleTimer();
+          }
+          if (step.done) break;
+          if (!step.value) continue;
+          total += step.value.byteLength;
+          if (total > hardLimit) {
+            await reader.cancel();
+            const code: PackErrorCode = total > opts.maxBytes ? "BYTE_CAP_EXCEEDED" : "BYTE_MISMATCH";
+            return {
+              ok: false,
+              issue: { code, path, message: `streamed decoded size exceeded limit ${hardLimit} bytes` },
+            };
+          }
+          chunks.push(step.value);
+        }
+      } finally {
+        clearIdleTimer();
+        reader.releaseLock();
+      }
+      bytes = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        bytes.set(c, off);
+        off += c.byteLength;
+      }
+    } else {
+      armIdleTimer();
+      let buf: ArrayBuffer;
+      try {
+        buf = await raceWithAbort(resp.arrayBuffer(), controller.signal);
+      } catch (err) {
+        return { ok: false, issue: formatFetchAbort(err) };
+      } finally {
+        clearIdleTimer();
+      }
+      if (buf.byteLength > opts.maxBytes) {
+        return { ok: false, issue: { code: "BYTE_CAP_EXCEEDED", path, message: `${buf.byteLength} bytes exceeds hard cap ${opts.maxBytes}` } };
+      }
+      bytes = new Uint8Array(buf);
+    }
+
+    if (opts.expectedBytes !== undefined && bytes.byteLength !== opts.expectedBytes) {
       return {
         ok: false,
-        issue: { code: "BAD_SHA256", path, message: `sha256 ${actualSha} does not match manifest ${opts.expectedSha256}` },
+        issue: { code: "BYTE_MISMATCH", path, message: `got ${bytes.byteLength} bytes, manifest declares ${opts.expectedBytes}` },
       };
     }
+    if (opts.expectedSha256 !== undefined) {
+      const digest = opts.digestSha256Hex ?? sha256HexWebCrypto;
+      const actualSha = await digest(toArrayBuffer(bytes));
+      if (actualSha !== opts.expectedSha256) {
+        return {
+          ok: false,
+          issue: { code: "BAD_SHA256", path, message: `sha256 ${actualSha} does not match manifest ${opts.expectedSha256}` },
+        };
+      }
+    }
+    return { ok: true, bytes, finalUrl };
+  } finally {
+    clearIdleTimer();
+    opts.signal?.removeEventListener("abort", onCallerAbort);
   }
-  return { ok: true, bytes, finalUrl };
 }
