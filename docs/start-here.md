@@ -3,17 +3,21 @@
 # Start here
 
 TabletopCV finds trading cards in a video frame and names them using shared universal
-zero-shot models (`v0.20.0`), so viewers can hover cards on YouTube and Twitch or build
+zero-shot models (`v0.24.0`), so viewers can hover cards on YouTube and Twitch or build
 local overlays and VOD tools for any TCG without training from scratch. Pick the line that
 fits you.
 
 ## Where to go
 
-1. **Just curious?** Open the [hosted demo](https://tabletop.cv/demo/) or browse
-   [Game Packs](https://tabletop.cv/packs/): nothing to install. Hover the toy game's example
-   table, drop a screenshot or a video of a One Piece Card Game match, or pick **Your game**
-   and choose a release folder on your computer. The models run in your browser.
-2. **You have a list of your game's cards, such as a spreadsheet, and their images?** Put them
+1. **Just curious?** Open [Studio](https://tabletop.cv/studio/) or browse
+   [Game Packs](https://tabletop.cv/packs/): nothing to install. Play a recorded sample match,
+   drop a clip or photo, point a webcam at your table, or load a local pack folder. The models
+   run locally in your browser.
+2. **Want live OBS overlays or a local HTTP API?** Run [`tabletopcv bridge`](bridge.md) for a
+   transparent OBS Browser Source (`/overlay`) and live producer desk (`/desk`), or run
+   [`tabletopcv serve`](serve.md) for a local REST & OpenAPI 3.1 server (`POST /v1/recognize`,
+   `POST /v1/timeline`) with zero cloud fees.
+3. **You have a list of your game's cards, such as a spreadsheet, and their images?** Put them
    and a video in `my-game` in your Downloads folder (`cards.csv`, `images/`, `video.mp4`);
    then three lines, after the two folders, take you to card names, a report, and a ready-to-import
    `tabletopcv-pack.json` v1 pack ([Your game](your-game.md) has the details and the steps
@@ -35,13 +39,13 @@ fits you.
    (`images/HD/x.jpg`). The [quickstart](quickstart.md) shows the tools on a toy game.
    Lost between steps? `tabletopcv next "$GAME"` says where you are and what to do next, with
    the command to paste.
-3. **Names show on your video?** Package your game as a portable
+4. **Names show on your video?** Package your game as a portable
    [Game Pack v1](pack-spec.md) (`tabletopcv pack build`) for the built-in TabletopCV Chrome
    extension (`extension/`), or build your own standalone browser extension:
    [Extension](extension.md).
-4. **They don't, or too few?** Train both models for your game: [Train](train.md). Be ready for
+5. **They don't, or too few?** Train both models for your game: [Train](train.md). Be ready for
    a GPU (a rented one will do), some labeling and about a weekend.
-5. **You want numbers you can publish?** Calibrate, then score held-out recordings once:
+6. **You want numbers you can publish?** Calibrate, then score held-out recordings once:
    [Measure](measure.md).
 
 A coding agent follows the same path in [AGENTS.md](../AGENTS.md). Building a web app, OBS
