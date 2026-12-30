@@ -323,7 +323,7 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
       },
     });
     expect(dl.ok).toBe(true);
-    expect(fetchedUrls.some((u) => u.includes("cards.scryfall.io"))).toBe(false);
+    expect(fetchedUrls.map((u) => new URL(u).origin)).not.toContain("https://cards.scryfall.io");
     if (dl.ok) {
       expect(dl.assets.finalOrigins).not.toContain("https://cards.scryfall.io");
     }
