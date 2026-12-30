@@ -4,6 +4,39 @@
 
 Run TabletopCV as a local HTTP service with zero extra Python dependencies beyond `tabletopcv` itself. Load one or more portable Game Pack v1 folders (`--pack`) with shared universal weights (`--weights`), or load full release folders (`--release`), and call it from any language.
 
+## At a glance
+
+Send any JPEG, PNG, or WebP frame to `POST /v1/recognize` on `127.0.0.1:8787` and get recognized card names, IDs, 4-corner quads, angles, and detected hands back:
+
+```sh
+curl -sS -X POST "http://127.0.0.1:8787/v1/recognize" \
+  -H "Content-Type: image/jpeg" \
+  --data-binary @frame.jpg
+```
+
+```json
+{
+  "game": "riftbound",
+  "cards": [
+    {
+      "cardId": "VEN-068A",
+      "name": "Jayce, Brilliant Inventor",
+      "quad": [[1115.6, 16.1], [1268.2, 29.4], [1254.3, 233.8], [1102.3, 221.2]],
+      "angleDeg": 3.8,
+      "score": 0.849,
+      "margin": 0.29
+    }
+  ],
+  "hands": [
+    {
+      "quad": [[151.5, 572.9], [532.0, 534.2], [500.6, 825.5], [127.3, 859.2]],
+      "score": 0.747
+    }
+  ],
+  "rejectedCount": 2
+}
+```
+
 ## Quick start
 
 1. Install TabletopCV (add `[video]` if you plan to call `POST /v1/timeline`):
