@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared constants and pinned model asset metadata for TabletopCV Chrome Mode A v0.1.
+// Shared constants, featured reference pack catalog, and pinned model metadata for TabletopCV Chrome Mode A v0.1.
 
 import { PACK_LIMITS, UNIVERSAL_MODEL_PROFILE } from "@tabletopcv/pack";
 
@@ -24,6 +24,18 @@ export const SUPPORTED_MODEL_PROFILE = UNIVERSAL_MODEL_PROFILE;
 /** Hard watchdog timeout (ms) before terminating an isolated untrusted-pack parse worker. */
 export const PARSE_WORKER_TIMEOUT_MS = 15_000;
 
+/** Hover card scale range (percentage of default tooltip dimensions). */
+export const CARD_SIZE_MIN = 70;
+export const CARD_SIZE_MAX = 140;
+export const CARD_SIZE_STEP = 10;
+export const CARD_SIZE_DEFAULT = 100;
+
+export function clampCardSizePct(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return CARD_SIZE_DEFAULT;
+  const snapped = Math.round(raw / CARD_SIZE_STEP) * CARD_SIZE_STEP;
+  return Math.max(CARD_SIZE_MIN, Math.min(CARD_SIZE_MAX, snapped));
+}
+
 /** Defensive Mode A pre-allocation ceilings applied inside the isolated parse worker. */
 export const MODE_A_PARSE_CEILINGS = Object.freeze({
   manifestBytes: PACK_LIMITS.manifestBytes,
@@ -43,9 +55,83 @@ export const MODE_A_PARSE_CEILINGS = Object.freeze({
 export const STORAGE_KEYS = Object.freeze({
   enabled: "enabled",
   keepCard: "keepCard",
+  activePackKey: "tabletopcv.activePackKey.v1",
+  cardSizePct: "tabletopcv.cardSizePct.v1",
+  twitchAutoMatch: "tabletopcv.twitchAutoMatch.v1",
   channelPrefs: "tabletopcv.channelPrefs.v1",
   packRevision: "tabletopcv.packRevision.v1",
 });
+
+export interface FeaturedReferencePack {
+  readonly packId: string;
+  readonly displayName: string;
+  readonly cardCountLabel: string;
+  readonly indexLabel: string;
+  readonly artLabel: string;
+  readonly hasArt: boolean;
+  readonly manifestUrl: string;
+}
+
+const HF_DEMO_PACKS_BASE =
+  "https://huggingface.co/ryangdev/tabletopcv-demo-v024/resolve/6559a54e1a5aae57440b60dd542c310d7ff75661";
+
+/** Built-in directory of official reference packs (all include full card art; each opens the HTTPS Consent Card). */
+export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object.freeze([
+  Object.freeze({
+    packId: "riftbound",
+    displayName: "Riftbound",
+    cardCountLabel: "1,534 cards",
+    indexLabel: "Vector + spatial",
+    artLabel: "RiftSight art",
+    hasArt: true,
+    manifestUrl: `${HF_DEMO_PACKS_BASE}/riftbound-pack.json`,
+  }),
+  Object.freeze({
+    packId: "mtg",
+    displayName: "Magic: The Gathering",
+    cardCountLabel: "54,091 cards",
+    indexLabel: "Vector index",
+    artLabel: "Scryfall art",
+    hasArt: true,
+    manifestUrl: `${HF_DEMO_PACKS_BASE}/mtg-pack.json`,
+  }),
+  Object.freeze({
+    packId: "pokemon",
+    displayName: "Pokémon TCG",
+    cardCountLabel: "19,800 cards",
+    indexLabel: "Vector index",
+    artLabel: "TCGdex art",
+    hasArt: true,
+    manifestUrl: `${HF_DEMO_PACKS_BASE}/pokemon-pack.json`,
+  }),
+  Object.freeze({
+    packId: "lorcana",
+    displayName: "Disney Lorcana",
+    cardCountLabel: "3,515 cards",
+    indexLabel: "Vector index",
+    artLabel: "Lorcast art",
+    hasArt: true,
+    manifestUrl: `${HF_DEMO_PACKS_BASE}/lorcana-pack.json`,
+  }),
+  Object.freeze({
+    packId: "onepiece",
+    displayName: "One Piece Card Game",
+    cardCountLabel: "5,880 cards",
+    indexLabel: "Vector + spatial",
+    artLabel: "Kenbunshoku art",
+    hasArt: true,
+    manifestUrl: `${HF_DEMO_PACKS_BASE}/onepiece-pack.json`,
+  }),
+  Object.freeze({
+    packId: "yugioh",
+    displayName: "Yu-Gi-Oh!",
+    cardCountLabel: "14,639 cards",
+    indexLabel: "Vector index",
+    artLabel: "DuelSight art",
+    hasArt: true,
+    manifestUrl: `${HF_DEMO_PACKS_BASE}/yugioh-pack.json`,
+  }),
+]);
 
 /** Pinned universal v0.24.0 ONNX weights (mirrors cardvision/release_assets.py). */
 export const PINNED_WEIGHTS = Object.freeze({

@@ -9,7 +9,12 @@ const FIRST_SIZE = { width: 220, height: 56 };
 const GAP = 12;
 const CORNER_RADIUS = 12;
 
-export function createCardViewAdapter(): ViewAdapter {
+export interface CardViewAdapterOptions {
+  /** Optional ephemeral callback fired whenever a card becomes the current hovered card. */
+  readonly onCardShown?: (card: { readonly cardId: string; readonly name: string }) => void;
+}
+
+export function createCardViewAdapter(opts: CardViewAdapterOptions = {}): ViewAdapter {
   let frame: ViewFrame | null = null;
   let ready = false;
   let told: { cardId: string; name: string; held: boolean; seq: number } | null = null;
@@ -52,6 +57,7 @@ export function createCardViewAdapter(): ViewAdapter {
       if (!frame || !ready) return false;
       const held = card.held === true;
       if (!told || told.cardId !== card.cardId || told.name !== card.name || told.held !== held) {
+        const isNewIdentity = !told || told.cardId !== card.cardId || told.name !== card.name;
         seq += 1;
         told = { cardId: card.cardId, name: card.name, held, seq };
         sized = null;
@@ -66,6 +72,9 @@ export function createCardViewAdapter(): ViewAdapter {
         if (!ok) {
           told = null;
           return false;
+        }
+        if (isNewIdentity) {
+          opts.onCardShown?.({ cardId: card.cardId, name: card.name });
         }
       }
       if (!sized || sized.cardId !== card.cardId || sized.seq !== told.seq) return false;

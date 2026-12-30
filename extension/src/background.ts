@@ -6,13 +6,36 @@
 //     manager.html?install=... for explicit Consent Card review; NEVER installs silently).
 //   - Serve installed pack metadata (MatchablePack[]) from extension-origin IndexedDB to content
 //     scripts on youtube.com / twitch.tv.
-//   - Sweep orphaned staged IndexedDB blobs on install/startup and prune channel prefs on removal.
+//   - Serialize packRevision/storage mutations so concurrent updates never drop a revision bump.
+//   - Sweep orphaned staged IndexedDB blobs and clear stale built-in toy selections on install.
 
-import { EXTERNAL_CONNECTABLE_ORIGIN, STORAGE_KEYS } from "./constants.js";
+import { packArtOrigin } from "@tabletopcv/pack";
+
+import { BUILTIN_TOY_PACK_KEY, EXTERNAL_CONNECTABLE_ORIGIN, STORAGE_KEYS } from "./constants.js";
 import { openPackDb } from "./db.js";
 import { type InternalMessage, parseExternalSiteMessage } from "./messages.js";
 import { canonicalizePackUrl } from "./pack-verify.js";
 import { type ChannelPackPrefs, type MatchablePack, pruneRemovedPackFromPrefs } from "./stream-match.js";
+
+/** Promise queue that strictly serializes read-modify-write storage/IDB mutations. */
+export function createMutationQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = tail.then(fn, fn);
+    tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+}
+
+export interface StorageLike {
+  get(keys: string[]): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+}
+
+const enqueueStorageMutation = createMutationQueue();
 
 /** Open an extension page tab, or focus/update an existing one matching `basePath`. */
 async function openOrFocusExtensionPage(basePath: string, query = ""): Promise<void> {
@@ -54,37 +77,82 @@ export async function handleExternalSiteMessage(
   return { ok: true, openedManager: true };
 }
 
-async function listMatchablePacks(): Promise<MatchablePack[]> {
-  const db = await openPackDb();
-  try {
-    const packs = await db.listPacks();
-    return packs.map((p) => ({
-      packKey: p.packKey,
-      displayName: p.displayName,
-      enabled: p.enabled,
-      twitchCategories: p.twitchCategories,
-    }));
-  } finally {
-    db.close();
-  }
-}
-
-async function handlePacksChanged(removedPackKey?: string): Promise<void> {
-  const stored = await chrome.storage.local.get([STORAGE_KEYS.channelPrefs, STORAGE_KEYS.packRevision]);
+/** Atomically bump `packRevision` and prune removed pack references inside a serialized queue. */
+export async function bumpPackRevision(storage: StorageLike, removedPackKey?: string): Promise<number> {
+  const stored = await storage.get([
+    STORAGE_KEYS.channelPrefs,
+    STORAGE_KEYS.packRevision,
+    STORAGE_KEYS.activePackKey,
+  ]);
   const rawRev = stored[STORAGE_KEYS.packRevision];
   const prevRev = typeof rawRev === "number" ? rawRev : 0;
-  const updates: Record<string, unknown> = { [STORAGE_KEYS.packRevision]: prevRev + 1 };
+  const nextRev = prevRev + 1;
+  const updates: Record<string, unknown> = { [STORAGE_KEYS.packRevision]: nextRev };
   if (removedPackKey) {
     const rawPrefs = stored[STORAGE_KEYS.channelPrefs];
     const prefs: ChannelPackPrefs =
       typeof rawPrefs === "object" && rawPrefs !== null && !Array.isArray(rawPrefs) ? (rawPrefs as ChannelPackPrefs) : {};
     updates[STORAGE_KEYS.channelPrefs] = pruneRemovedPackFromPrefs(prefs, removedPackKey);
+    if (stored[STORAGE_KEYS.activePackKey] === removedPackKey) {
+      updates[STORAGE_KEYS.activePackKey] = null;
+    }
   }
-  await chrome.storage.local.set(updates);
+  await storage.set(updates);
+  return nextRev;
+}
+
+/** Clear any legacy `builtin:toy-game` selection left in storage from earlier versions. */
+export async function clearStaleBuiltinToySelection(storage: StorageLike): Promise<boolean> {
+  const stored = await storage.get([STORAGE_KEYS.activePackKey, STORAGE_KEYS.channelPrefs]);
+  const updates: Record<string, unknown> = {};
+  if (stored[STORAGE_KEYS.activePackKey] === BUILTIN_TOY_PACK_KEY) {
+    updates[STORAGE_KEYS.activePackKey] = null;
+  }
+  const rawPrefs = stored[STORAGE_KEYS.channelPrefs];
+  if (typeof rawPrefs === "object" && rawPrefs !== null && !Array.isArray(rawPrefs)) {
+    const prefs = rawPrefs as ChannelPackPrefs;
+    const pruned = pruneRemovedPackFromPrefs(prefs, BUILTIN_TOY_PACK_KEY);
+    if (Object.keys(pruned).length !== Object.keys(prefs).length) {
+      updates[STORAGE_KEYS.channelPrefs] = pruned;
+    }
+  }
+  if (Object.keys(updates).length === 0) return false;
+  await storage.set(updates);
+  return true;
+}
+
+async function listMatchablePacks(): Promise<MatchablePack[]> {
+  const db = await openPackDb();
+  try {
+    const packs = await db.listPacks();
+    return packs.map((p) => {
+      const declaredArtOrigin = packArtOrigin(p.manifest);
+      const artOn = declaredArtOrigin !== null && p.artEnabled === true && p.approvedArtOrigin === declaredArtOrigin;
+      return {
+        packKey: p.packKey,
+        displayName: p.displayName,
+        shortName: p.shortName,
+        cardCount: p.cardCount,
+        enabled: p.enabled,
+        twitchCategories: p.twitchCategories,
+        artOrigin: declaredArtOrigin,
+        artEnabled: artOn,
+      };
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function handlePacksChanged(removedPackKey?: string): Promise<void> {
+  return enqueueStorageMutation(async () => {
+    await bumpPackRevision(chrome.storage.local, removedPackKey);
+  });
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime) {
   chrome.runtime.onInstalled.addListener(() => {
+    void enqueueStorageMutation(() => clearStaleBuiltinToySelection(chrome.storage.local)).catch(() => undefined);
     void openPackDb()
       .then(async (db) => {
         try {

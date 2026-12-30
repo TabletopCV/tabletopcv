@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import {
+  canBypassUpdateConsent,
   canonicalizePackUrl,
   diffConsent,
   diffPreflightConsent,
@@ -17,7 +18,6 @@ import {
   isHuggingFaceCdnOrigin,
   preflightRemotePack,
   remotePackKey,
-  resolveInitialArtConsent,
   resolveInstallApprovedOrigins,
   safeHomepageHref,
 } from "../src/pack-verify.js";
@@ -642,67 +642,55 @@ describe("pack-verify: H1/H2/H3 remote fetch & Consent Card diffs", () => {
     expect(unchanged.artOriginChanged).toBeNull();
   });
 
-  it("never pre-checks card art on updates when artOrigin is added or changed, and verifies approvedArtOrigin parity", () => {
-    // Fresh install of a template pack defaults checked (disclosed on Consent Card).
+  it("canBypassUpdateConsent only skips the Consent Card when diff is clean and card art host was already approved", () => {
+    // Any diff (origins, matchers, or artOrigin change) MUST show the Consent Card.
     expect(
-      resolveInitialArtConsent({
-        artMode: "template",
-        artOrigin: "https://cards.scryfall.io",
-        existing: null,
-        prevDeclaredArtOrigin: null,
-        artOriginChanged: false,
+      canBypassUpdateConsent({
+        diffChanged: true,
+        nextArtOrigin: "https://cards.scryfall.io",
+        existingArtEnabled: true,
+        existingApprovedArtOrigin: "https://cards.scryfall.io",
+      }),
+    ).toBe(false);
+
+    // Previously opted-out pack (`artEnabled: false`) MUST re-show Consent Card before enabling art.
+    expect(
+      canBypassUpdateConsent({
+        diffChanged: false,
+        nextArtOrigin: "https://cards.scryfall.io",
+        existingArtEnabled: false,
+        existingApprovedArtOrigin: null,
+      }),
+    ).toBe(false);
+
+    // Stale or mismatched `approvedArtOrigin` MUST re-show Consent Card.
+    expect(
+      canBypassUpdateConsent({
+        diffChanged: false,
+        nextArtOrigin: "https://cards.scryfall.io",
+        existingArtEnabled: true,
+        existingApprovedArtOrigin: "https://stale.example.com",
+      }),
+    ).toBe(false);
+
+    // Unchanged pack with matching `approvedArtOrigin` and `artEnabled: true` may update silently.
+    expect(
+      canBypassUpdateConsent({
+        diffChanged: false,
+        nextArtOrigin: "https://cards.scryfall.io",
+        existingArtEnabled: true,
+        existingApprovedArtOrigin: "https://CARDS.SCRYFALL.IO",
       }),
     ).toBe(true);
 
-    // Update adding a new art host to a previously namesOnly pack MUST default unchecked.
+    // Unchanged pack with no declared art host may update silently.
     expect(
-      resolveInitialArtConsent({
-        artMode: "template",
-        artOrigin: "https://cards.scryfall.io",
-        existing: { artEnabled: false, approvedArtOrigin: null },
-        prevDeclaredArtOrigin: null,
-        artOriginChanged: true,
-      }),
-    ).toBe(false);
-
-    // Update swapping host A -> host B MUST default unchecked even if host A was approved.
-    expect(
-      resolveInitialArtConsent({
-        artMode: "template",
-        artOrigin: "https://other.example.com",
-        existing: { artEnabled: true, approvedArtOrigin: "https://cards.scryfall.io" },
-        prevDeclaredArtOrigin: "https://cards.scryfall.io",
-        artOriginChanged: true,
-      }),
-    ).toBe(false);
-
-    // Update with unchanged art host preserves opt-out (false) and opt-in (only when approvedArtOrigin matches).
-    expect(
-      resolveInitialArtConsent({
-        artMode: "template",
-        artOrigin: "https://cards.scryfall.io",
-        existing: { artEnabled: false, approvedArtOrigin: null },
-        prevDeclaredArtOrigin: "https://cards.scryfall.io",
-        artOriginChanged: false,
-      }),
-    ).toBe(false);
-    expect(
-      resolveInitialArtConsent({
-        artMode: "template",
-        artOrigin: "https://cards.scryfall.io",
-        existing: { artEnabled: true, approvedArtOrigin: "https://cards.scryfall.io" },
-        prevDeclaredArtOrigin: "https://cards.scryfall.io",
-        artOriginChanged: false,
+      canBypassUpdateConsent({
+        diffChanged: false,
+        nextArtOrigin: null,
+        existingArtEnabled: false,
+        existingApprovedArtOrigin: null,
       }),
     ).toBe(true);
-    expect(
-      resolveInitialArtConsent({
-        artMode: "template",
-        artOrigin: "https://cards.scryfall.io",
-        existing: { artEnabled: true, approvedArtOrigin: "https://stale.example.com" },
-        prevDeclaredArtOrigin: "https://cards.scryfall.io",
-        artOriginChanged: false,
-      }),
-    ).toBe(false);
   });
 });

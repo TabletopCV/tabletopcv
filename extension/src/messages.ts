@@ -76,6 +76,8 @@ export interface TabWatchStatus {
   readonly channelLabel: string | null;
   readonly tabOverride: string | null;
   readonly rememberedPackKey: string | null;
+  readonly globalActivePackKey: string | null;
+  readonly twitchAutoMatch: boolean;
 }
 
 /** Internal messages handled by background service worker or content script. */

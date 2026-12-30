@@ -2,22 +2,28 @@
 // Content script for https://www.youtube.com/* and https://www.twitch.tv/*.
 //
 // Activation policy (Mode A v0.1):
-//   - Twitch: exact normalized category match across enabled packs (tie >= 2 stays idle).
-//   - YouTube: manual per-tab or remembered per-channel picker ONLY (NEVER title auto-match).
-// Uses Push Host v2 (`startPushHostContent`) + nonce-bound private `MessagePort` + GPU-loss
-// recovery (`?exclude=webgpu` routing to bundled Nano CPU WASM fallback).
+//   - Sticky Global Active Pack persists across YouTube SPA video clicks, navigation, and tabs
+//     until the viewer explicitly switches games or pauses ("off").
+//   - Twitch: when Twitch auto-match is on and hovering is not paused, exact normalized category
+//     match activates cleanly (tie >= 2 stays idle/ambiguous); unmatched streams fall back to the
+//     sticky global active pack if set.
+//   - YouTube: NEVER auto-activates from video titles.
+//   - Mounts a collapsible right-edge Shadow-DOM player drawer (`Alt+Shift+T`) inside the active
+//     video player for 1-click pack switching, hover card size, and recent cards.
 
 import { type HostContent, startPushHostContent } from "@cardvision/host-content";
 import type { ExecutionProvider } from "@tabletopcv/providers";
 
 import { makeProductConfig } from "./config.js";
-import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
+import { CARD_SIZE_DEFAULT, clampCardSizePct, STORAGE_KEYS } from "./constants.js";
 import type { TabWatchStatus } from "./messages.js";
+import { createPlayerDrawer, findPlayerContainer, type RecentCardEntry, recordRecentCard } from "./player-drawer.js";
 import { excludeQuery, planRecovery, RECOVERY_FAILURE_LIMIT } from "./recovery.js";
 import {
   type ActivationDecision,
   type ChannelPackPrefs,
   type MatchablePack,
+  planManualPackSelection,
   resolveStreamActivation,
   twitchChannelKey,
   type WatchSite,
@@ -73,28 +79,101 @@ async function fetchMatchablePacks(): Promise<MatchablePack[]> {
   }
 }
 
-async function readChannelPrefs(): Promise<ChannelPackPrefs> {
-  const stored = await chrome.storage.local.get([STORAGE_KEYS.channelPrefs]);
-  const raw = stored[STORAGE_KEYS.channelPrefs];
-  return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as ChannelPackPrefs) : {};
+interface StoredViewerPrefs {
+  readonly channelPrefs: ChannelPackPrefs;
+  readonly globalActivePackKey: string | null;
+  readonly twitchAutoMatch: boolean;
+  readonly cardSizePct: number;
+}
+
+async function readViewerPrefs(): Promise<StoredViewerPrefs> {
+  const stored = await chrome.storage.local.get([
+    STORAGE_KEYS.channelPrefs,
+    STORAGE_KEYS.activePackKey,
+    STORAGE_KEYS.twitchAutoMatch,
+    STORAGE_KEYS.cardSizePct,
+  ]);
+  const rawPrefs = stored[STORAGE_KEYS.channelPrefs];
+  const channelPrefs: ChannelPackPrefs =
+    typeof rawPrefs === "object" && rawPrefs !== null && !Array.isArray(rawPrefs) ? (rawPrefs as ChannelPackPrefs) : {};
+  const rawActive = stored[STORAGE_KEYS.activePackKey];
+  const globalActivePackKey = typeof rawActive === "string" && rawActive.length > 0 ? rawActive : null;
+  const twitchAutoMatch = stored[STORAGE_KEYS.twitchAutoMatch] !== false;
+  const cardSizePct = clampCardSizePct(stored[STORAGE_KEYS.cardSizePct]);
+  return { channelPrefs, globalActivePackKey, twitchAutoMatch, cardSizePct };
 }
 
 const site = detectSite();
 if (site !== null) {
   let packs: MatchablePack[] = [];
   let channelPrefs: ChannelPackPrefs = {};
+  let globalActivePackKey: string | null = null;
+  let twitchAutoMatch = true;
+  let cardSizePct = CARD_SIZE_DEFAULT;
   let tabOverride: string | null = null;
   let lastDecision: ActivationDecision = { kind: "idle", reason: site === "youtube" ? "youtube-manual-only" : "no-match" };
   let activePackKey: string | null = null;
   let activeHost: HostContent | null = null;
   let excludedProviders: ExecutionProvider[] = [];
   let consecutiveFailures = 0;
+  let recentCards: RecentCardEntry[] = [];
 
   const packNameFor = (key: string | null): string | null => {
     if (!key) return null;
-    if (key === BUILTIN_TOY_PACK_KEY) return "Toy Card Game (Built-in Demo)";
     return packs.find((p) => p.packKey === key)?.displayName ?? null;
   };
+
+  const syncDrawer = (): void => {
+    const playerContainer = findPlayerContainer(document, site);
+    drawer.setContainer(playerContainer);
+    drawer.updateState({
+      site,
+      packs,
+      activePackKey: lastDecision.kind === "active" ? lastDecision.packKey : null,
+      globalActivePackKey,
+      reason: lastDecision.kind === "ambiguous" ? "multiple-packs-match" : lastDecision.reason,
+      twitchCategory: site === "twitch" ? readTwitchCategory() : null,
+      twitchAutoMatch,
+      cardSizePct,
+      recentCards,
+    });
+  };
+
+  const drawer = createPlayerDrawer(document, {
+    onSelectGlobalPack(packKey) {
+      const channel = readChannelInfo(site);
+      const plan = planManualPackSelection({
+        site,
+        selectedPackKey: packKey,
+        currentState: lastDecision.kind,
+        currentReason: lastDecision.kind === "ambiguous" ? "multiple-packs-match" : lastDecision.reason,
+        channelKey: channel.key,
+        channelPrefs,
+      });
+      tabOverride = plan.tabOverride;
+      globalActivePackKey = plan.globalActivePackKey;
+      const updates: Record<string, unknown> = { [STORAGE_KEYS.activePackKey]: plan.globalActivePackKey };
+      if (plan.nextChannelPrefs !== null) {
+        channelPrefs = plan.nextChannelPrefs;
+        updates[STORAGE_KEYS.channelPrefs] = plan.nextChannelPrefs;
+      }
+      void chrome.storage.local.set(updates);
+      evaluate();
+    },
+    onSetCardSizePct(pct) {
+      const clamped = clampCardSizePct(pct);
+      cardSizePct = clamped;
+      void chrome.storage.local.set({ [STORAGE_KEYS.cardSizePct]: clamped });
+    },
+    onSetTwitchAutoMatch(enabled) {
+      twitchAutoMatch = enabled;
+      void chrome.storage.local.set({ [STORAGE_KEYS.twitchAutoMatch]: enabled });
+      evaluate();
+    },
+    onOpenManager() {
+      void chrome.runtime.sendMessage({ type: "open-manager" });
+    },
+  });
 
   const stopHost = (): void => {
     if (activeHost) {
@@ -124,7 +203,12 @@ if (site !== null) {
       extensionUrl: (path) => chrome.runtime.getURL(path),
       storage: chrome.storage.local,
       storageChanges: chrome.storage.onChanged,
-      view: createCardViewAdapter(),
+      view: createCardViewAdapter({
+        onCardShown(card) {
+          recentCards = recordRecentCard(recentCards, card);
+          syncDrawer();
+        },
+      }),
       sendNonce: (msg) => chrome.runtime.sendMessage(msg),
     });
   };
@@ -162,6 +246,8 @@ if (site !== null) {
       channelKey: channel.key,
       tabOverride,
       channelPrefs,
+      globalActivePackKey,
+      twitchAutoMatch,
     });
     lastDecision = decision;
 
@@ -173,6 +259,7 @@ if (site !== null) {
     } else {
       stopHost();
     }
+    syncDrawer();
   };
 
   let refreshScheduled: ReturnType<typeof setTimeout> | null = null;
@@ -185,9 +272,12 @@ if (site !== null) {
   };
 
   const refreshAll = async (): Promise<void> => {
-    const [nextPacks, nextPrefs] = await Promise.all([fetchMatchablePacks(), readChannelPrefs()]);
+    const [nextPacks, prefs] = await Promise.all([fetchMatchablePacks(), readViewerPrefs()]);
     packs = nextPacks;
-    channelPrefs = nextPrefs;
+    channelPrefs = prefs.channelPrefs;
+    globalActivePackKey = prefs.globalActivePackKey;
+    twitchAutoMatch = prefs.twitchAutoMatch;
+    cardSizePct = prefs.cardSizePct;
     evaluate();
   };
 
@@ -195,18 +285,38 @@ if (site !== null) {
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "local") return;
-    if (changes[STORAGE_KEYS.packRevision] || changes[STORAGE_KEYS.channelPrefs]) {
+    const sizeChange = changes[STORAGE_KEYS.cardSizePct];
+    const needsFullRefresh = Boolean(
+      changes[STORAGE_KEYS.packRevision] ||
+        changes[STORAGE_KEYS.channelPrefs] ||
+        changes[STORAGE_KEYS.activePackKey] ||
+        changes[STORAGE_KEYS.twitchAutoMatch],
+    );
+    if (needsFullRefresh) {
       void refreshAll();
+      return;
+    }
+    if (sizeChange) {
+      cardSizePct = clampCardSizePct(sizeChange.newValue);
+      syncDrawer();
     }
   });
 
-  // Watch SPA navigation & Twitch category updates cleanly without polling.
+  // Watch SPA navigation & player container swaps cleanly without wiping YouTube active game selection.
   let lastHref = location.href;
+  let lastTwitchChannel = site === "twitch" ? twitchChannelKey(location.pathname) : null;
   const observer = new MutationObserver(() => {
     if (location.href !== lastHref) {
       lastHref = location.href;
-      // Clear per-tab override only on cross-channel/video navigation on YouTube/Twitch.
-      tabOverride = null;
+      // Reset ephemeral recent-card history when moving to a new video; keep global active pack sticky!
+      recentCards = [];
+      if (site === "twitch") {
+        const nextTw = twitchChannelKey(location.pathname);
+        if (nextTw !== lastTwitchChannel) {
+          lastTwitchChannel = nextTw;
+          tabOverride = null;
+        }
+      }
     }
     scheduleEvaluate();
   });
@@ -231,6 +341,8 @@ if (site !== null) {
         channelLabel: channel.label,
         tabOverride,
         rememberedPackKey: channel.key ? channelPrefs[channel.key] ?? null : null,
+        globalActivePackKey,
+        twitchAutoMatch,
       };
       sendResponse({ ok: true, status });
       return false;

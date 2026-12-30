@@ -20,22 +20,27 @@ weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v3_960x544-int8w.onnx`
 - **Isolated pack validation (`parse-worker.js`):** Untrusted Game Pack v1 files are validated
   against `@tabletopcv/core`'s Pack v1 schema and pre-allocation ceilings inside an ephemeral
   zero-API Web Worker with a 15-second watchdog before touching IndexedDB.
-- **Full-tab Pack Manager (`manager.html`):** Hosts `"Load local folder"` (`<input webkitdirectory>`),
-  `"Add pack by HTTPS URL"` (CORS `*`, HTTPS-only redirects, decoded byte caps, SHA-256 check),
-  Consent Card showing every resolved origin and re-prompting on origin/matcher changes, storage
-  usage, and Remove.
+- **Zero-scroll Pack Manager (`manager.html`):** Places **Installed Packs** at the top with a 1-click
+  **Active Game** selector, followed by a built-in **Reference Packs** 1-click grid and compact
+  **Custom URL** (with clear button and auto-clear) + **Load Local Folder** (`<input webkitdirectory>`).
+  Every remote or local install opens a centered native `<dialog>` Consent Card modal showing
+  resolved origins, card art host opt-in, inline download/SHA-256 progress, and re-prompting on
+  origin/matcher/art-host changes.
 - **Atomic IndexedDB storage (`tabletopcv-packs-v1`):** Packs are keyed by
   `url:<sha256(canonicalPackUrl)>` or `local:<uuid>` (never raw `packId`). Updates stage under
   `activeGen + 1` and swap atomically in one transaction so failed updates keep the prior pack intact.
 - **Consent-gated card art with strict origin lock & `textContent`-only rendering:** Zero
-  `innerHTML` and zero bundled card artwork. Packs declaring `art.mode: "template"` surface their
-  exact HTTPS art host on the Consent Card (enabled on fresh install unless unchecked, defaulted
-  off whenever an update introduces or changes the art host) with a per-pack **Show/Hide Card
-  Art** toggle; approved card images load strictly inside the isolated `view.html` iframe with
-  `referrerpolicy="no-referrer"`, falling back cleanly to names only when disabled, absent, or
-  offline.
-- **Stream activation:** Exact Twitch category match (ties of 2+ packs stay idle with a picker) and
-  manual per-tab / remembered per-channel YouTube selection (never auto-activates from titles in `v0.1`).
+  `innerHTML` and zero bundled card artwork. All 6 Reference Packs declare an HTTPS `art.urlTemplate`
+  host disclosed on the Consent Card before install (and re-prompted if an update changes the art
+  host); approved card images load strictly inside the isolated `view.html` iframe with
+  `referrerpolicy="no-referrer"`, scalable from `70%` to `140%`, falling back cleanly to names only
+  if an image host is unreachable or offline.
+- **Sticky active pack & collapsible in-player drawer (`Alt+Shift+T`):** Your active game pack
+  persists across YouTube SPA video clicks, navigation, and new tabs until you switch games or
+  pause (`Off`), controllable from the toolbar popup on any tab or from a collapsible Shadow-DOM
+  right-edge drawer anchored inside the YouTube/Twitch player (normal, theatre, and fullscreen).
+  Twitch exact category auto-matching stays enabled by default (ties of 2+ packs stay idle with a
+  picker), and YouTube never auto-activates from video titles.
 
 ## Commands
 

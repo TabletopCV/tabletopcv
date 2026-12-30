@@ -14,28 +14,36 @@
       <span id="status-pill" class="pill pill-idle">Standby</span>
     </header>
 
-    <section class="status-box">
-      <p id="status-line" class="status-line">Checking active tab...</p>
+    <section id="status-box" class="status-box" hidden>
+      <p id="status-line" class="status-line"></p>
       <p id="detail-line" class="detail-line"></p>
     </section>
 
     <section id="picker-section" class="picker" hidden>
-      <label class="field-label" for="pack-select">Pack for this tab</label>
+      <label class="field-label" for="pack-select">Active game pack</label>
       <select id="pack-select" class="select"></select>
-      <label id="remember-wrap" class="remember" hidden>
-        <input id="remember-check" type="checkbox" />
-        <span id="remember-label">Remember for this channel</span>
+
+      <div class="slider-wrap">
+        <div class="slider-head">
+          <label class="field-label" for="size-range">Card hover size</label>
+          <span id="size-val" class="size-val">100%</span>
+        </div>
+        <input id="size-range" class="range" type="range" min="70" max="140" step="10" value="100" />
+      </div>
+
+      <label id="twitch-auto-wrap" class="remember" hidden>
+        <input id="twitch-auto-check" type="checkbox" />
+        <span>Auto-match Twitch game category</span>
       </label>
     </section>
 
     <div id="actions" class="actions actions-empty">
-      <button id="browse-btn" type="button" class="btn btn-primary btn-browse">Browse Game Packs</button>
-      <button id="manager-btn" type="button" class="btn btn-secondary">Manage Packs</button>
-      <button id="toy-btn" type="button" class="btn btn-secondary btn-toy">Test on Toy Table</button>
+      <button id="manager-btn" type="button" class="btn btn-primary btn-manager">Install Game Packs</button>
+      <button id="browse-btn" type="button" class="btn btn-secondary btn-browse">Browse Game Packs</button>
     </div>
 
     <footer class="footer">
-      Local recognition · zero telemetry
+      Local recognition · video panel: Alt+Shift+T
     </footer>
   </main>
 </body>

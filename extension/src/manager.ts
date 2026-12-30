@@ -2,21 +2,27 @@
 // Full-tab Pack Manager (`manager.html`).
 //
 // Strictly uses `document.createElement` + `textContent` (zero `innerHTML`).
-// Handles:
-//   - Zero-CLI pack discovery (tabletop.cv/packs directory + tabletop.cv/studio browser builder)
-//   - Load local folder (`<input type="file" webkitdirectory>`, safely in a full persistent tab)
-//   - Add pack by HTTPS URL (manual paste OR `manager.html?install=<url>` from https://tabletop.cv/*)
-//   - Consent Card before downloading remote binaries or committing local/updated packs
-//   - Graceful Hugging Face 302 -> *.hf.co file CDN redirect handling & re-prompting on unexpected origins
+// Zero-scroll UX:
+//   - Installed Packs at top with Active badge & 1-click Set Active
+//   - Built-in Reference Packs grid with 1-click Install straight inside the extension
+//   - Centered native `<dialog closedby="any">` Consent Card modal with inline progress bar
+//   - Auto-clearing custom HTTPS URL input + Local Folder picker
 //   - Atomic IndexedDB staging-then-swap updates (corrupt updates keep prior generation intact)
-//   - Storage usage display, enable/disable toggle, and Remove button
 
 import { PACK_LIMITS, packArtOrigin, type PackBankEntry, type PackIssue, type PackManifestV1, selectPackBank, validatePackManifest } from "@tabletopcv/pack";
 
-import { COMMUNITY_PACKS_URL, MODE_A_PARSE_CEILINGS, PACK_STUDIO_URL, SUPPORTED_MODEL_PROFILE } from "./constants.js";
+import {
+  COMMUNITY_PACKS_URL,
+  FEATURED_REFERENCE_PACKS,
+  MODE_A_PARSE_CEILINGS,
+  PACK_STUDIO_URL,
+  STORAGE_KEYS,
+  SUPPORTED_MODEL_PROFILE,
+} from "./constants.js";
 import { type InstalledPackRecord, openPackDb, type PackDatabase, type StagedBlobEntry } from "./db.js";
 import {
   buildConsentSummary,
+  canBypassUpdateConsent,
   type ConsentDiff,
   type ConsentSummary,
   diffPreflightConsent,
@@ -24,12 +30,13 @@ import {
   evaluateRemoteRedirectConsent,
   formatConsentOrigins,
   getLocalAssetBlob,
+  matchFeaturedInstalledPack,
   preflightRemotePack,
-  resolveInitialArtConsent,
   resolveInstallApprovedOrigins,
   resolveLocalPackFiles,
   safeHomepageHref,
   sha256Hex,
+  shouldActivateAfterInstall,
 } from "./pack-verify.js";
 import { parsePackInIsolatedWorker } from "./parse-client.js";
 
@@ -75,11 +82,12 @@ interface PendingConsent {
   readonly summary: ConsentSummary;
   readonly diff: ConsentDiff | null;
   readonly isUpdate: boolean;
-  readonly initialArtEnabled: boolean;
-  readonly onConfirm: (artEnabled: boolean) => Promise<void>;
+  readonly initialActivate: boolean;
+  readonly onConfirm: (activateAfter: boolean) => Promise<void>;
 }
 
 const urlInput = byId<HTMLInputElement>("pack-url-input");
+const clearUrlBtn = byId<HTMLButtonElement>("clear-url-btn");
 const inspectUrlBtn = byId<HTMLButtonElement>("inspect-url-btn");
 const folderInput = byId<HTMLInputElement>("local-folder-input");
 const toyBtn = byId<HTMLButtonElement>("open-toy-btn");
@@ -87,14 +95,26 @@ const browsePacksBtn = byId<HTMLButtonElement>("browse-packs-btn");
 const openStudioBtn = byId<HTMLButtonElement>("open-studio-btn");
 const statusBanner = byId<HTMLElement>("status-banner");
 const storageSummaryEl = byId<HTMLElement>("storage-summary");
-const consentCard = byId<HTMLElement>("consent-card");
+const featuredGridEl = byId<HTMLElement>("featured-grid");
+const consentDialog = byId<HTMLDialogElement>("consent-dialog");
+const consentTitle = byId<HTMLElement>("consent-title");
 const consentBody = byId<HTMLElement>("consent-body");
+const consentProgress = byId<HTMLElement>("consent-progress");
+const consentProgressText = byId<HTMLElement>("consent-progress-text");
 const consentConfirmBtn = byId<HTMLButtonElement>("consent-confirm-btn");
 const consentCancelBtn = byId<HTMLButtonElement>("consent-cancel-btn");
+const consentCloseBtn = byId<HTMLButtonElement>("consent-close-btn");
 const packListEl = byId<HTMLElement>("pack-list");
 
 let pendingConsent: PendingConsent | null = null;
 let busy = false;
+let currentActivePackKey: string | null = null;
+let renderSeq = 0;
+let activeWriteSeq = 0;
+
+function syncUrlClearVisibility(): void {
+  clearUrlBtn.hidden = urlInput.value.length === 0;
+}
 
 function setStatus(kind: "info" | "ok" | "error", text: string): void {
   statusBanner.hidden = false;
@@ -107,30 +127,45 @@ function clearStatus(): void {
   statusBanner.textContent = "";
 }
 
+function setModalProgress(text: string | null): void {
+  if (!text) {
+    consentProgress.hidden = true;
+    consentProgressText.textContent = "";
+    return;
+  }
+  consentProgress.hidden = false;
+  consentProgressText.textContent = text;
+}
+
 function setBusy(next: boolean): void {
   busy = next;
+  consentDialog.setAttribute("closedby", next ? "none" : "any");
   inspectUrlBtn.disabled = next;
   folderInput.disabled = next;
   consentConfirmBtn.disabled = next;
   consentCancelBtn.disabled = next;
+  consentCloseBtn.disabled = next;
+  for (const btn of featuredGridEl.querySelectorAll<HTMLButtonElement>("button[data-featured-install]")) {
+    btn.disabled = next;
+  }
 }
 
 function hideConsent(): void {
   pendingConsent = null;
-  consentCard.hidden = true;
+  setModalProgress(null);
+  if (consentDialog.open) {
+    consentDialog.close();
+  }
   clearEl(consentBody);
 }
 
 function showConsent(pending: PendingConsent): void {
   pendingConsent = pending;
   clearEl(consentBody);
+  setModalProgress(null);
 
   const s = pending.summary;
-  const heading = makeEl("h3", {
-    className: "consent-title",
-    text: pending.isUpdate ? `Approve Pack Update: ${s.displayName}` : `Install Pack: ${s.displayName}`,
-  });
-  consentBody.appendChild(heading);
+  consentTitle.textContent = pending.isUpdate ? `Approve Pack Update: ${s.displayName}` : `Install Pack: ${s.displayName}`;
 
   const metaList = makeEl("dl", { className: "meta-grid" });
   const addRow = (label: string, value: string): void => {
@@ -140,37 +175,32 @@ function showConsent(pending: PendingConsent): void {
   addRow("Pack ID", s.packId);
   addRow("Version", s.version);
   addRow("Source", s.source === "local" ? "Local folder (offline)" : s.canonicalUrl ?? "Remote HTTPS");
-  addRow("Storage Key", s.packKey);
-  addRow("Card Count", s.cardCount !== null ? String(s.cardCount) : "Verified on load");
-  addRow("Declared Size", `${formatBytes(s.declaredTotalBytes)}${s.hasSpatial ? " (includes spatial index)" : ""}`);
+  addRow("Card Count", s.cardCount !== null ? s.cardCount.toLocaleString() : "Verified on load");
+  addRow("Download Size", `${formatBytes(s.declaredTotalBytes)}${s.hasSpatial ? " (includes spatial index)" : ""}`);
   addRow("License", s.license);
   addRow(
     "Card Art Host",
     s.artMode === "template" && s.artOrigin
-      ? `${s.artOrigin}${s.artAttribution ? ` (${s.artAttribution})` : ""}`
-      : "None (names only)",
+      ? `${s.artOrigin}${s.artAttribution ? ` (${s.artAttribution})` : ""} · fetched directly with no referrer`
+      : "None",
   );
-  addRow("Pack Download Origins", formatConsentOrigins(s.origins));
+  addRow("Download Origins", formatConsentOrigins(s.origins));
   addRow(
     "Twitch Matchers",
-    s.twitchCategories.length > 0 ? s.twitchCategories.join(", ") : "None (manual activation only)",
+    s.twitchCategories.length > 0 ? s.twitchCategories.join(", ") : "None (uses active game pack)",
   );
-  addRow("YouTube Activation", "Manual per-tab / per-channel picker only (never auto-activates from titles)");
   consentBody.appendChild(metaList);
 
-  if (s.artMode === "template" && s.artOrigin) {
-    const label = makeEl("label", { className: "consent-art-optin" });
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.id = "consent-art-checkbox";
-    checkbox.checked = pending.initialArtEnabled;
-    label.appendChild(checkbox);
-    const textSpan = makeEl("span", {
-      text: `Show card artwork from ${s.artOrigin} when hovering cards (your browser fetches hovered card images directly with no referrer or video URL sent; uncheck for names only).`,
-    });
-    label.appendChild(textSpan);
-    consentBody.appendChild(label);
-  }
+  const activateLabel = makeEl("label", { className: "consent-activate-opt" });
+  const activateBox = document.createElement("input");
+  activateBox.type = "checkbox";
+  activateBox.id = "consent-activate-checkbox";
+  activateBox.checked = pending.initialActivate;
+  activateLabel.appendChild(activateBox);
+  activateLabel.appendChild(
+    makeEl("span", { text: "Set as active game pack right away (stays active across YouTube & Twitch videos)" }),
+  );
+  consentBody.appendChild(activateLabel);
 
   if (pending.diff?.changed) {
     const warn = makeEl("div", { className: "consent-diff" });
@@ -196,8 +226,25 @@ function showConsent(pending: PendingConsent): void {
   }
 
   consentConfirmBtn.textContent = pending.isUpdate ? "Approve & Update Pack" : "Approve & Install Pack";
-  consentCard.hidden = false;
-  consentCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (!consentDialog.open) {
+    consentDialog.showModal();
+  }
+  consentConfirmBtn.focus();
+}
+
+async function readGlobalActivePackKey(): Promise<string | null> {
+  if (typeof chrome === "undefined" || !chrome.storage?.local) return currentActivePackKey;
+  const stored = await chrome.storage.local.get([STORAGE_KEYS.activePackKey]);
+  const raw = stored[STORAGE_KEYS.activePackKey];
+  return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+async function setGlobalActivePackKey(packKey: string | null): Promise<void> {
+  activeWriteSeq += 1;
+  currentActivePackKey = packKey;
+  if (typeof chrome !== "undefined" && chrome.storage?.local) {
+    await chrome.storage.local.set({ [STORAGE_KEYS.activePackKey]: packKey });
+  }
 }
 
 async function notifyPacksChanged(removedPackKey?: string): Promise<void> {
@@ -298,7 +345,11 @@ async function stageAndCommitValidatedPack(
   return record;
 }
 
-async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledPackRecord): Promise<void> {
+async function startRemoteInspect(
+  rawUrl: string,
+  existingForUpdate?: InstalledPackRecord,
+  opts: { readonly clearUrlInput?: boolean } = {},
+): Promise<void> {
   if (busy) return;
   hideConsent();
   setBusy(true);
@@ -336,12 +387,12 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
 
     const finalizeRemoteAssets = async (
       finalApprovedOrigins: readonly string[],
-      artEnabled: boolean,
+      activateAfter: boolean,
       assets: { catalogBytes: Uint8Array; bankBytes: Uint8Array; spatialBytes: Uint8Array | null },
     ): Promise<void> => {
       setBusy(true);
       try {
-        setStatus("info", "Validating binary bank & spatial headers in isolated worker...");
+        setModalProgress("Validating binary bank & spatial headers in isolated worker...");
         const parsed = await parsePackInIsolatedWorker({
           expectedMode: "remote",
           manifestBytes: pre.manifestBytes,
@@ -350,15 +401,17 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
           spatialBytes: assets.spatialBytes,
         });
         if (!parsed.ok) {
+          hideConsent();
           setStatus("error", `Pack failed isolated validation (existing pack unchanged): ${formatIssues(parsed.issues)}`);
           return;
         }
 
         const parsedArtOrigin = packArtOrigin(parsed.manifest);
-        const allowArt = artEnabled && parsedArtOrigin !== null;
+        const allowArt = parsedArtOrigin !== null;
         const dbCommit = await openPackDb();
+        let rec: InstalledPackRecord;
         try {
-          const rec = await stageAndCommitValidatedPack(dbCommit, {
+          rec = await stageAndCommitValidatedPack(dbCommit, {
             packKey: pre.packKey,
             source: "remote",
             canonicalUrl: pre.canonicalUrl,
@@ -374,74 +427,99 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
             bankBytes: assets.bankBytes,
             spatialBytes: assets.spatialBytes,
           });
-          hideConsent();
-          setStatus("ok", `${existing ? "Updated" : "Installed"} "${rec.displayName}" (${rec.cardCount} cards, ${formatBytes(rec.totalBytes)}).`);
         } finally {
           dbCommit.close();
         }
+
+        const activated = shouldActivateAfterInstall({ activateAfter, enabled: rec.enabled });
+        if (activated) {
+          await setGlobalActivePackKey(rec.packKey);
+        }
+        hideConsent();
+        if (opts.clearUrlInput) {
+          urlInput.value = "";
+          syncUrlClearVisibility();
+        }
+        const isActiveNow = rec.enabled && (activated || currentActivePackKey === rec.packKey);
+        const activeNote = isActiveNow ? " Active now on YouTube & Twitch." : "";
+        setStatus(
+          "ok",
+          `${existing ? "Updated" : "Installed"} "${rec.displayName}" (${rec.cardCount.toLocaleString()} cards, ${formatBytes(rec.totalBytes)}).${activeNote}`,
+        );
         await renderAll();
       } catch (err) {
+        hideConsent();
         setStatus("error", `Install failed (existing pack unchanged): ${String(err)}`);
       } finally {
         setBusy(false);
       }
     };
 
-    const executeRemoteInstall = async (approvedOrigins: readonly string[], artEnabled: boolean): Promise<void> => {
+    const executeRemoteInstall = async (
+      approvedOrigins: readonly string[],
+      activateAfter: boolean,
+    ): Promise<void> => {
       setBusy(true);
-      setStatus("info", "Downloading & SHA-256 verifying pack assets...");
+      const reportProgress = (msg: string): void => {
+        if (consentDialog.open) {
+          setModalProgress(msg);
+        } else {
+          setStatus("info", msg);
+        }
+      };
+      reportProgress("Downloading & SHA-256 verifying pack assets...");
       try {
         const dl = await downloadRemotePackAssets(pre.manifest, pre.bank, {
-          onProgress: (stage) => setStatus("info", stage),
+          onProgress: (stage) => reportProgress(stage),
         });
         if (!dl.ok) {
+          hideConsent();
           setStatus("error", `Download failed (existing pack unchanged): ${formatIssues(dl.issues)}`);
           return;
         }
 
-        // Disclosed Hugging Face *.hf.co file CDN redirects from huggingface.co assets proceed
-        // seamlessly once huggingface.co is approved; redirects from other assets or to unrelated
-        // origins pause for explicit Consent Card approval.
         const redirectCheck = evaluateRemoteRedirectConsent(approvedOrigins, dl.assets.assetRedirects);
         if (redirectCheck.needsReconsent) {
           const updatedSummary: ConsentSummary = { ...pre.consent, origins: redirectCheck.mergedOrigins };
-          setStatus("info", "Redirect resolved to an additional HTTPS origin. Approve below before saving.");
+          setStatus("info", "Redirect resolved to an additional HTTPS origin. Approve in the dialog before saving.");
+          setBusy(false);
           showConsent({
             summary: updatedSummary,
             diff: redirectCheck.diff,
             isUpdate: existing !== null,
-            initialArtEnabled: artEnabled,
-            onConfirm: async (confirmedArtEnabled) => {
-              await finalizeRemoteAssets(redirectCheck.mergedOrigins, confirmedArtEnabled, dl.assets);
+            initialActivate: activateAfter,
+            onConfirm: async (confirmedActivate) => {
+              await finalizeRemoteAssets(redirectCheck.mergedOrigins, confirmedActivate, dl.assets);
             },
           });
           return;
         }
 
-        await finalizeRemoteAssets(redirectCheck.mergedOrigins, artEnabled, dl.assets);
+        await finalizeRemoteAssets(redirectCheck.mergedOrigins, activateAfter, dl.assets);
       } catch (err) {
+        hideConsent();
         setStatus("error", `Download failed (existing pack unchanged): ${String(err)}`);
       } finally {
         setBusy(false);
       }
     };
 
-    // On an existing remote pack update with zero origin/matcher/art-host changes, preserve valid
-    // previously consented companion CDN origins and verified card-art preference without a redundant prompt.
-    if (existingForUpdate && diff && !diff.changed) {
+    if (
+      existingForUpdate &&
+      diff &&
+      canBypassUpdateConsent({
+        diffChanged: diff.changed,
+        nextArtOrigin: pre.consent.artOrigin,
+        existingArtEnabled: existingForUpdate.artEnabled,
+        existingApprovedArtOrigin: existingForUpdate.approvedArtOrigin,
+      })
+    ) {
       const carriedOrigins = resolveInstallApprovedOrigins({
         existingOrigins: existingForUpdate.consentedOrigins,
         preflightOrigins: pre.consent.origins,
         bypassConsent: true,
       });
-      const carriedArtEnabled = resolveInitialArtConsent({
-        artMode: pre.consent.artMode,
-        artOrigin: pre.consent.artOrigin,
-        existing: existingForUpdate,
-        prevDeclaredArtOrigin,
-        artOriginChanged: false,
-      });
-      await executeRemoteInstall(carriedOrigins, carriedArtEnabled);
+      await executeRemoteInstall(carriedOrigins, currentActivePackKey === existingForUpdate.packKey);
       return;
     }
 
@@ -450,22 +528,16 @@ async function startRemoteInspect(rawUrl: string, existingForUpdate?: InstalledP
       preflightOrigins: pre.consent.origins,
       bypassConsent: false,
     });
-    const initialArtEnabled = resolveInitialArtConsent({
-      artMode: pre.consent.artMode,
-      artOrigin: pre.consent.artOrigin,
-      existing,
-      prevDeclaredArtOrigin,
-      artOriginChanged: diff?.artOriginChanged !== null && diff?.artOriginChanged !== undefined,
-    });
 
     clearStatus();
+    setBusy(false);
     showConsent({
       summary: pre.consent,
       diff,
       isUpdate: existing !== null,
-      initialArtEnabled,
-      onConfirm: async (confirmedArtEnabled) => {
-        await executeRemoteInstall(approvedOrigins, confirmedArtEnabled);
+      initialActivate: existing === null || currentActivePackKey === null || currentActivePackKey === existing.packKey,
+      onConfirm: async (confirmedActivate) => {
+        await executeRemoteInstall(approvedOrigins, confirmedActivate);
       },
     });
   } finally {
@@ -572,19 +644,22 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
     });
 
     clearStatus();
+    setBusy(false);
     showConsent({
       summary,
       diff: null,
       isUpdate: false,
-      initialArtEnabled: summary.artMode === "template" && summary.artOrigin !== null,
-      onConfirm: async (confirmedArtEnabled) => {
+      initialActivate: true,
+      onConfirm: async (confirmedActivate) => {
         setBusy(true);
+        setModalProgress("Saving verified pack to local IndexedDB...");
         try {
           const parsedArtOrigin = packArtOrigin(parsed.manifest);
-          const allowArt = confirmedArtEnabled && parsedArtOrigin !== null;
+          const allowArt = parsedArtOrigin !== null;
           const db = await openPackDb();
+          let rec: InstalledPackRecord;
           try {
-            const rec = await stageAndCommitValidatedPack(db, {
+            rec = await stageAndCommitValidatedPack(db, {
               packKey,
               source: "local",
               canonicalUrl: null,
@@ -600,12 +675,21 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
               bankBytes,
               spatialBytes,
             });
-            hideConsent();
-            setStatus("ok", `Installed local pack "${rec.displayName}" (${rec.cardCount} cards, ${formatBytes(rec.totalBytes)}).`);
           } finally {
             db.close();
           }
+          const activated = shouldActivateAfterInstall({ activateAfter: confirmedActivate, enabled: rec.enabled });
+          if (activated) {
+            await setGlobalActivePackKey(rec.packKey);
+          }
+          hideConsent();
+          const isActiveNow = rec.enabled && (activated || currentActivePackKey === rec.packKey);
+          const activeNote = isActiveNow ? " Active now on YouTube & Twitch." : "";
+          setStatus("ok", `Installed local pack "${rec.displayName}" (${rec.cardCount.toLocaleString()} cards, ${formatBytes(rec.totalBytes)}).${activeNote}`);
           await renderAll();
+        } catch (err) {
+          hideConsent();
+          setStatus("error", `Local install failed: ${String(err)}`);
         } finally {
           setBusy(false);
         }
@@ -617,8 +701,71 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
   }
 }
 
+function renderFeaturedPacks(installedPacks: readonly InstalledPackRecord[]): void {
+  clearEl(featuredGridEl);
+  for (const ref of FEATURED_REFERENCE_PACKS) {
+    const installed = matchFeaturedInstalledPack(installedPacks, ref.manifestUrl);
+    const isActive = installed !== null && installed.enabled && currentActivePackKey === installed.packKey;
+
+    const card = makeEl("article", {
+      className: isActive ? "featured-card featured-card-active" : "featured-card",
+    });
+
+    const top = makeEl("div", { className: "featured-card-top" });
+    top.appendChild(makeEl("h3", { text: ref.displayName }));
+    top.appendChild(
+      makeEl("span", {
+        className: ref.hasArt ? "pill pill-cyan" : "pill pill-off",
+        text: ref.artLabel,
+      }),
+    );
+    card.appendChild(top);
+
+    card.appendChild(makeEl("p", { className: "featured-meta", text: `${ref.cardCountLabel} · ${ref.indexLabel}` }));
+
+    const foot = makeEl("div", { className: "featured-card-foot" });
+    if (isActive) {
+      const activeBadge = makeEl("span", { className: "pill pill-cyan", text: "Active Game" });
+      foot.appendChild(activeBadge);
+    } else if (installed) {
+      const setActiveBtn = makeEl("button", { className: "btn btn-sm btn-secondary", text: "Set Active" });
+      setActiveBtn.type = "button";
+      setActiveBtn.addEventListener("click", () => {
+        void (async () => {
+          if (!installed.enabled) {
+            const db = await openPackDb();
+            try {
+              await db.setPackEnabled(installed.packKey, true);
+            } finally {
+              db.close();
+            }
+            await notifyPacksChanged();
+          }
+          await setGlobalActivePackKey(installed.packKey);
+          setStatus("ok", `"${installed.displayName}" is now your active game pack on YouTube & Twitch.`);
+          await renderAll();
+        })();
+      });
+      foot.appendChild(setActiveBtn);
+      foot.appendChild(makeEl("span", { className: "pill pill-on", text: "Installed" }));
+    } else {
+      const installBtn = makeEl("button", { className: "btn btn-sm btn-primary", text: "Install Pack" });
+      installBtn.type = "button";
+      installBtn.dataset.featuredInstall = ref.packId;
+      installBtn.disabled = busy;
+      installBtn.addEventListener("click", () => {
+        void startRemoteInspect(ref.manifestUrl);
+      });
+      foot.appendChild(installBtn);
+    }
+    card.appendChild(foot);
+    featuredGridEl.appendChild(card);
+  }
+}
+
 function renderPackCard(pack: InstalledPackRecord): HTMLElement {
-  const card = makeEl("article", { className: "pack-card" });
+  const isActive = pack.enabled && currentActivePackKey === pack.packKey;
+  const card = makeEl("article", { className: isActive ? "pack-card pack-card-active" : "pack-card" });
 
   const top = makeEl("div", { className: "pack-card-top" });
   const titleWrap = makeEl("div");
@@ -626,43 +773,29 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   titleWrap.appendChild(
     makeEl("p", {
       className: "pack-sub",
-      text: `${pack.packId} · v${pack.version} · ${pack.cardCount} cards · ${formatBytes(pack.totalBytes)} · ${pack.source === "local" ? "Local folder" : "HTTPS"}`,
+      text: `${pack.packId} · v${pack.version} · ${pack.cardCount.toLocaleString()} cards · ${formatBytes(pack.totalBytes)} · ${pack.source === "local" ? "Local folder" : "HTTPS"}`,
     }),
   );
   top.appendChild(titleWrap);
 
-  const badge = makeEl("span", {
-    className: pack.enabled ? "pill pill-on" : "pill pill-off",
-    text: pack.enabled ? "Enabled" : "Disabled",
-  });
-  top.appendChild(badge);
+  const pills = makeEl("div", { className: "pack-pills" });
+  if (isActive) {
+    pills.appendChild(makeEl("span", { className: "pill pill-cyan", text: "Active Game" }));
+  }
+  pills.appendChild(
+    makeEl("span", {
+      className: pack.enabled ? "pill pill-on" : "pill pill-off",
+      text: pack.enabled ? "Enabled" : "Disabled",
+    }),
+  );
+  top.appendChild(pills);
   card.appendChild(top);
 
   const details = makeEl("div", { className: "pack-details" });
   const declaredArtOrigin = packArtOrigin(pack.manifest);
   if (declaredArtOrigin) {
-    details.appendChild(
-      makeEl("p", {
-        text:
-          pack.artEnabled === true && pack.approvedArtOrigin === declaredArtOrigin
-            ? `Card art: On (${declaredArtOrigin})`
-            : `Card art: Off (names only · host ${declaredArtOrigin})`,
-      }),
-    );
-  } else {
-    details.appendChild(makeEl("p", { text: "Card art: Names only (no art host in pack)" }));
+    details.appendChild(makeEl("p", { text: `Card art host: ${declaredArtOrigin}` }));
   }
-  if (pack.consentedOrigins.length > 0) {
-    details.appendChild(makeEl("p", { text: `Origins: ${pack.consentedOrigins.join(", ")}` }));
-  }
-  details.appendChild(
-    makeEl("p", {
-      text:
-        pack.twitchCategories.length > 0
-          ? `Twitch matchers: ${pack.twitchCategories.join(", ")}`
-          : "Twitch matchers: none (manual pick only)",
-    }),
-  );
   const safeHome = safeHomepageHref(pack.homepage);
   if (safeHome) {
     const p = makeEl("p");
@@ -679,8 +812,41 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
 
   const actions = makeEl("div", { className: "pack-actions" });
 
+  if (isActive) {
+    const pauseBtn = makeEl("button", { className: "btn btn-sm btn-active-pill", text: "Active · Pause" });
+    pauseBtn.type = "button";
+    pauseBtn.addEventListener("click", () => {
+      void (async () => {
+        await setGlobalActivePackKey("off");
+        setStatus("info", "Card hovering paused. Click Set Active on any pack to resume.");
+        await renderAll();
+      })();
+    });
+    actions.appendChild(pauseBtn);
+  } else {
+    const activateBtn = makeEl("button", { className: "btn btn-sm btn-primary", text: "Set Active" });
+    activateBtn.type = "button";
+    activateBtn.addEventListener("click", () => {
+      void (async () => {
+        if (!pack.enabled) {
+          const db = await openPackDb();
+          try {
+            await db.setPackEnabled(pack.packKey, true);
+          } finally {
+            db.close();
+          }
+          await notifyPacksChanged();
+        }
+        await setGlobalActivePackKey(pack.packKey);
+        setStatus("ok", `"${pack.displayName}" is now your active game pack on YouTube & Twitch.`);
+        await renderAll();
+      })();
+    });
+    actions.appendChild(activateBtn);
+  }
+
   const toggleBtn = makeEl("button", {
-    className: "btn btn-secondary",
+    className: "btn btn-sm btn-secondary",
     text: pack.enabled ? "Disable" : "Enable",
   });
   toggleBtn.type = "button";
@@ -692,37 +858,17 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
       } finally {
         db.close();
       }
+      if (pack.enabled && currentActivePackKey === pack.packKey) {
+        await setGlobalActivePackKey(null);
+      }
       await notifyPacksChanged();
       await renderAll();
     })();
   });
   actions.appendChild(toggleBtn);
 
-  if (declaredArtOrigin) {
-    const artOn = pack.artEnabled === true && pack.approvedArtOrigin === declaredArtOrigin;
-    const artBtn = makeEl("button", {
-      className: "btn btn-secondary",
-      text: artOn ? "Hide Card Art" : "Show Card Art",
-    });
-    artBtn.type = "button";
-    artBtn.addEventListener("click", () => {
-      void (async () => {
-        const nextOn = !artOn;
-        const db = await openPackDb();
-        try {
-          await db.setPackArtEnabled(pack.packKey, nextOn, nextOn ? declaredArtOrigin : null);
-        } finally {
-          db.close();
-        }
-        await notifyPacksChanged();
-        await renderAll();
-      })();
-    });
-    actions.appendChild(artBtn);
-  }
-
   if (pack.source === "remote" && pack.canonicalUrl) {
-    const updateBtn = makeEl("button", { className: "btn btn-secondary", text: "Check Update" });
+    const updateBtn = makeEl("button", { className: "btn btn-sm btn-secondary", text: "Check Update" });
     updateBtn.type = "button";
     updateBtn.addEventListener("click", () => {
       void startRemoteInspect(pack.canonicalUrl!, pack);
@@ -730,7 +876,7 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
     actions.appendChild(updateBtn);
   }
 
-  const removeBtn = makeEl("button", { className: "btn btn-danger", text: "Remove" });
+  const removeBtn = makeEl("button", { className: "btn btn-sm btn-danger", text: "Remove" });
   removeBtn.type = "button";
   removeBtn.addEventListener("click", () => {
     void (async () => {
@@ -739,6 +885,9 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
         await db.removePack(pack.packKey);
       } finally {
         db.close();
+      }
+      if (currentActivePackKey === pack.packKey) {
+        await setGlobalActivePackKey(null);
       }
       await notifyPacksChanged(pack.packKey);
       setStatus("ok", `Removed "${pack.displayName}".`);
@@ -752,6 +901,9 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
 }
 
 async function renderAll(): Promise<void> {
+  const seq = ++renderSeq;
+  const writeSeqAtStart = activeWriteSeq;
+  const nextActiveKey = await readGlobalActivePackKey();
   const db = await openPackDb();
   let packs: InstalledPackRecord[] = [];
   let usage: { packCount: number; totalPackBytes: number; quotaBytes: number | null; browserUsageBytes: number | null };
@@ -761,53 +913,58 @@ async function renderAll(): Promise<void> {
   } finally {
     db.close();
   }
+  if (seq !== renderSeq) return;
+  if (writeSeqAtStart === activeWriteSeq) {
+    currentActivePackKey = nextActiveKey;
+  }
 
-  const quotaText = usage.quotaBytes !== null ? ` / ${formatBytes(usage.quotaBytes)} browser quota` : "";
-  storageSummaryEl.textContent = `${usage.packCount} user pack(s) · ${formatBytes(usage.totalPackBytes)} stored in IndexedDB${quotaText}`;
+  const quotaText = usage.quotaBytes !== null ? ` / ${formatBytes(usage.quotaBytes)} quota` : "";
+  storageSummaryEl.textContent = `${usage.packCount} pack(s) · ${formatBytes(usage.totalPackBytes)} stored${quotaText}`;
+
+  renderFeaturedPacks(packs);
 
   clearEl(packListEl);
-
-  const toyCard = makeEl("article", { className: "pack-card pack-card-builtin" });
-  const toyTop = makeEl("div", { className: "pack-card-top" });
-  const toyTitleWrap = makeEl("div");
-  toyTitleWrap.appendChild(makeEl("h3", { className: "pack-name", text: "Toy Card Game (Built-in Demo)" }));
-  toyTitleWrap.appendChild(makeEl("p", { className: "pack-sub", text: "builtin:toy-game · 20 synthetic cards · Apache-2.0 · 100% offline" }));
-  toyTop.appendChild(toyTitleWrap);
-  toyTop.appendChild(makeEl("span", { className: "pill pill-builtin", text: "Built-in" }));
-  toyCard.appendChild(toyTop);
-  const toyActions = makeEl("div", { className: "pack-actions" });
-  const openToy = makeEl("button", { className: "btn btn-secondary", text: "Test on Toy Table" });
-  openToy.type = "button";
-  openToy.addEventListener("click", () => {
-    void chrome.runtime.sendMessage({ type: "open-toy-table" });
-  });
-  toyActions.appendChild(openToy);
-  toyCard.appendChild(toyActions);
-  packListEl.appendChild(toyCard);
 
   if (packs.length === 0) {
     packListEl.appendChild(
       makeEl("p", {
         className: "empty-note",
-        text: "No external packs installed yet. Browse community packs above, build one in the browser, or load a local folder.",
+        text: "No game packs installed yet. Pick any Reference Pack below to install in 1 click, or load a local folder.",
       }),
     );
-    return;
-  }
-
-  for (const pack of packs) {
-    packListEl.appendChild(renderPackCard(pack));
+  } else {
+    // Active pack floats to the top for instant glanceability.
+    const sorted = [...packs].sort((a, b) => {
+      const aAct = a.enabled && currentActivePackKey === a.packKey ? 0 : 1;
+      const bAct = b.enabled && currentActivePackKey === b.packKey ? 0 : 1;
+      if (aAct !== bAct) return aAct - bAct;
+      return a.displayName.localeCompare(b.displayName);
+    });
+    for (const pack of sorted) {
+      packListEl.appendChild(renderPackCard(pack));
+    }
   }
 }
 
+// URL input usability: clear button + select existing text on focus so pasting replaces cleanly.
+urlInput.addEventListener("input", syncUrlClearVisibility);
+urlInput.addEventListener("focus", () => {
+  if (urlInput.value.length > 0) urlInput.select();
+});
+clearUrlBtn.addEventListener("click", () => {
+  urlInput.value = "";
+  syncUrlClearVisibility();
+  urlInput.focus();
+});
+
 inspectUrlBtn.addEventListener("click", () => {
-  void startRemoteInspect(urlInput.value);
+  void startRemoteInspect(urlInput.value, undefined, { clearUrlInput: true });
 });
 
 urlInput.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") {
     ev.preventDefault();
-    void startRemoteInspect(urlInput.value);
+    void startRemoteInspect(urlInput.value, undefined, { clearUrlInput: true });
   }
 });
 
@@ -832,19 +989,71 @@ toyBtn.addEventListener("click", () => {
 consentConfirmBtn.addEventListener("click", () => {
   const current = pendingConsent;
   if (!current || busy) return;
-  const artBox = document.getElementById("consent-art-checkbox") as HTMLInputElement | null;
-  const artEnabled = artBox ? artBox.checked : false;
-  void current.onConfirm(artEnabled);
+  const actBox = document.getElementById("consent-activate-checkbox") as HTMLInputElement | null;
+  const activateAfter = actBox ? actBox.checked : true;
+  void current.onConfirm(activateAfter);
 });
 
-consentCancelBtn.addEventListener("click", () => {
+const cancelConsentDialog = (): void => {
   if (busy) return;
   hideConsent();
   setStatus("info", "Installation cancelled.");
+};
+
+consentCancelBtn.addEventListener("click", cancelConsentDialog);
+consentCloseBtn.addEventListener("click", cancelConsentDialog);
+
+// Prevent dismissing the modal while a download/verification is actively running.
+consentDialog.addEventListener("cancel", (ev) => {
+  if (busy) {
+    ev.preventDefault();
+    return;
+  }
+  pendingConsent = null;
+  setModalProgress(null);
+  clearEl(consentBody);
 });
+
+consentDialog.addEventListener("close", () => {
+  consentDialog.returnValue = "";
+  if (!busy && pendingConsent !== null) {
+    pendingConsent = null;
+    setModalProgress(null);
+    clearEl(consentBody);
+  }
+});
+
+// Light-dismiss fallback for browsers without native `closedBy` support (Modern Web Guidance).
+if (!("closedBy" in HTMLDialogElement.prototype)) {
+  const isOutside = (ev: PointerEvent): boolean => {
+    const r = consentDialog.getBoundingClientRect();
+    return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  consentDialog.addEventListener("pointerdown", (ev) => {
+    pressedOutside = isOutside(ev);
+  });
+  consentDialog.addEventListener("pointerup", (ev) => {
+    const wasOutside = pressedOutside;
+    pressedOutside = false;
+    if (!busy && wasOutside && isOutside(ev)) {
+      consentDialog.close();
+    }
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (changes[STORAGE_KEYS.activePackKey] || changes[STORAGE_KEYS.packRevision]) {
+      void renderAll();
+    }
+  });
+}
 
 // Boot: sweep any interrupted staging blobs, render list, and inspect ?install= handoff if present.
 void (async () => {
+  syncUrlClearVisibility();
   const db = await openPackDb();
   try {
     await db.sweepOrphanBlobs();
@@ -856,6 +1065,7 @@ void (async () => {
   const installParam = new URLSearchParams(window.location.search).get("install");
   if (installParam) {
     urlInput.value = installParam;
-    await startRemoteInspect(installParam);
+    syncUrlClearVisibility();
+    await startRemoteInspect(installParam, undefined, { clearUrlInput: true });
   }
 })();

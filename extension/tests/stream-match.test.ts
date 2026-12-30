@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { BUILTIN_TOY_PACK_KEY } from "../src/constants.js";
 import {
   type MatchablePack,
+  planManualPackSelection,
   pruneRemovedPackFromPrefs,
   resolveStreamActivation,
   twitchChannelKey,
@@ -102,13 +103,36 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
 
     const ytTabOverride = resolveStreamActivation({
       site: "youtube",
-      packs: [PACK_A],
+      packs: [PACK_A, PACK_B],
       twitchCategory: null,
       channelKey: "yt:@cardcreator",
-      tabOverride: BUILTIN_TOY_PACK_KEY,
+      tabOverride: "url:bbb",
       channelPrefs: { "yt:@cardcreator": "url:aaa" },
     });
-    expect(ytTabOverride).toEqual({ kind: "active", packKey: BUILTIN_TOY_PACK_KEY, reason: "tab-override" });
+    expect(ytTabOverride).toEqual({ kind: "active", packKey: "url:bbb", reason: "tab-override" });
+
+    // Stale BUILTIN_TOY_PACK_KEY from earlier versions must never activate on YouTube or Twitch.
+    expect(
+      resolveStreamActivation({
+        site: "youtube",
+        packs: [PACK_A],
+        twitchCategory: null,
+        channelKey: "yt:@cardcreator",
+        tabOverride: null,
+        channelPrefs: {},
+        globalActivePackKey: BUILTIN_TOY_PACK_KEY,
+      }),
+    ).toEqual({ kind: "idle", reason: "youtube-manual-only" });
+    expect(
+      resolveStreamActivation({
+        site: "youtube",
+        packs: [PACK_A],
+        twitchCategory: null,
+        channelKey: "yt:@cardcreator",
+        tabOverride: BUILTIN_TOY_PACK_KEY,
+        channelPrefs: { "yt:@cardcreator": BUILTIN_TOY_PACK_KEY },
+      }),
+    ).toEqual({ kind: "idle", reason: "youtube-manual-only" });
 
     const ytForcedOff = resolveStreamActivation({
       site: "youtube",
@@ -130,5 +154,154 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
 
     const pruned = pruneRemovedPackFromPrefs({ "yt:@a": "url:aaa", "yt:@b": "url:bbb" }, "url:aaa");
     expect(pruned).toEqual({ "yt:@b": "url:bbb" });
+  });
+
+  it("keeps sticky globalActivePackKey active across YouTube videos until switched or paused", () => {
+    const ytGlobal = resolveStreamActivation({
+      site: "youtube",
+      packs: [PACK_A],
+      twitchCategory: null,
+      channelKey: "yt:@anycreator",
+      tabOverride: null,
+      channelPrefs: {},
+      globalActivePackKey: "url:aaa",
+    });
+    expect(ytGlobal).toEqual({ kind: "active", packKey: "url:aaa", reason: "global-active" });
+
+    // Disabled global pack must not activate.
+    const ytDisabled = resolveStreamActivation({
+      site: "youtube",
+      packs: [{ ...PACK_A, enabled: false }],
+      twitchCategory: null,
+      channelKey: "yt:@anycreator",
+      tabOverride: null,
+      channelPrefs: {},
+      globalActivePackKey: "url:aaa",
+    });
+    expect(ytDisabled).toEqual({ kind: "idle", reason: "youtube-manual-only" });
+
+    // Global "off" pauses both YouTube and Twitch (even when Twitch category matches).
+    const twPaused = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A],
+      twitchCategory: "Alpha Card Game",
+      channelKey: "tw:streamer1",
+      tabOverride: null,
+      channelPrefs: {},
+      globalActivePackKey: "off",
+      twitchAutoMatch: true,
+    });
+    expect(twPaused).toEqual({ kind: "idle", reason: "forced-off" });
+
+    // On Twitch with auto-match on, exact category match wins over a different global pack;
+    // unmatched categories fall back to the sticky global active pack.
+    const packC: MatchablePack = {
+      packKey: "url:ccc",
+      displayName: "Gamma TCG",
+      enabled: true,
+      twitchCategories: ["Gamma TCG"],
+    };
+    const twAutoWins = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, packC],
+      twitchCategory: "Gamma TCG",
+      channelKey: "tw:streamer2",
+      tabOverride: null,
+      channelPrefs: {},
+      globalActivePackKey: "url:aaa",
+      twitchAutoMatch: true,
+    });
+    expect(twAutoWins).toEqual({ kind: "active", packKey: "url:ccc", reason: "twitch-category" });
+
+    const twFallbackGlobal = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, packC],
+      twitchCategory: "Just Chatting",
+      channelKey: "tw:streamer2",
+      tabOverride: null,
+      channelPrefs: {},
+      globalActivePackKey: "url:aaa",
+      twitchAutoMatch: true,
+    });
+    expect(twFallbackGlobal).toEqual({ kind: "active", packKey: "url:aaa", reason: "global-active" });
+
+    // When twitchAutoMatch is disabled, sticky global pack wins even if another pack matches the Twitch category.
+    const twAutoOff = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, packC],
+      twitchCategory: "Gamma TCG",
+      channelKey: "tw:streamer2",
+      tabOverride: null,
+      channelPrefs: {},
+      globalActivePackKey: "url:aaa",
+      twitchAutoMatch: false,
+    });
+    expect(twAutoOff).toEqual({ kind: "active", packKey: "url:aaa", reason: "global-active" });
+  });
+
+  it("planManualPackSelection resolves Twitch ambiguous ties, overrides Twitch category, and clears legacy channelPrefs", () => {
+    // 1. Twitch ambiguous tie -> sets tabOverride AND globalActivePackKey so tie immediately resolves!
+    const tiePlan = planManualPackSelection({
+      site: "twitch",
+      selectedPackKey: "url:aaa",
+      currentState: "ambiguous",
+      currentReason: "multiple-packs-match",
+      channelKey: "tw:streamer1",
+      channelPrefs: {},
+    });
+    expect(tiePlan).toEqual({
+      globalActivePackKey: "url:aaa",
+      tabOverride: "url:aaa",
+      nextChannelPrefs: null,
+    });
+    const resolvedTie = resolveStreamActivation({
+      site: "twitch",
+      packs: [PACK_A, PACK_B],
+      twitchCategory: "Alpha Card Game",
+      channelKey: "tw:streamer1",
+      tabOverride: tiePlan.tabOverride,
+      channelPrefs: {},
+      globalActivePackKey: tiePlan.globalActivePackKey,
+      twitchAutoMatch: true,
+    });
+    expect(resolvedTie).toEqual({ kind: "active", packKey: "url:aaa", reason: "tab-override" });
+
+    // 2. Manual switch on 1-match Twitch category stream -> sets tabOverride so it does not snap back.
+    const overridePlan = planManualPackSelection({
+      site: "twitch",
+      selectedPackKey: "url:bbb",
+      currentState: "active",
+      currentReason: "twitch-category",
+      channelKey: "tw:streamer1",
+      channelPrefs: {},
+    });
+    expect(overridePlan.tabOverride).toBe("url:bbb");
+
+    // 3. Explicit pick on a channel with legacy channelPrefs clears that channel entry cleanly.
+    const legacyPlan = planManualPackSelection({
+      site: "youtube",
+      selectedPackKey: "url:aaa",
+      currentState: "idle",
+      currentReason: "forced-off",
+      channelKey: "yt:@legacy",
+      channelPrefs: { "yt:@legacy": "off", "yt:@other": "url:bbb" },
+    });
+    expect(legacyPlan).toEqual({
+      globalActivePackKey: "url:aaa",
+      tabOverride: null,
+      nextChannelPrefs: { "yt:@other": "url:bbb" },
+    });
+
+    // 4. Pausing ("off") never sets a tabOverride.
+    const pausePlan = planManualPackSelection({
+      site: "twitch",
+      selectedPackKey: "off",
+      currentState: "active",
+      currentReason: "twitch-category",
+      channelKey: "tw:streamer1",
+      channelPrefs: {},
+    });
+    expect(pausePlan.tabOverride).toBeNull();
+    expect(pausePlan.globalActivePackKey).toBe("off");
   });
 });
