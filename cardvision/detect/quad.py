@@ -151,6 +151,26 @@ def fold_angle_deg(quad: Sequence[Sequence[float]] | None, look: int = 0) -> flo
     return 0.0 if total == 0.0 else float(total)
 
 
+def preferred_look_for_angle(quad: Sequence[Sequence[float]], target_angle_deg: float) -> tuple[int, float]:
+    """Return ``(look, angular_error_deg)`` in ``0..3`` whose ``card_up_angle_deg`` best matches ``target_angle_deg``.
+
+    Resolves orientation geometrically from the live quad instead of caching a raw integer ``look``
+    across frames, so 90-degree or 180-degree corner-roll flips in ``canonicalize_quad`` cannot
+    introduce polarity or tap glitches.
+    """
+    best_look = 0
+    best_err = 360.0
+    target = float(target_angle_deg)
+    for k in range(4):
+        deg = card_up_angle_deg(quad, k)
+        diff = ((deg - target + 180.0) % 360.0) - 180.0
+        err = abs(diff)
+        if err < best_err - 1e-9:
+            best_look = k
+            best_err = err
+    return best_look, float(best_err)
+
+
 def _clip_edge(
     subject: list[Point],
     ax: float,

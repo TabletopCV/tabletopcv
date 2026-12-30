@@ -170,15 +170,23 @@ def _choice(orientation: int, look: Look, retried: bool, rule: AcceptRule) -> Ch
     )
 
 
-def choose_look(upright: Look, rotations: Callable[[], Sequence[Look]], rule: AcceptRule = AcceptRule()) -> Choice:
+def choose_look(
+    upright: Look,
+    rotations: Callable[[], Sequence[Look]],
+    rule: AcceptRule = AcceptRule(),
+    *,
+    all_looks: bool = False,
+) -> Choice:
     """Apply the orientation rule to one crop.
 
-    ``rotations`` returns the looks at one, two and three quarter turns, in that order. It is
-    called at most once, and only when the upright look is not accepted and the rule's
-    ``rotation_retry`` is true, so a caller can defer the cost of embedding the turned crops
-    until they are needed.
+    ``rotations`` returns the looks at one, two and three quarter turns, in that order. By default
+    (``all_looks=False``) it is called at most once, and only when the upright look is not accepted
+    and the rule's ``rotation_retry`` is true, so a caller can defer the cost of embedding the
+    turned crops until they are needed. When ``all_looks=True`` and ``rule.rotation_retry`` is
+    true, all four looks are always evaluated so a partial rotation-invariant upright hit cannot
+    preempt a higher-scoring turned look.
     """
-    if rule.accepts(upright) or not rule.rotation_retry:
+    if not rule.rotation_retry or (not all_looks and rule.accepts(upright)):
         return _choice(0, upright, False, rule)
     looks = [upright, *rotations()]
     if len(looks) != 4:
@@ -195,11 +203,11 @@ def choose_look(upright: Look, rotations: Callable[[], Sequence[Look]], rule: Ac
     return _choice(best, looks[best], True, rule)
 
 
-def choose_among(looks: Sequence[Look], rule: AcceptRule = AcceptRule()) -> Choice:
+def choose_among(looks: Sequence[Look], rule: AcceptRule = AcceptRule(), *, all_looks: bool = False) -> Choice:
     """The orientation rule for a crop whose four looks are already known (upright first).
 
     The turned looks are disregarded when the rule's ``rotation_retry`` is false.
     """
     if len(looks) != 4:
         raise ValueError(f"expected four looks, got {len(looks)}")
-    return choose_look(looks[0], lambda: looks[1:], rule)
+    return choose_look(looks[0], lambda: looks[1:], rule, all_looks=all_looks)

@@ -102,7 +102,10 @@ a minor release** (0.X.0), not only at 1.0. The changelog names each change.
 - **`tabletopcv bridge`** (zero-extra-dependency local OBS broadcast overlay, producer desk, live
   digital table, `BridgeEventV1` SSE, and `TableEventV2` `/v2/events` SSE server, [bridge.md](bridge.md)).
 - **`tabletopcv events`** (deterministic canonical `TableEventV2` JSONL video exporter backed by
-  `BoardGraph` and `TableStateV2`, [commands.md](commands.md#tabletopcv-events)).
+  `BoardGraph`, `TrackGate`, and `TableStateV2`, [commands.md](commands.md#tabletopcv-events)).
+- **Track-gated CPU recognition (`cardvision/infer/track_gate.py`):** split `Pipeline.detect_frame`
+  and `Pipeline.recognize_detections`, `all_looks` unconditional 4-look recognition,
+  `preferred_look_for_angle`, and `TrackGate` stationary skip with periodic staggered heartbeats.
 - **4-corner quad detector contract (`13 + C` rows under `arm: "yolox"`):** optional `cls_hand`,
   `nms.polygon: true`, pure-NumPy/TS Polygon NMS and projective homography rectification
   (`cardvision/detect/quad.py`, `browser/src/detector/quad.ts`), `dinov2_224` preprocessing,

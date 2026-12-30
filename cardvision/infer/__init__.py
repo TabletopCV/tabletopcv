@@ -27,6 +27,7 @@ from cardvision.infer.inspector import (
 )
 from cardvision.infer.pipeline import (
     Card,
+    DetectedFrame,
     DroppedBox,
     FrameResult,
     Pipeline,
@@ -50,6 +51,15 @@ from cardvision.infer.table_state import (
     events_to_jsonl,
     suggest_layout,
 )
+from cardvision.infer.track_gate import (
+    GateDecision,
+    TrackedFrameStep,
+    TrackGate,
+    TrackGateConfig,
+    TrackGateFrameStats,
+    TrackGateStats,
+    analyze_tracked_frame,
+)
 from cardvision.infer.scanner import (
     AppearanceBox,
     AppearanceEvent,
@@ -71,9 +81,11 @@ __all__ = [
     "CardAppearance",
     "CardAppearanceScanner",
     "CardStateV2",
+    "DetectedFrame",
     "DroppedBox",
     "Frame",
     "FrameResult",
+    "GateDecision",
     "LayoutSuggestion",
     "Pipeline",
     "ScanStep",
@@ -85,9 +97,15 @@ __all__ = [
     "TableStateConfig",
     "TableStateV2",
     "TableStepResult",
+    "TrackGate",
+    "TrackGateConfig",
+    "TrackGateFrameStats",
+    "TrackGateStats",
+    "TrackedFrameStep",
     "VideoSupportMissing",
     "analysis_frame",
     "analysis_size",
+    "analyze_tracked_frame",
     "annotate",
     "card_json",
     "classify_card_reason",

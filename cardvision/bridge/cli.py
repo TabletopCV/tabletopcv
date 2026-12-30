@@ -20,7 +20,7 @@ from cardvision.bridge.state import (
     clamp_fps,
     parse_decklist_file,
 )
-from cardvision.infer.events_cli import LAYOUT_CHOICES, parse_xywh_rect
+from cardvision.infer.events_cli import LAYOUT_CHOICES, MAX_CPU_THREADS, default_cpu_threads, parse_xywh_rect
 from cardvision.infer.frames import VideoSupportMissing
 from cardvision.pack.build import PACK_MANIFEST_NAME
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
@@ -130,6 +130,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="enforce the loopback Host allowlist even when bound to 0.0.0.0 (recommended inside Docker)",
     )
+    parser.add_argument(
+        "--no-track-gate",
+        action="store_true",
+        help="disable track-gated CPU skip and re-embed every detected face on every frame (all-4 reference mode)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help=f"ONNX Runtime CPU intra-op thread count, 1..{MAX_CPU_THREADS} (default min(4, cpu_count))",
+    )
 
 
 def _read_pack_art_config(pack_spec: str) -> dict[str, Any] | None:
@@ -168,6 +180,13 @@ def run(args: argparse.Namespace) -> int:
     if args.loop and args.video is None:
         print("tabletopcv bridge: --loop requires --video", file=sys.stderr)
         return 1
+    threads = default_cpu_threads() if args.threads is None else args.threads
+    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1 or threads > MAX_CPU_THREADS:
+        print(
+            f"tabletopcv bridge: --threads must be an integer between 1 and {MAX_CPU_THREADS}, got {args.threads}",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         table_roi = (
@@ -188,6 +207,7 @@ def run(args: argparse.Namespace) -> int:
             packs=(args.pack,) if args.pack else (),
             releases=(args.release,) if args.release else (),
             weights_dir=args.weights,
+            intra_op_threads=threads,
         )
     except ServeLoadError as exc:
         print(f"tabletopcv bridge: failed\n  - {exc}", file=sys.stderr)
@@ -217,6 +237,7 @@ def run(args: argparse.Namespace) -> int:
             allowlist_boost=float(args.allowlist_boost),
             layout=args.layout,
             table_roi=table_roi,
+            track_gate=not bool(args.no_track_gate),
         ),
         deck_prior=deck_prior,
         exclude_rects=exclude_rects,

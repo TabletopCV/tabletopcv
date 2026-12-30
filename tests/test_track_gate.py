@@ -1,0 +1,1007 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for Level 2 PR 3: split detect/recognize, all-looks, embeddings, and ``TrackGate`` CPU skip."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import threading
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from cardvision import cli
+from cardvision.bridge import BridgeConfig, BridgeState
+from cardvision.core.bank import load_bank
+from cardvision.core.catalog import load_catalog, parse_catalog
+from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS
+from cardvision.core.images import load_rgb
+from cardvision.core.onnx import create_session
+from cardvision.detect import Detection, Quad, card_up_angle_deg, preferred_look_for_angle
+from cardvision.infer import (
+    DetectedFrame,
+    FrameResult,
+    Pipeline,
+    TableLayout,
+    TableStateConfig,
+    TableStateV2,
+    TrackGate,
+    TrackGateConfig,
+    analyze_tracked_frame,
+    events_cli,
+    events_to_jsonl,
+)
+from cardvision.infer.board_graph import BoardGraph, BoardGraphConfig
+from cardvision.infer.frames import Frame
+from cardvision.infer.pipeline import Card as DetectedCard
+from cardvision.recognize import AcceptRule, Look, Recognizer, choose_among, choose_look, load_accept
+from cardvision.recognize.recognizer import Candidate, Recognition
+from cardvision.serve.loader import GameSlot, ServeRegistry
+from test_infer_toy_models import ToySetup, build_bank, build_recognizer
+
+
+def _rotated_quad(cx: float, cy: float, w: float, h: float, deg: float) -> Quad:
+    rad = math.radians(deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    hw, hh = w * 0.5, h * 0.5
+    local = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+    pts = [(cx + x * ca - y * sa, cy + x * sa + y * ca) for x, y in local]
+    return (pts[0], pts[1], pts[2], pts[3])
+
+
+def _aabb(quad: Quad) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in quad]
+    ys = [p[1] for p in quad]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _textured_frame(width: int = 640, height: int = 360, *, seed: int = 19) -> np.ndarray:
+    del seed
+    arr = np.zeros((height, width, 3), dtype=np.uint8)
+    yy, xx = np.indices((height, width))
+    # High-contrast checkerboard with asymmetric top/bottom & left/right color bands so
+    # BoardGraph fast-lock sharpness/haze pass cleanly AND 180-degree flips/swaps change patches sharply.
+    checker = ((xx // 6) + (yy // 6)) % 2
+    hi = (checker == 1)
+    # Top half: warm amber/crimson checkerboard (no glare >= 225); bottom half: deep cyan/indigo checkerboard.
+    top = yy < (height // 2)
+    arr[:, :, 0] = np.where(top, np.where(hi, 210, 25), np.where(hi, 45, 20)).astype(np.uint8)
+    arr[:, :, 1] = np.where(top, np.where(hi, 120, 20), np.where(hi, 195, 30)).astype(np.uint8)
+    arr[:, :, 2] = np.where(top, np.where(hi, 40, 15), np.where(hi, 215, 35)).astype(np.uint8)
+    # Add horizontal asymmetry so left/right flips also diverge strongly.
+    right = xx >= (width // 2)
+    arr[:, :, 0] = np.where(right, np.clip(arr[:, :, 0].astype(np.int16) - 20, 10, 215), arr[:, :, 0]).astype(np.uint8)
+    return arr
+
+
+def _make_rec(
+    card_id: str | None,
+    name: str | None,
+    *,
+    top_id: str | None = None,
+    top_name: str | None = None,
+    look: int = 0,
+    sim: float = 0.92,
+    margin: float = 0.25,
+    accepted: bool = True,
+    emb_axis: int = 0,
+) -> Recognition:
+    tid = top_id or card_id or "UNK-1"
+    tname = top_name or name or "Unknown"
+    vec = np.zeros(8, dtype=np.float32)
+    vec[emb_axis % 8] = 1.0
+    return Recognition(
+        name=name if accepted else None,
+        card_id=card_id if accepted else None,
+        top_id=tid,
+        top_name=tname,
+        similarity=sim,
+        margin=margin,
+        look=look,
+        retried=True,
+        tau_passed=sim >= 0.62,
+        accepted=accepted,
+        top_k=(
+            Candidate(card_id=tid, name=tname, similarity=sim, margin=margin),
+            Candidate(card_id="RIVAL-9", name="Rival", similarity=max(0.0, sim - margin), margin=0.0),
+        ),
+        embedding=vec,
+    )
+
+
+class _SplitScriptedPipeline:
+    """Split-capable pipeline double recording exact recognized indices per frame."""
+
+    def __init__(
+        self,
+        *,
+        tau: float = 0.62,
+        delta: float = 0.05,
+        has_spatial: bool = False,
+    ) -> None:
+        self.frames: list[tuple[tuple[DetectedCard, ...], dict[int, Recognition]]] = []
+        self._idx = 0
+        self.recognized_history: list[tuple[int, ...]] = []
+        self.all_looks_calls: list[bool] = []
+        self.analyze_calls = 0
+
+        class _Rule:
+            def __init__(inner_self) -> None:
+                inner_self.tau = tau
+                inner_self.delta = delta
+                inner_self.rotation_retry = True
+
+            def to_json(inner_self) -> dict[str, Any]:
+                return {"tau": tau, "delta": delta, "rotationRetry": True}
+
+        class _Rec:
+            def __init__(inner_self) -> None:
+                inner_self.rule = _Rule()
+                inner_self.spatial = object() if has_spatial else None
+
+        self.recognizer = _Rec()
+
+    def push_frame(self, cards: Sequence[DetectedCard], recs: Mapping[int, Recognition]) -> None:
+        # Store raw (unrecognized) detection cards plus their recognitions separately.
+        raw_cards = tuple(
+            DetectedCard(
+                index=c.index,
+                box=c.box,
+                score=c.score,
+                cls=c.cls,
+                recognition=None,
+                crop=None,
+                quad=c.quad,
+                label=c.label,
+            )
+            for c in cards
+        )
+        self.frames.append((raw_cards, dict(recs)))
+
+    def detect_frame(
+        self,
+        rgb: np.ndarray,
+        name: str = "",
+        source: str = "",
+        t: float = 0.0,
+        *,
+        exclude_rects: Any = None,
+        exclude_overlap: float = 0.5,
+        include_dropped_boxes: bool = False,
+    ) -> DetectedFrame:
+        idx = min(self._idx, len(self.frames) - 1)
+        raw_cards, _ = self.frames[idx]
+        self._cur_idx = idx
+        self._idx += 1
+        h, w = rgb.shape[:2]
+        return DetectedFrame(
+            name=name,
+            source=source,
+            t=t,
+            frame_width=w,
+            frame_height=h,
+            analysis_width=w,
+            analysis_height=h,
+            cards=raw_cards,
+            detect_ms=1.0,
+        )
+
+    def recognize_detections(
+        self,
+        detected: DetectedFrame,
+        *,
+        indices: Any = None,
+        all_looks: bool = False,
+        **kwargs: Any,
+    ) -> FrameResult:
+        _, recs = self.frames[self._cur_idx]
+        selected = (
+            tuple(c.index for c in detected.cards if c.cls == DETECTOR_FACE_CLASS)
+            if indices is None
+            else tuple(sorted(int(i) for i in indices))
+        )
+        self.recognized_history.append(selected)
+        self.all_looks_calls.append(bool(all_looks))
+        sel_set = set(selected)
+        out_cards = tuple(
+            DetectedCard(
+                index=c.index,
+                box=c.box,
+                score=c.score,
+                cls=c.cls,
+                recognition=recs.get(c.index) if c.index in sel_set else None,
+                crop=None,
+                quad=c.quad,
+                label=c.label,
+            )
+            for c in detected.cards
+        )
+        return FrameResult(
+            name=detected.name,
+            source=detected.source,
+            t=detected.t,
+            frame_width=detected.frame_width,
+            frame_height=detected.frame_height,
+            analysis_width=detected.analysis_width,
+            analysis_height=detected.analysis_height,
+            cards=out_cards,
+            ms=1.5,
+        )
+
+    def analyze(self, rgb: np.ndarray, **kwargs: Any) -> FrameResult:
+        self.analyze_calls += 1
+        det = self.detect_frame(
+            rgb,
+            name=str(kwargs.get("name", "")),
+            source=str(kwargs.get("source", "")),
+            t=float(kwargs.get("t", 0.0)),
+        )
+        return self.recognize_detections(det, indices=None, all_looks=bool(kwargs.get("all_looks", False)))
+
+
+class _CountingSession:
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self.batches: list[int] = []
+
+    def get_inputs(self):
+        return self._session.get_inputs()
+
+    def get_outputs(self):
+        return self._session.get_outputs()
+
+    def run(self, outputs, feed):
+        self.batches.append(len(next(iter(feed.values()))))
+        return self._session.run(outputs, feed)
+
+
+def _demo_catalog():
+    return parse_catalog(
+        {
+            "game": "demo",
+            "locale": "en",
+            "kinds": {"landscape": []},
+            "cards": [
+                {"id": "C-1", "name": "Amber Kite", "kind": "unit", "art": None},
+                {"id": "C-2", "name": "Cobalt Ridge", "kind": "unit", "art": None},
+                {"id": "C-3", "name": "Emerald Spire", "kind": "unit", "art": None},
+                {"id": "C-4", "name": "HUD Banner", "kind": "unit", "art": None},
+                {"id": "UNK-1", "name": "Unknown", "kind": "unit", "art": None},
+            ],
+        },
+        source="demo.json",
+    )
+
+
+# ----------------------------------------------------------------------------- geometry & all-looks
+
+
+def test_preferred_look_for_angle_survives_corner_rolls_and_reversal() -> None:
+    base = _rotated_quad(200.0, 200.0, 63.0, 88.0, 90.0)
+    target = card_up_angle_deg(base, 0)
+    assert target == pytest.approx(90.0, abs=1e-4)
+
+    # Rolling vertices by 0, 1, 2, 3 steps or reversing winding must always recover +90 deg with ~0 err.
+    for roll in range(4):
+        rolled = tuple(base[(i + roll) % 4] for i in range(4))
+        lk, err = preferred_look_for_angle(rolled, target)
+        assert err < 1e-4
+        assert card_up_angle_deg(rolled, lk) == pytest.approx(target, abs=1e-4)
+        rev = tuple(reversed(rolled))
+        lk_rev, err_rev = preferred_look_for_angle(rev, target)
+        assert err_rev < 1e-4
+        assert card_up_angle_deg(rev, lk_rev) == pytest.approx(target, abs=1e-4)
+
+
+def test_choose_look_all_looks_prevents_early_exit_on_upright_hit() -> None:
+    rule = AcceptRule(tau=0.62, delta=0.05, rotation_retry=True)
+    upright = Look(top=0, score=0.66, margin=0.08)
+    turned = [
+        Look(top=0, score=0.92, margin=0.31),
+        Look(top=2, score=0.41, margin=0.02),
+        Look(top=3, score=0.45, margin=0.03),
+    ]
+    called = 0
+
+    def _rot():
+        nonlocal called
+        called += 1
+        return turned
+
+    early = choose_look(upright, _rot, rule, all_looks=False)
+    assert early.orientation == 0 and early.retried is False and called == 0
+
+    full = choose_look(upright, _rot, rule, all_looks=True)
+    assert full.orientation == 1 and full.retried is True and full.look.score == pytest.approx(0.92)
+    assert called == 1
+
+    # choose_among forwards all_looks; rotation_retry=False still stays on look 0.
+    assert choose_among([upright, *turned], rule, all_looks=True).orientation == 1
+    no_retry = AcceptRule(tau=0.62, delta=0.05, rotation_retry=False)
+    assert choose_among([upright, *turned], no_retry, all_looks=True).orientation == 0
+
+
+def test_recognizer_all_looks_single_batch_and_unit_embedding(tmp_path: Path, toy) -> None:
+    catalog_path, art_dir = toy
+    model = build_recognizer(tmp_path / "recognizer.onnx")
+    bank = build_bank(tmp_path / "bank.json", model, catalog_path, art_dir)
+    catalog = load_catalog(catalog_path)
+    ids, rows, _ = load_bank(bank)
+    session = _CountingSession(create_session(model))
+    rec = Recognizer(session, ids, rows, catalog.names(), AcceptRule(tau=0.5, delta=0.01, rotation_retry=True))
+
+    crops = [
+        load_rgb(art_dir / "TOY-001.png"),
+        np.ascontiguousarray(np.rot90(load_rgb(art_dir / "TOY-003.png"), 1)),
+    ]
+    # all_looks=True runs ONE single 4*N batch and populates unit-normalized embeddings.
+    out_all = rec.recognize(crops, all_looks=True)
+    assert session.batches == [8]
+    assert len(out_all) == 2
+    assert all(r.retried is True for r in out_all)
+    assert out_all[0].card_id == "TOY-001" and out_all[0].look == 0
+    assert out_all[1].card_id == "TOY-003" and out_all[1].look == 3
+    for r in out_all:
+        assert r.embedding is not None
+        assert r.embedding.dtype == np.float32
+        assert float(np.linalg.norm(r.embedding)) == pytest.approx(1.0, abs=1e-5)
+
+    # Default all_looks=False still early-exits upright cards and populates embeddings too.
+    session.batches.clear()
+    out_early = rec.recognize(crops, all_looks=False)
+    assert session.batches[0] == 2
+    for r in out_early:
+        assert r.embedding is not None
+        assert float(np.linalg.norm(r.embedding)) == pytest.approx(1.0, abs=1e-5)
+
+    # rotation_retry=False with all_looks=True runs only 1*N upright batch.
+    session.batches.clear()
+    rec_no_rot = Recognizer(session, ids, rows, catalog.names(), AcceptRule(tau=0.5, delta=0.01, rotation_retry=False))
+    out_nr = rec_no_rot.recognize(crops, all_looks=True)
+    assert session.batches == [2]
+    assert all(r.retried is False and r.embedding is not None for r in out_nr)
+
+
+def test_pipeline_detect_frame_and_recognize_detections_parity_and_subset(tmp_path: Path, toy) -> None:
+    toy_dir = tmp_path / "toy-pipe"
+    toy_dir.mkdir()
+    setup = ToySetup(toy_dir, *toy)
+    catalog = load_catalog(setup.catalog)
+    rule = load_accept(setup.accept)
+    det = Pipeline.open(setup.detector, setup.recognizer, setup.bank, catalog, rule, intra_op_threads=1).detector
+    ids, rows, _ = load_bank(setup.bank)
+    counting_sess = _CountingSession(create_session(setup.recognizer, intra_op_threads=1))
+    rec = Recognizer(counting_sess, ids, rows, catalog.names(), rule)
+    pipe = Pipeline(det, rec)
+
+    full = pipe.analyze(setup.frame, name="scene.png", source="mem", t=1.25, include_dropped_boxes=True)
+    counting_sess.batches.clear()
+
+    detected = pipe.detect_frame(setup.frame, name="scene.png", source="mem", t=1.25, include_dropped_boxes=True)
+    assert counting_sess.batches == []  # detect_frame never runs recognizer
+    assert len(detected.cards) == len(full.cards)
+    assert all(c.recognition is None and c.crop is None for c in detected.cards)
+
+    # Full indices=None matches analyze() exactly.
+    split_full = pipe.recognize_detections(detected)
+    assert [(c.box, c.cls, c.recognition) for c in split_full.cards] == [
+        (c.box, c.cls, c.recognition) for c in full.cards
+    ]
+    assert split_full.dropped_boxes == full.dropped_boxes
+
+    # Empty indices runs ZERO recognizer calls and crops nothing.
+    counting_sess.batches.clear()
+    empty = pipe.recognize_detections(detected, indices=())
+    assert counting_sess.batches == []
+    assert all(c.recognition is None and c.crop is None for c in empty.cards)
+
+    # Subset indices recognizes ONLY requested face index.
+    counting_sess.batches.clear()
+    subset = pipe.recognize_detections(detected, indices=(0,), all_looks=True)
+    assert counting_sess.batches == [4]
+    assert subset.cards[0].recognition is not None and subset.cards[0].recognition.card_id == "TOY-001"
+    assert all(c.recognition is None for c in subset.cards[1:])
+
+    # Verify _cut preserves unscaled dropped boxes on a 2560x1440 resized frame (no double-scaling).
+    wide = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    tiny_det = Detection(10.0, 20.0, 10.0, 10.0, 0.9, 0)  # too_small (< 24 px)
+
+    class _OneDet:
+        def look(self, _rgb):
+            return [tiny_det], 0.9
+
+    wide_pipe = Pipeline(_OneDet(), rec)  # type: ignore[arg-type]
+    cut = wide_pipe._cut(wide, include_dropped_boxes=True)
+    res_cut = cut.result({}, {}, "w", "s", 0.0, 0.0)
+    res_an = wide_pipe.analyze(wide, name="w", source="s", t=0.0, include_dropped_boxes=True)
+    assert res_cut.dropped_boxes == res_an.dropped_boxes
+    assert res_cut.dropped_boxes[0].box[0] == pytest.approx(10.0 * (2560 / 1920), abs=1e-4)
+
+
+# ----------------------------------------------------------------------------- TrackGate core invariants
+
+
+def test_track_gate_skips_stationary_locked_survives_180_quad_roll_and_matches_ungated() -> None:
+    rgb = _textured_frame()
+    q_left = _rotated_quad(180.0, 180.0, 63.0, 88.0, 90.0)
+    q_left_rolled = (q_left[2], q_left[3], q_left[0], q_left[1])  # 180-deg vertex roll!
+    q_right = _rotated_quad(460.0, 180.0, 63.0, 88.0, -90.0)
+
+    def _run(gated: bool) -> tuple[str, _SplitScriptedPipeline, TrackGate]:
+        pipe = _SplitScriptedPipeline()
+        for f in range(6):
+            ql = q_left_rolled if f == 3 else q_left
+            c0 = DetectedCard(index=0, box=_aabb(ql), score=0.95, cls=0, quad=ql)
+            c1 = DetectedCard(index=1, box=_aabb(q_right), score=0.95, cls=0, quad=q_right)
+            # When quad vertices roll 180 deg, true look flips 0 -> 2 so physical angle stays +90 deg.
+            r0 = _make_rec("C-1", "Amber Kite", look=2 if f == 3 else 0, emb_axis=1)
+            r1 = _make_rec("C-2", "Cobalt Ridge", look=0, emb_axis=2)
+            pipe.push_frame((c0, c1), {0: r0, 1: r1})
+
+        bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
+        board = BoardGraph(bcfg)
+        gate = TrackGate(TrackGateConfig(enabled=gated, all_looks=True))
+        state = TableStateV2(TableLayout.preset("2p_lr"), config=TableStateConfig(session_id="parity", emit_snapshots=False))
+        evs = []
+        for f in range(6):
+            t_sec = f * 0.5
+            tracked = analyze_tracked_frame(
+                pipe,
+                rgb,
+                t_sec=t_sec,
+                live_tracks=board.live_track_views(),
+                board_config=bcfg,
+                gate=gate,
+                all_looks=True,
+            )
+            bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+            gate.observe_step(
+                bs,
+                tracked.observations,
+                t_sec=t_sec,
+                rgb=rgb,
+                recognized_indices=tracked.recognized_indices,
+                frame_stats=tracked.stats,
+            )
+            evs.extend(state.step(bs, frame_size=(640, 360)).events)
+        return events_to_jsonl(evs), pipe, gate
+
+    ref_jsonl, ref_pipe, _ = _run(False)
+    gated_jsonl, gated_pipe, gate = _run(True)
+
+    assert gated_jsonl == ref_jsonl
+    # Frame 0 embeds both cards; frames 1..5 skip both cards completely (including rolled frame 3!).
+    assert gated_pipe.recognized_history == [(0, 1), (), (), (), (), ()]
+    assert gated_pipe.all_looks_calls == [True, True, True, True, True, True]
+    assert ref_pipe.analyze_calls == 6
+    st = gate.stats()
+    assert st.faces_detected == 12
+    assert st.faces_embedded == 2
+    assert st.faces_skipped_locked == 10
+    assert st.skip_rate == pytest.approx(10 / 12, abs=1e-4)
+
+
+def test_track_gate_reembeds_on_patch_change_180_flip_rotation_drift_and_flat_swap() -> None:
+    rgb_base = _textured_frame()
+    q0 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    b0 = _aabb(q0)
+    x0, y0, bw, bh = (int(b0[0]), int(b0[1]), int(b0[2]), int(b0[3]))
+
+    # 1. Exact same box with 180-deg flipped pixels -> patch MAD/NCC forces immediate re-embed.
+    rgb_flip = rgb_base.copy()
+    rgb_flip[y0 : y0 + bh, x0 : x0 + bw] = np.rot90(rgb_base[y0 : y0 + bh, x0 : x0 + bw], 2)
+
+    # 2. Exact same box painted solid uniform color (flat replacement) -> ncc=0 forces re-embed.
+    rgb_flat = rgb_base.copy()
+    mean_col = rgb_base[y0 : y0 + bh, x0 : x0 + bw].mean(axis=(0, 1)).astype(np.uint8)
+    rgb_flat[y0 : y0 + bh, x0 : x0 + bw] = mean_col
+
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True, all_looks=True))
+    pipe = _SplitScriptedPipeline()
+
+    # Frame 0: initial lock
+    # Frame 1: unchanged -> skip
+    # Frame 2: 180-deg pixel flip in place -> MUST re-embed
+    # Frame 3: back to rgb_base with 20-deg rotation -> MUST re-embed
+    # Frame 4: back to rgb_base steady at q0 -> locks fresh anchor at q0
+    # Frame 5: flat color swap -> MUST re-embed
+    q_rot20 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 20.0)
+    seq = [
+        (0.0, rgb_base, q0),
+        (0.5, rgb_base, q0),
+        (1.0, rgb_flip, q0),
+        (1.5, rgb_base, q_rot20),
+        (2.0, rgb_base, q0),
+        (2.5, rgb_base, q0),
+        (3.0, rgb_flat, q0),
+    ]
+    for _t, _img, q in seq:
+        pipe.push_frame((DetectedCard(index=0, box=_aabb(q), score=0.95, cls=0, quad=q),), {0: _make_rec("C-1", "Amber Kite")})
+
+    for t_sec, img, _q in seq:
+        tracked = analyze_tracked_frame(
+            pipe,
+            img,
+            t_sec=t_sec,
+            live_tracks=board.live_track_views(),
+            board_config=bcfg,
+            gate=gate,
+        )
+        bs = board.step(t_sec, tracked.observations, frame_rgb=img, frame_size=(640, 360))
+        gate.observe_step(
+            bs,
+            tracked.observations,
+            t_sec=t_sec,
+            rgb=img,
+            recognized_indices=tracked.recognized_indices,
+            frame_stats=tracked.stats,
+        )
+
+    assert pipe.recognized_history[0] == (0,)  # initial
+    assert pipe.recognized_history[1] == ()    # stationary skip
+    assert pipe.recognized_history[2] == (0,)  # 180-deg pixel flip caught!
+    assert pipe.recognized_history[3] == (0,)  # 20-deg rotation caught!
+    assert pipe.recognized_history[6] == (0,)  # flat texture swap caught!
+
+    # Cumulative drift check: tiny 2.5 px steps (frame-to-frame IoU ~0.94 > 0.90) eventually drop below 0.90 vs anchor.
+    board2 = BoardGraph(bcfg)
+    gate2 = TrackGate(TrackGateConfig(enabled=True, min_quad_iou=0.90, max_patch_mad=255.0, min_patch_ncc=-1.0))
+    pipe2 = _SplitScriptedPipeline()
+    for step_i in range(6):
+        q_step = _rotated_quad(200.0 + step_i * 2.5, 180.0, 63.0, 88.0, 0.0)
+        pipe2.push_frame((DetectedCard(index=0, box=_aabb(q_step), score=0.95, cls=0, quad=q_step),), {0: _make_rec("C-1", "Amber Kite")})
+    for step_i in range(6):
+        t_sec = step_i * 0.5
+        tracked = analyze_tracked_frame(
+            pipe2,
+            rgb_base,
+            t_sec=t_sec,
+            live_tracks=board2.live_track_views(),
+            board_config=bcfg,
+            gate=gate2,
+        )
+        bs = board2.step(t_sec, tracked.observations, frame_rgb=rgb_base, frame_size=(640, 360))
+        gate2.observe_step(
+            bs,
+            tracked.observations,
+            t_sec=t_sec,
+            rgb=rgb_base,
+            recognized_indices=tracked.recognized_indices,
+            frame_stats=tracked.stats,
+        )
+    # Frame 0 embeds; frame 1 skips (shift 2.5px -> IoU ~0.92); by frame 2/3 cumulative shift exceeds anchor IoU 0.90!
+    assert pipe2.recognized_history[0] == (0,)
+    assert pipe2.recognized_history[1] == ()
+    assert any(h == (0,) for h in pipe2.recognized_history[2:])
+
+
+def test_track_gate_challenger_invalidates_anchor_and_allows_lock_break() -> None:
+    rgb = _textured_frame()
+    q = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True, heartbeat_sec=1.0, hard_heartbeat_sec=2.0))
+    pipe = _SplitScriptedPipeline()
+
+    # Use a similar embedding (cos ~ 0.70 >= 0.56) so BoardGraph's Z-Stack gate does NOT split
+    # into a new track; instead T1 enters challenger_streak 1 -> 2 -> 3 and breaks in place.
+    v1 = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v2 = np.array([0.70, 0.7141428, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    rec_c1 = _make_rec("C-1", "Amber Kite")
+    rec_c1 = Recognition(
+        name=rec_c1.name, card_id=rec_c1.card_id, top_id=rec_c1.top_id, top_name=rec_c1.top_name,
+        similarity=rec_c1.similarity, margin=rec_c1.margin, look=0, retried=True,
+        tau_passed=True, accepted=True, top_k=rec_c1.top_k, embedding=v1,
+    )
+    rec_c2 = _make_rec("C-2", "Cobalt Ridge")
+    rec_c2 = Recognition(
+        name=rec_c2.name, card_id=rec_c2.card_id, top_id=rec_c2.top_id, top_name=rec_c2.top_name,
+        similarity=rec_c2.similarity, margin=rec_c2.margin, look=0, retried=True,
+        tau_passed=True, accepted=True, top_k=rec_c2.top_k, embedding=v2,
+    )
+
+    # Frame 0 (t=0.0): locks T1 -> C-1.
+    # Frame 1 (t=0.5): skips.
+    # Frame 2 (t=1.2): heartbeat runs, sees C-2 (challenger_streak=1) -> MUST invalidate anchor!
+    # Frame 3 (t=1.5): MUST NOT skip (challenger_streak=2).
+    # Frame 4 (t=1.8): MUST NOT skip (challenger_streak=3, dt=0.6 >= 0.4 -> breaks T1 lock to C-2!).
+    # Frame 5 (t=2.1): T1 now locked to C-2 with fresh anchor -> skips cleanly!
+    times = [0.0, 0.5, 1.2, 1.5, 1.8, 2.1]
+    recs = [rec_c1, rec_c1, rec_c2, rec_c2, rec_c2, rec_c2]
+    for r in recs:
+        pipe.push_frame((DetectedCard(index=0, box=_aabb(q), score=0.95, cls=0, quad=q),), {0: r})
+
+    last_step = None
+    for t_sec in times:
+        tracked = analyze_tracked_frame(
+            pipe,
+            rgb,
+            t_sec=t_sec,
+            live_tracks=board.live_track_views(),
+            board_config=bcfg,
+            gate=gate,
+        )
+        last_step = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(
+            last_step,
+            tracked.observations,
+            t_sec=t_sec,
+            rgb=rgb,
+            recognized_indices=tracked.recognized_indices,
+            frame_stats=tracked.stats,
+        )
+
+    assert pipe.recognized_history == [(0,), (), (0,), (0,), (0,), ()]
+    assert last_step is not None
+    assert len(last_step.tracks) == 1
+    assert last_step.tracks[0].track_id == "T1"
+    assert last_step.tracks[0].locked_card_id == "C-2"
+
+
+def test_track_gate_staggered_heartbeat_and_hard_ceiling() -> None:
+    rgb = _textured_frame()
+    quads = [
+        _rotated_quad(120.0, 180.0, 63.0, 88.0, 0.0),
+        _rotated_quad(300.0, 180.0, 63.0, 88.0, 0.0),
+        _rotated_quad(480.0, 180.0, 63.0, 88.0, 0.0),
+    ]
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(
+        TrackGateConfig(
+            enabled=True,
+            heartbeat_sec=4.0,
+            hard_heartbeat_sec=10.0,
+            max_heartbeats_per_frame=1,
+        )
+    )
+    pipe = _SplitScriptedPipeline()
+
+    # Times: 0.0 (cold start, all 3), 2.0 (skip all), 4.5 (staggered #0), 5.0 (staggered #1),
+    #        5.5 (staggered #2), 6.0 (all fresh, skip all).
+    # Note: keep dt <= discontinuity_forward_sec (5.0s) so tracks don't reset.
+    times = [0.0, 2.0, 4.5, 5.0, 5.5, 6.0]
+    for _ in times:
+        cards = tuple(DetectedCard(index=i, box=_aabb(quads[i]), score=0.95, cls=0, quad=quads[i]) for i in range(3))
+        recs = {i: _make_rec(f"C-{i + 1}", f"Card {i + 1}", emb_axis=i) for i in range(3)}
+        pipe.push_frame(cards, recs)
+
+    hb_counts = []
+    for t_sec in times:
+        tracked = analyze_tracked_frame(
+            pipe,
+            rgb,
+            t_sec=t_sec,
+            live_tracks=board.live_track_views(),
+            board_config=bcfg,
+            gate=gate,
+        )
+        hb_counts.append(tracked.stats.heartbeats_run)
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(
+            bs,
+            tracked.observations,
+            t_sec=t_sec,
+            rgb=rgb,
+            recognized_indices=tracked.recognized_indices,
+            frame_stats=tracked.stats,
+        )
+
+    assert pipe.recognized_history == [(0, 1, 2), (), (0,), (1,), (2,), ()]
+    assert hb_counts == [0, 0, 1, 1, 1, 0]
+    assert gate.stats().heartbeats_run == 3
+
+
+def test_track_gate_discontinuity_hand_reemerge_competitor_and_roi_skip() -> None:
+    rgb = _textured_frame()
+    q_tbl = _rotated_quad(180.0, 180.0, 63.0, 88.0, 0.0)
+    q_hud = _rotated_quad(590.0, 180.0, 63.0, 88.0, 0.0)  # strictly outside table_roi x <= 0.80 (512 px)
+    q_hand = _rotated_quad(180.0, 180.0, 110.0, 120.0, 0.0)  # covers q_tbl
+    q_comp = _rotated_quad(195.0, 185.0, 63.0, 88.0, 0.0)  # unmatched competitor overlapping q_tbl
+
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, discontinuity_forward_sec=5.0)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True))
+    pipe = _SplitScriptedPipeline()
+
+    # Frame 0 (t=0.0): table card + outside-ROI HUD card -> embeds table card ONLY, skips HUD!
+    # Frame 1 (t=0.5): hand covers table card -> skips locked occluded card!
+    # Frame 2 (t=1.0): hand leaves, untouched RGB -> skips re-emerge cleanly!
+    # Frame 3 (t=1.5): hand covers again -> skips locked occluded!
+    # Frame 4 (t=2.0): hand leaves, card pixels swapped -> MUST re-embed!
+    # Frame 5 (t=2.5): unmatched competitor card lands overlapping table card -> MUST re-embed BOTH!
+    # Frame 6 (t=20.0): forward discontinuity -> clears anchors and MUST re-embed table card!
+    rgb_swapped = rgb.copy()
+    bx, by, bw, bh = (int(v) for v in _aabb(q_tbl))
+    rgb_swapped[by : by + bh, bx : bx + bw] = 255 - rgb[by : by + bh, bx : bx + bw]
+
+    frames_spec = [
+        (
+            0.0,
+            rgb,
+            (
+                DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),
+                DetectedCard(index=1, box=_aabb(q_hud), score=0.95, cls=0, quad=q_hud),
+            ),
+            {0: _make_rec("C-1", "Amber Kite"), 1: _make_rec("C-4", "HUD Banner")},
+        ),
+        (
+            0.5,
+            rgb,
+            (
+                DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),
+                DetectedCard(index=1, box=_aabb(q_hand), score=0.92, cls=DETECTOR_HAND_CLASS, quad=q_hand),
+            ),
+            {0: _make_rec("C-1", "Amber Kite")},
+        ),
+        (
+            1.0,
+            rgb,
+            (DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),),
+            {0: _make_rec("C-1", "Amber Kite")},
+        ),
+        (
+            1.5,
+            rgb,
+            (
+                DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),
+                DetectedCard(index=1, box=_aabb(q_hand), score=0.92, cls=DETECTOR_HAND_CLASS, quad=q_hand),
+            ),
+            {0: _make_rec("C-1", "Amber Kite")},
+        ),
+        (
+            2.0,
+            rgb_swapped,
+            (DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),),
+            {0: _make_rec("C-1", "Amber Kite")},
+        ),
+        (
+            2.5,
+            rgb_swapped,
+            (
+                DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),
+                DetectedCard(index=1, box=_aabb(q_comp), score=0.95, cls=0, quad=q_comp),
+            ),
+            {0: _make_rec("C-1", "Amber Kite"), 1: _make_rec("C-2", "Cobalt Ridge", emb_axis=2)},
+        ),
+        (
+            20.0,
+            rgb_swapped,
+            (DetectedCard(index=0, box=_aabb(q_tbl), score=0.95, cls=0, quad=q_tbl),),
+            {0: _make_rec("C-1", "Amber Kite")},
+        ),
+    ]
+    for _t, _img, cards, recs in frames_spec:
+        pipe.push_frame(cards, recs)
+
+    roi = (0.0, 0.0, 0.80, 1.0)
+    for t_sec, img, _cards, _recs in frames_spec:
+        tracked = analyze_tracked_frame(
+            pipe,
+            img,
+            t_sec=t_sec,
+            live_tracks=board.live_track_views(),
+            board_config=bcfg,
+            gate=gate,
+            table_roi=roi,
+        )
+        bs = board.step(t_sec, tracked.observations, frame_rgb=img, frame_size=(640, 360))
+        gate.observe_step(
+            bs,
+            tracked.observations,
+            t_sec=t_sec,
+            rgb=img,
+            recognized_indices=tracked.recognized_indices,
+            frame_stats=tracked.stats,
+        )
+
+    assert pipe.recognized_history[0] == (0,)      # HUD index 1 skipped by ROI
+    assert pipe.recognized_history[1] == ()        # hand-covered locked track skipped
+    assert pipe.recognized_history[2] == ()        # untouched hand re-emerge skipped
+    assert pipe.recognized_history[3] == ()        # hand-covered again
+    assert pipe.recognized_history[4] == (0,)      # swapped pixels on re-emerge caught!
+    assert pipe.recognized_history[5] == (0, 1)    # unmatched competitor blocks skip on both!
+    assert pipe.recognized_history[6] == (0,)      # discontinuity forces fresh embed!
+    assert gate.stats().faces_skipped_roi == 1
+
+
+def test_track_gate_unlocked_cooldown_and_config_validation() -> None:
+    rgb = _textured_frame()
+    q = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(
+        TrackGateConfig(
+            enabled=True,
+            min_embeds_before_unlocked_cooldown=3,
+            unlocked_retry_sec=5.0,
+        )
+    )
+    pipe = _SplitScriptedPipeline()
+    unlk_rec = _make_rec(None, None, top_id="UNK-1", top_name="Unknown", sim=0.42, margin=0.01, accepted=False)
+    for _ in range(6):
+        pipe.push_frame((DetectedCard(index=0, box=_aabb(q), score=0.95, cls=0, quad=q),), {0: unlk_rec})
+
+    for f in range(6):
+        if f == 4:
+            gate.invalidate_unlocked()
+        t_sec = f * 0.5
+        tracked = analyze_tracked_frame(
+            pipe,
+            rgb,
+            t_sec=t_sec,
+            live_tracks=board.live_track_views(),
+            board_config=bcfg,
+            gate=gate,
+        )
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(
+            bs,
+            tracked.observations,
+            t_sec=t_sec,
+            rgb=rgb,
+            recognized_indices=tracked.recognized_indices,
+            frame_stats=tracked.stats,
+        )
+
+    # Frames 0, 1, 2 embed (count reaches 3); Frame 3 enters cooldown (skip);
+    # invalidate_unlocked() forces Frame 4 to re-embed; Frame 5 continues counting from 1.
+    assert pipe.recognized_history[:5] == [(0,), (0,), (0,), (), (0,)]
+    assert gate.stats().faces_skipped_unlocked == 1
+
+    # Config validation rejects bad values.
+    for kwargs in (
+        {"min_quad_iou": float("nan")},
+        {"match_min_iou": 0.0},
+        {"min_quad_iou": 0.80, "match_min_iou": 0.85},
+        {"reemerge_min_quad_iou": 0.85, "min_quad_iou": 0.90},
+        {"max_axis_diff_deg": 0.0},
+        {"reemerge_max_axis_diff_deg": 20.0, "max_axis_diff_deg": 15.0},
+        {"heartbeat_sec": 0.0},
+        {"heartbeat_sec": 10.0, "hard_heartbeat_sec": 5.0},
+        {"max_heartbeats_per_frame": -1},
+        {"min_embeds_before_unlocked_cooldown": 0},
+        {"unlocked_retry_sec": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            TrackGateConfig(**kwargs)
+
+
+# ----------------------------------------------------------------------------- CLI & Bridge integration
+
+
+def test_events_cli_track_gate_and_threads_flags_and_deterministic_summary(monkeypatch, tmp_path: Path, capsys) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"")
+    rgb = _textured_frame()
+    q_left = _rotated_quad(180.0, 180.0, 63.0, 88.0, 90.0)
+    q_right = _rotated_quad(460.0, 180.0, 63.0, 88.0, -90.0)
+
+    # Invalid --threads fails fast.
+    assert cli.main(["events", str(video), "--release", "demo", "--threads", "0"]) == 1
+    assert "--threads" in capsys.readouterr().err
+    assert cli.main(["events", str(video), "--release", "demo", "--threads", "99"]) == 1
+    assert "--threads" in capsys.readouterr().err
+
+    def _fake_read_video(path, every=1.0, image_format="jpg"):
+        for idx in range(4):
+            yield Frame(name=f"f{idx}.jpg", source=str(path), t=idx * every, rgb=rgb)
+
+    captured_threads: list[int] = []
+    created_pipes: list[_SplitScriptedPipeline] = []
+
+    def _fake_load_registry(**kwargs):
+        captured_threads.append(int(kwargs.get("intra_op_threads", -1)))
+        p = _SplitScriptedPipeline()
+        for _ in range(4):
+            p.push_frame(
+                (
+                    DetectedCard(index=0, box=_aabb(q_left), score=0.95, cls=0, quad=q_left),
+                    DetectedCard(index=1, box=_aabb(q_right), score=0.95, cls=0, quad=q_right),
+                ),
+                {0: _make_rec("C-1", "Amber Kite", emb_axis=1), 1: _make_rec("C-2", "Cobalt Ridge", emb_axis=2)},
+            )
+        created_pipes.append(p)
+        slot = GameSlot(
+            game="demo",
+            display_name="Demo TCG",
+            source_kind="pack",
+            catalog=_demo_catalog(),
+            pipeline=p,  # type: ignore[arg-type]
+            lock=threading.Lock(),
+            detector_name="det.onnx",
+            recognizer_name="rec.onnx",
+        )
+        return ServeRegistry([slot])
+
+    monkeypatch.setattr(events_cli, "read_video", _fake_read_video)
+    monkeypatch.setattr(events_cli, "load_registry", _fake_load_registry)
+
+    out_gated = tmp_path / "gated.jsonl"
+    sum_gated = tmp_path / "gated-summary.json"
+    out_ungated = tmp_path / "ungated.jsonl"
+    sum_ungated = tmp_path / "ungated-summary.json"
+
+    assert cli.main(["events", str(video), "--release", "demo", "--layout", "2p_lr", "--threads", "4", "--out", str(out_gated), "--summary", str(sum_gated)]) == 0
+    assert cli.main(["events", str(video), "--release", "demo", "--layout", "2p_lr", "--threads", "2", "--no-track-gate", "--out", str(out_ungated), "--summary", str(sum_ungated)]) == 0
+
+    assert captured_threads == [4, 2]
+    assert hashlib.sha256(out_gated.read_bytes()).hexdigest() == hashlib.sha256(out_ungated.read_bytes()).hexdigest()
+    assert created_pipes[0].recognized_history == [(0, 1), (), (), ()]
+    assert created_pipes[1].analyze_calls == 4
+
+    sg = json.loads(sum_gated.read_text(encoding="utf-8"))
+    su = json.loads(sum_ungated.read_text(encoding="utf-8"))
+    assert sg["trackGate"]["enabled"] is True
+    assert sg["trackGate"]["facesDetected"] == 8
+    assert sg["trackGate"]["facesEmbedded"] == 2
+    assert sg["trackGate"]["facesSkippedLocked"] == 6
+    assert su["trackGate"]["enabled"] is False
+    assert su["trackGate"]["facesEmbedded"] == 8
+    assert su["trackGate"]["facesSkipped"] == 0
+
+
+def test_bridge_state_track_gate_skip_reset_config_invalidation_and_cli_threads(capsys) -> None:
+    # Bridge CLI rejects bad --threads.
+    assert cli.main(["bridge", "--release", "demo", "--threads", "0"]) == 1
+    assert "--threads" in capsys.readouterr().err
+
+    rgb = _textured_frame()
+    q1 = _rotated_quad(180.0, 180.0, 63.0, 88.0, 90.0)
+    q2 = _rotated_quad(460.0, 180.0, 63.0, 88.0, -90.0)
+
+    pipe = _SplitScriptedPipeline()
+    unlk = _make_rec(None, None, top_id="UNK-1", top_name="Unknown", sim=0.40, margin=0.01, accepted=False)
+    for _ in range(7):
+        pipe.push_frame(
+            (
+                DetectedCard(index=0, box=_aabb(q1), score=0.95, cls=0, quad=q1),
+                DetectedCard(index=1, box=_aabb(q2), score=0.95, cls=0, quad=q2),
+            ),
+            {0: _make_rec("C-1", "Amber Kite", emb_axis=1), 1: unlk},
+        )
+    slot = GameSlot(
+        game="demo",
+        display_name="Demo TCG",
+        source_kind="pack",
+        catalog=_demo_catalog(),
+        pipeline=pipe,  # type: ignore[arg-type]
+        lock=threading.Lock(),
+        detector_name="det.onnx",
+        recognizer_name="rec.onnx",
+    )
+    state = BridgeState(
+        slot,
+        config=BridgeConfig(
+            layout="2p_lr",
+            track_gate=True,
+            track_gate_config=TrackGateConfig(min_embeds_before_unlocked_cooldown=2),
+        ),
+    )
+
+    state.process_frame(rgb, t_sec=0.0)  # embeds both (0, 1)
+    state.process_frame(rgb, t_sec=0.5)  # skips locked 0, embeds unlocked 1 (count=2)
+    state.process_frame(rgb, t_sec=1.0)  # skips BOTH (0 locked, 1 unlocked cooldown)!
+    assert pipe.recognized_history == [(0, 1), (1,), ()]
+
+    # Updating deck_prior invalidates unlocked cooldown without touching locked anchor.
+    state.update_config(deck_prior=["C-2"])
+    state.process_frame(rgb, t_sec=1.5)  # skips locked 0, re-embeds unlocked 1!
+    assert pipe.recognized_history[-1] == (1,)
+
+    # reset_tracking() clears anchors so next frame re-embeds everything.
+    state.reset_tracking()
+    state.process_frame(rgb, t_sec=2.0)
+    assert pipe.recognized_history[-1] == (0, 1)
+
+    health = state.health()
+    assert health["trackGate"]["enabled"] is True
+    assert health["trackGate"]["allLooks"] is True
+    assert health["trackGate"]["facesSkipped"] >= 4
+    assert health["trackGate"]["meanFrameMs"] >= 0.0

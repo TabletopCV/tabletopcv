@@ -251,6 +251,39 @@ def reported_box(box: Sequence[float]) -> list[float]:
 
 
 @dataclass(frozen=True)
+class DetectedFrame:
+    """Output of ``Pipeline.detect_frame`` before face cropping and recognition.
+
+    ``cards`` holds every valid detection scaled to original frame pixels (with
+    ``recognition=None`` and ``crop=None``), allowing a downstream track gate to decide
+    which face indices require cropping and DINOv2 recognition before calling
+    ``Pipeline.recognize_detections``.
+    """
+
+    name: str
+    source: str
+    t: float
+    frame_width: int
+    frame_height: int
+    analysis_width: int
+    analysis_height: int
+    cards: tuple[Card, ...]
+    dropped_boxes: tuple[DroppedBox, ...] = ()
+    best_score: float | None = None
+    too_small: int = 0
+    include_dropped_boxes: bool = False
+    detect_ms: float = 0.0
+    _detections: tuple[Detection, ...] = field(default=(), repr=False, compare=False)
+    _dropped_raw: tuple[tuple[Detection, str], ...] = field(default=(), repr=False, compare=False)
+    _analyzed: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 0, 3), dtype=np.uint8),
+        repr=False,
+        compare=False,
+    )
+    _started: float = field(default=0.0, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
 class _Cut:
     """One frame after the detector: its sizes, the valid detections in the analysis frame, each
     face's crop and the box it was cut from by its position among the detections, and the analysis
@@ -423,11 +456,19 @@ class Pipeline:
         rule: AcceptRule = AcceptRule(),
         *,
         providers: Sequence[str] = DEFAULT_PROVIDERS,
+        intra_op_threads: int = 2,
     ) -> Pipeline:
         """Open the two models and the bank."""
         return cls(
-            Detector.open(detector_path, providers=providers),
-            Recognizer.open(recognizer_path, bank_path, catalog, rule, providers=providers),
+            Detector.open(detector_path, providers=providers, intra_op_threads=intra_op_threads),
+            Recognizer.open(
+                recognizer_path,
+                bank_path,
+                catalog,
+                rule,
+                providers=providers,
+                intra_op_threads=intra_op_threads,
+            ),
         )
 
     def valid_detections(self, analyzed: np.ndarray) -> list[Detection]:
@@ -459,15 +500,19 @@ class Pipeline:
                  for detection in self.valid_detections(analyzed)]
         return found, analyzed
 
-    def _cut(
+    def detect_frame(
         self,
         rgb: np.ndarray,
+        name: str = "",
+        source: str = "",
+        t: float = 0.0,
         *,
         exclude_rects: Sequence[tuple[float, float, float, float]] | None = None,
         exclude_overlap: float = 0.5,
         include_dropped_boxes: bool = False,
-    ) -> _Cut:
-        """Steps 1 to 4 for one frame: the valid detections, and each face's crop."""
+    ) -> DetectedFrame:
+        """Run Steps 1 to 3 (analysis resize, detector, min-crop & exclude filter) without cropping faces."""
+        started = time.perf_counter()
         frame_height, frame_width = rgb.shape[:2]
         analyzed = analysis_frame(rgb, self.min_width, self.max_width)
         analysis_height, analysis_width = analyzed.shape[:2]
@@ -481,7 +526,9 @@ class Pipeline:
                 if not large_enough(d.box, analysis_width, analysis_height, self.min_crop_px):
                     too_small += 1
                     dropped.append((d, "too_small"))
-                elif exclude_rects and _excluded_by_rects(d.box, analysis_width, analysis_height, exclude_rects, exclude_overlap):
+                elif exclude_rects and _excluded_by_rects(
+                    d.box, analysis_width, analysis_height, exclude_rects, exclude_overlap
+                ):
                     dropped.append((d, "excluded_rect"))
                 else:
                     detections.append(d)
@@ -489,37 +536,197 @@ class Pipeline:
             detections, too_small, best_score = self.scan(analyzed)
             if exclude_rects:
                 detections = [
-                    d for d in detections
+                    d
+                    for d in detections
                     if not _excluded_by_rects(d.box, analysis_width, analysis_height, exclude_rects, exclude_overlap)
                 ]
 
-        # A face is cut from its box in the analysis frame (or homography-rectified when the
-        # detector outputs 4-corner quads).
+        scale_x, scale_y = frame_width / analysis_width, frame_height / analysis_height
+        cards = tuple(
+            Card(
+                index=index,
+                box=frame_box(detection, scale_x, scale_y, frame_width, frame_height),
+                score=detection.score,
+                cls=detection.cls,
+                recognition=None,
+                crop=None,
+                quad=frame_quad(detection.quad, scale_x, scale_y),
+                label=detection.label,
+            )
+            for index, detection in enumerate(detections)
+        )
+        dropped_boxes = tuple(
+            DroppedBox(
+                box=frame_box(detection, scale_x, scale_y, frame_width, frame_height),
+                score=detection.score,
+                cls=detection.cls,
+                reason=reason,
+                quad=frame_quad(detection.quad, scale_x, scale_y),
+                label=detection.label,
+            )
+            for detection, reason in dropped
+        )
+        return DetectedFrame(
+            name=name,
+            source=source,
+            t=t,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            analysis_width=analysis_width,
+            analysis_height=analysis_height,
+            cards=cards,
+            dropped_boxes=dropped_boxes,
+            best_score=best_score,
+            too_small=too_small,
+            include_dropped_boxes=include_dropped_boxes,
+            detect_ms=round((time.perf_counter() - started) * 1000, 1),
+            _detections=tuple(detections),
+            _dropped_raw=tuple(dropped),
+            _analyzed=analyzed,
+            _started=started,
+        )
+
+    def _crop_faces(
+        self,
+        analyzed: np.ndarray,
+        detections: Sequence[Detection],
+        *,
+        indices: Collection[int] | None = None,
+    ) -> tuple[dict[int, np.ndarray], dict[int, Box]]:
+        """Step 4: crop or homography-warp selected face detections from ``analyzed``."""
+        analysis_height, analysis_width = analyzed.shape[:2]
+        selected = set(indices) if indices is not None else None
         crops: dict[int, np.ndarray] = {}
         boxes: dict[int, Box] = {}
         warp_size: int | None = None
         for index, detection in enumerate(detections):
-            if detection.cls == DETECTOR_FACE_CLASS:
-                boxes[index] = frame_box(detection, 1.0, 1.0, analysis_width, analysis_height)
-                if detection.quad is not None:
-                    if warp_size is None:
-                        warp_size = _recognizer_input_size(self.recognizer)
-                    crops[index] = warp_quad_rgb(analyzed, detection.quad, out_size=warp_size, is_card=True)
-                else:
-                    crops[index] = crop_truncated(analyzed, boxes[index])
+            if detection.cls != DETECTOR_FACE_CLASS:
+                continue
+            if selected is not None and index not in selected:
+                continue
+            boxes[index] = frame_box(detection, 1.0, 1.0, analysis_width, analysis_height)
+            if detection.quad is not None:
+                if warp_size is None:
+                    warp_size = _recognizer_input_size(self.recognizer)
+                crops[index] = warp_quad_rgb(analyzed, detection.quad, out_size=warp_size, is_card=True)
+            else:
+                crops[index] = crop_truncated(analyzed, boxes[index])
+        return crops, boxes
+
+    def _cut(
+        self,
+        rgb: np.ndarray,
+        *,
+        exclude_rects: Sequence[tuple[float, float, float, float]] | None = None,
+        exclude_overlap: float = 0.5,
+        include_dropped_boxes: bool = False,
+    ) -> _Cut:
+        """Steps 1 to 4 for one frame: the valid detections, and each face's crop."""
+        detected = self.detect_frame(
+            rgb,
+            exclude_rects=exclude_rects,
+            exclude_overlap=exclude_overlap,
+            include_dropped_boxes=include_dropped_boxes,
+        )
+        crops, boxes = self._crop_faces(detected._analyzed, detected._detections)
         return _Cut(
-            frame_width,
-            frame_height,
-            analysis_width,
-            analysis_height,
-            detections,
+            detected.frame_width,
+            detected.frame_height,
+            detected.analysis_width,
+            detected.analysis_height,
+            list(detected._detections),
             crops,
-            too_small,
-            best_score,
-            analyzed,
+            detected.too_small,
+            detected.best_score,
+            detected._analyzed,
             boxes,
-            tuple(dropped),
+            detected._dropped_raw,
             include_dropped_boxes,
+        )
+
+    def recognize_detections(
+        self,
+        detected: DetectedFrame,
+        *,
+        indices: Collection[int] | None = None,
+        source_type: str | None = None,
+        tilted: bool = True,
+        allowlist: Collection[str] | None = None,
+        expand_identity_groups: bool = True,
+        allowlist_mode: str = "filter",
+        allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST,
+        top_k: int | None = None,
+        all_looks: bool = False,
+    ) -> FrameResult:
+        """Run Steps 4 to 6 (crop/warp + recognize) on selected face indices of a ``DetectedFrame``.
+
+        When ``indices`` is ``None``, all detected faces are recognized (identical to ``analyze``).
+        When ``indices`` is an empty collection, zero crops are warped and zero recognizer runs occur.
+        """
+        crops_map, boxes_map = self._crop_faces(detected._analyzed, detected._detections, indices=indices)
+        recognitions: dict[int, Recognition] = {}
+        if crops_map:
+            crop_indices = list(crops_map.keys())
+            crops = [crops_map[i] for i in crop_indices]
+            context: dict[str, Any] = {} if source_type is None else {"source_type": source_type}
+            # Skip Sobel tilted-retry when faces were already homography-rectified from 4-corner quads.
+            has_quad_faces = any(detected._detections[i].quad is not None for i in crop_indices)
+            if self.recognizer.tilted is not None and not has_quad_faces:
+                context.update(frame=detected._analyzed, boxes=[boxes_map[i] for i in crop_indices], tilted=tilted)
+            if allowlist is not None:
+                context.update(
+                    allowlist=allowlist,
+                    expand_identity_groups=expand_identity_groups,
+                    allowlist_mode=allowlist_mode,
+                    allowlist_boost=allowlist_boost,
+                )
+            if top_k is not None:
+                context["top_k"] = top_k
+            if all_looks:
+                context["all_looks"] = True
+            if getattr(self.recognizer, "spatial", None) is not None:
+                hand_occluders = [
+                    (frame_box(d, 1.0, 1.0, detected.analysis_width, detected.analysis_height), d.quad)
+                    for d in detected._detections
+                    if d.cls == DETECTOR_HAND_CLASS
+                ]
+                if hand_occluders:
+                    context["face_geoms"] = [
+                        (boxes_map[i], detected._detections[i].quad) for i in crop_indices
+                    ]
+                    context["occluders"] = hand_occluders
+            found = self.recognizer.recognize(crops, **context)
+            recognitions = dict(zip(crop_indices, found))
+
+        cards = tuple(
+            dataclasses.replace(
+                card,
+                recognition=recognitions.get(card.index),
+                crop=crops_map.get(card.index),
+            )
+            if card.index in crops_map
+            else card
+            for card in detected.cards
+        )
+        elapsed_ms = (
+            round(max(0.0, (time.perf_counter() - detected._started) * 1000), 1)
+            if detected._started > 0.0
+            else detected.detect_ms
+        )
+        return FrameResult(
+            name=detected.name,
+            source=detected.source,
+            t=detected.t,
+            frame_width=detected.frame_width,
+            frame_height=detected.frame_height,
+            analysis_width=detected.analysis_width,
+            analysis_height=detected.analysis_height,
+            cards=cards,
+            ms=elapsed_ms,
+            best_score=detected.best_score,
+            too_small=detected.too_small,
+            dropped_boxes=detected.dropped_boxes,
+            include_dropped_boxes=detected.include_dropped_boxes,
         )
 
     def analyze(
@@ -539,6 +746,7 @@ class Pipeline:
         exclude_rects: Sequence[tuple[float, float, float, float]] | None = None,
         exclude_overlap: float = 0.5,
         include_dropped_boxes: bool = False,
+        all_looks: bool = False,
     ) -> FrameResult:
         """Detect and recognize the cards in one ``(H, W, 3)`` uint8 RGB frame.
 
@@ -546,42 +754,26 @@ class Pipeline:
         recognizer's geometric stage reads it (``Recognizer.recognize``). A recognizer with the
         tilted retry is given the analysis frame and each crop's box, and ``tilted`` false skips
         the retry for this frame."""
-        started = time.perf_counter()
-        cut = self._cut(
+        detected = self.detect_frame(
             rgb,
+            name=name,
+            source=source,
+            t=t,
             exclude_rects=exclude_rects,
             exclude_overlap=exclude_overlap,
             include_dropped_boxes=include_dropped_boxes,
         )
-        crops = list(cut.crops.values())
-        context: dict[str, Any] = {} if source_type is None else {"source_type": source_type}
-        # Skip Sobel tilted-retry when faces were already homography-rectified from 4-corner quads.
-        has_quad_faces = any(cut.detections[i].quad is not None for i in cut.crops)
-        if self.recognizer.tilted is not None and not has_quad_faces:
-            context.update(frame=cut.analyzed, boxes=list(cut.boxes.values()), tilted=tilted)
-        if allowlist is not None:
-            context.update(
-                allowlist=allowlist,
-                expand_identity_groups=expand_identity_groups,
-                allowlist_mode=allowlist_mode,
-                allowlist_boost=allowlist_boost,
-            )
-        if top_k is not None:
-            context["top_k"] = top_k
-        if getattr(self.recognizer, "spatial", None) is not None:
-            hand_occluders = [
-                (frame_box(d, 1.0, 1.0, cut.analysis_width, cut.analysis_height), d.quad)
-                for d in cut.detections
-                if d.cls == DETECTOR_HAND_CLASS
-            ]
-            if hand_occluders:
-                context["face_geoms"] = [
-                    (cut.boxes[i], cut.detections[i].quad) for i in cut.crops
-                ]
-                context["occluders"] = hand_occluders
-        found = self.recognizer.recognize(crops, **context)
-        recognitions = dict(zip(cut.crops, found))
-        return cut.result(recognitions, cut.crops, name, source, t, started)
+        return self.recognize_detections(
+            detected,
+            source_type=source_type,
+            tilted=tilted,
+            allowlist=allowlist,
+            expand_identity_groups=expand_identity_groups,
+            allowlist_mode=allowlist_mode,
+            allowlist_boost=allowlist_boost,
+            top_k=top_k,
+            all_looks=all_looks,
+        )
 
     def analyze_looks(
         self,
@@ -638,6 +830,7 @@ class Pipeline:
         exclude_rects: Sequence[tuple[float, float, float, float]] | None = None,
         exclude_overlap: float = 0.5,
         include_dropped_boxes: bool = False,
+        all_looks: bool = False,
     ) -> FrameResult:
         """``analyze`` for a ``Frame`` read by ``cardvision.infer.frames``."""
         return self.analyze(
@@ -653,4 +846,5 @@ class Pipeline:
             exclude_rects=exclude_rects,
             exclude_overlap=exclude_overlap,
             include_dropped_boxes=include_dropped_boxes,
+            all_looks=all_looks,
         )
