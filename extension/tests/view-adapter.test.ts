@@ -92,4 +92,33 @@ describe("createCardViewAdapter", () => {
     expect(adapter.show(card, makeLayout())).toBe(true);
     expect(placed.at(-1)).toMatchObject({ left: 632, top: 200, width: 284, height: 248 });
   });
+
+  it("fires onCardShown once per hovered card identity (and not again when held flips)", () => {
+    const shown: Array<{ cardId: string; name: string }> = [];
+    const frame: ViewFrame = {
+      place() {},
+      post() {
+        return true;
+      },
+    };
+    const adapter = createCardViewAdapter({
+      onCardShown(c) {
+        shown.push(c);
+      },
+    });
+    adapter.attach(frame);
+    adapter.message({ tag: VIEW_TAG, kind: "ready" });
+
+    const c1 = makeCard("VEN-068A", "Jayce, Brilliant Inventor");
+    adapter.show(c1, makeLayout());
+    adapter.show({ ...c1, held: true }, makeLayout());
+    expect(shown).toEqual([{ cardId: "VEN-068A", name: "Jayce, Brilliant Inventor" }]);
+
+    const c2 = makeCard("OGN-123", "Lux, Lady of Luminosity");
+    adapter.show(c2, makeLayout());
+    expect(shown).toEqual([
+      { cardId: "VEN-068A", name: "Jayce, Brilliant Inventor" },
+      { cardId: "OGN-123", name: "Lux, Lady of Luminosity" },
+    ]);
+  });
 });

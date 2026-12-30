@@ -556,3 +556,16 @@ export function getLocalAssetBlob(
   }
   return { ok: true, blob };
 }
+
+/** Honor explicit user consent checkbox and never mark a disabled pack active. */
+export function shouldActivateAfterInstall(opts: { readonly activateAfter: boolean; readonly enabled: boolean }): boolean {
+  return opts.activateAfter === true && opts.enabled === true;
+}
+
+/** Match a Featured Reference Pack strictly by canonical HTTPS manifest URL (never self-asserted packId). */
+export function matchFeaturedInstalledPack<T extends { readonly canonicalUrl: string | null }>(
+  installedPacks: readonly T[],
+  manifestUrl: string,
+): T | null {
+  return installedPacks.find((p) => p.canonicalUrl === manifestUrl) ?? null;
+}

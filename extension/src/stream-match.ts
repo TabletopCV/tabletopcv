@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stream activation policy for TabletopCV Chrome Mode A v0.1:
-//   - Twitch: exact normalized category match (0 matches -> idle; 1 match -> active;
-//     >=2 matches -> ambiguous/idle so no hostile pack can hijack another game).
-//     Manual per-tab or per-channel override resolves ties or forces a pack/off.
+//   - Sticky Global Active Pack: once the user picks a game pack, it stays active across videos,
+//     YouTube SPA navigation, and new tabs until switched or paused ("off").
+//   - Twitch: when Twitch auto-match is enabled and global hover is not paused ("off"), an exact
+//     normalized category match activates the matching pack (0 matches -> falls back to sticky
+//     global active pack if set; >= 2 matches -> ambiguous/idle so no hostile pack can hijack).
 //   - YouTube: NEVER auto-activates from video titles in v0.1 (`youtubeTitlePatterns` is ignored).
-//     Activates ONLY from a manual per-tab selection or a remembered per-channel preference.
+//     Activates from a per-tab override, a remembered per-channel pref, or the user's explicit
+//     sticky global active pack.
 
 import { BUILTIN_TOY_PACK_KEY } from "./constants.js";
 
@@ -15,6 +18,10 @@ export interface MatchablePack {
   readonly displayName: string;
   readonly enabled: boolean;
   readonly twitchCategories: readonly string[];
+  readonly shortName?: string;
+  readonly cardCount?: number;
+  readonly artOrigin?: string | null;
+  readonly artEnabled?: boolean;
 }
 
 /** Remembered per-channel selections keyed by `"yt:<channelId>"` or `"tw:<channelLogin>"`. */
@@ -31,10 +38,18 @@ export interface ActivationInput {
   readonly tabOverride: string | null;
   /** Remembered per-channel pack selections. */
   readonly channelPrefs: Readonly<ChannelPackPrefs>;
+  /** Sticky global active pack (`null`/`undefined` = unset, `"off"` = paused everywhere, else `packKey`). */
+  readonly globalActivePackKey?: string | null;
+  /** Whether Twitch exact category matching is active (defaults to true). */
+  readonly twitchAutoMatch?: boolean;
 }
 
 export type ActivationDecision =
-  | { readonly kind: "active"; readonly packKey: string; readonly reason: "tab-override" | "channel-pref" | "twitch-category" }
+  | {
+      readonly kind: "active";
+      readonly packKey: string;
+      readonly reason: "tab-override" | "channel-pref" | "twitch-category" | "global-active";
+    }
   | { readonly kind: "ambiguous"; readonly matchingPackKeys: readonly string[]; readonly twitchCategory: string }
   | { readonly kind: "idle"; readonly reason: "forced-off" | "youtube-manual-only" | "no-twitch-category" | "no-match" };
 
@@ -95,28 +110,53 @@ export function resolveStreamActivation(input: ActivationInput): ActivationDecis
     }
   }
 
-  // 3. YouTube NEVER silently auto-activates from titles in v0.1.
+  // 3. Global pause ("off") pauses hovering across YouTube and Twitch until resumed.
+  const globalKey = input.globalActivePackKey ?? null;
+  if (globalKey === "off") {
+    return { kind: "idle", reason: "forced-off" };
+  }
+  const hasValidGlobal = globalKey !== null && isSelectablePack(globalKey, input.packs);
+
+  // 4. YouTube NEVER silently auto-activates from titles in v0.1; uses explicit sticky global pack if set.
   if (input.site === "youtube") {
+    if (hasValidGlobal) {
+      return { kind: "active", packKey: globalKey, reason: "global-active" };
+    }
     return { kind: "idle", reason: "youtube-manual-only" };
   }
 
-  // 4. Twitch exact category match across enabled packs.
-  const rawCat = input.twitchCategory?.trim() ?? "";
-  if (!rawCat) {
+  // 5. Twitch exact category match across enabled packs when auto-match is enabled.
+  const twitchAuto = input.twitchAutoMatch !== false;
+  if (twitchAuto) {
+    const rawCat = input.twitchCategory?.trim() ?? "";
+    if (rawCat) {
+      const target = normalizeCategory(rawCat);
+      const matched: string[] = [];
+      for (const pack of input.packs) {
+        if (!pack.enabled) continue;
+        const hit = pack.twitchCategories.some((cat) => normalizeCategory(cat) === target);
+        if (hit) matched.push(pack.packKey);
+      }
+      if (matched.length === 1) {
+        return { kind: "active", packKey: matched[0]!, reason: "twitch-category" };
+      }
+      if (matched.length >= 2) {
+        return { kind: "ambiguous", matchingPackKeys: matched, twitchCategory: rawCat };
+      }
+      // 0 exact matches: fall back cleanly to the user's sticky global active pack if set.
+      if (hasValidGlobal) {
+        return { kind: "active", packKey: globalKey, reason: "global-active" };
+      }
+      return { kind: "idle", reason: "no-match" };
+    }
+    if (hasValidGlobal) {
+      return { kind: "active", packKey: globalKey, reason: "global-active" };
+    }
     return { kind: "idle", reason: "no-twitch-category" };
   }
-  const target = normalizeCategory(rawCat);
-  const matched: string[] = [];
-  for (const pack of input.packs) {
-    if (!pack.enabled) continue;
-    const hit = pack.twitchCategories.some((cat) => normalizeCategory(cat) === target);
-    if (hit) matched.push(pack.packKey);
-  }
-  if (matched.length === 1) {
-    return { kind: "active", packKey: matched[0]!, reason: "twitch-category" };
-  }
-  if (matched.length >= 2) {
-    return { kind: "ambiguous", matchingPackKeys: matched, twitchCategory: rawCat };
+
+  if (hasValidGlobal) {
+    return { kind: "active", packKey: globalKey, reason: "global-active" };
   }
   return { kind: "idle", reason: "no-match" };
 }
@@ -128,4 +168,46 @@ export function pruneRemovedPackFromPrefs(prefs: Readonly<ChannelPackPrefs>, rem
     if (packKey !== removedPackKey) next[channelKey] = packKey;
   }
   return next;
+}
+
+export interface ManualPackSelectionPlan {
+  readonly globalActivePackKey: string;
+  readonly tabOverride: string | null;
+  readonly nextChannelPrefs: ChannelPackPrefs | null;
+}
+
+/**
+ * Plan the state updates for an explicit user pack pick (from popup or in-player drawer).
+ * - Always updates sticky `globalActivePackKey`.
+ * - On Twitch, sets `tabOverride` when resolving an `ambiguous` tie or overriding a `twitch-category`
+ *   auto-match so the user's explicit choice takes effect immediately instead of snapping back.
+ * - Clears any legacy remembered per-channel pref on the current channel so it cannot silently
+ *   override the user's explicit selection.
+ */
+export function planManualPackSelection(opts: {
+  readonly site: WatchSite | null;
+  readonly selectedPackKey: string;
+  readonly currentState: "active" | "ambiguous" | "idle" | null;
+  readonly currentReason: string | null;
+  readonly channelKey: string | null;
+  readonly channelPrefs: Readonly<ChannelPackPrefs>;
+}): ManualPackSelectionPlan {
+  const isPause = opts.selectedPackKey === "off";
+  const needsTwitchTabOverride =
+    !isPause &&
+    opts.site === "twitch" &&
+    (opts.currentState === "ambiguous" || opts.currentReason === "twitch-category");
+
+  let nextChannelPrefs: ChannelPackPrefs | null = null;
+  if (opts.channelKey && Object.prototype.hasOwnProperty.call(opts.channelPrefs, opts.channelKey)) {
+    const copy: ChannelPackPrefs = { ...opts.channelPrefs };
+    delete copy[opts.channelKey];
+    nextChannelPrefs = copy;
+  }
+
+  return {
+    globalActivePackKey: opts.selectedPackKey,
+    tabOverride: needsTwitchTabOverride ? opts.selectedPackKey : null,
+    nextChannelPrefs,
+  };
 }

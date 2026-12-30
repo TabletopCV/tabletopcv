@@ -4,15 +4,15 @@
 // Renders card text strictly via `textContent` (zero `innerHTML`). When the active pack has
 // user-approved opt-in card art (`art.mode: "template"`), resolves the image URL strictly from
 // extension-origin IndexedDB via `resolveApprovedCardArt()` and loads it with
-// `referrerPolicy = "no-referrer"`. Falls back cleanly to a compact name-only card whenever art
-// is disabled, absent, or fails to load.
+// `referrerPolicy = "no-referrer"`. Scales cleanly via user-configured `cardSizePct` (70-140%)
+// and falls back cleanly to a compact name-only card whenever art is disabled, absent, or fails.
 
 import { allowedParentOrigin } from "@cardvision/host-settings";
 import type { PackManifestV1 } from "@tabletopcv/pack";
 
 import { createLatestAsyncGuard, parseCatalogExternalIds, resolveApprovedCardArt } from "./art-resolver.js";
 import { makeProductConfig } from "./config.js";
-import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
+import { BUILTIN_TOY_PACK_KEY, CARD_SIZE_DEFAULT, clampCardSizePct, STORAGE_KEYS } from "./constants.js";
 import { openPackDb } from "./db.js";
 import { type FromViewMessage, parseToView, type ToViewMessage, VIEW_TAG } from "./messages.js";
 
@@ -40,10 +40,20 @@ const parentOrigin = ancestor !== undefined && allowedParentOrigin(ancestor, con
 const packKey = new URLSearchParams(window.location.search).get("packKey") || BUILTIN_TOY_PACK_KEY;
 
 const contextLoadGen = createLatestAsyncGuard();
+const cardSizeGen = createLatestAsyncGuard();
 let artContext: PackArtContext | null = null;
 let lastCardMsg: CardViewMessage | null = null;
+let cardSizePct = CARD_SIZE_DEFAULT;
 let renderToken = 0;
 let slowTimer: number | null = null;
+
+function applyCardScale(pct: number): void {
+  cardSizePct = clampCardSizePct(pct);
+  document.documentElement.style.setProperty("--card-scale", String(cardSizePct / 100));
+  if (lastCardMsg !== null) {
+    if (!cardEl.hidden) reportSize(lastCardMsg);
+  }
+}
 
 function clearSlowTimer(): void {
   if (slowTimer !== null) {
@@ -59,9 +69,12 @@ function postParent(message: FromViewMessage): void {
 }
 
 function reportSize(msg: CardViewMessage): void {
+  const scale = cardSizePct / 100;
+  const maxWidth = Math.min(460, Math.round(320 * scale));
+  const maxHeight = Math.min(640, Math.round(440 * scale));
   const rect = cardEl.getBoundingClientRect();
-  const width = Math.min(320, Math.max(140, Math.ceil(Math.max(rect.width, cardEl.scrollWidth))));
-  const height = Math.min(440, Math.max(44, Math.ceil(Math.max(rect.height, cardEl.scrollHeight))));
+  const width = Math.min(maxWidth, Math.max(140, Math.ceil(Math.max(rect.width, cardEl.scrollWidth))));
+  const height = Math.min(maxHeight, Math.max(44, Math.ceil(Math.max(rect.height, cardEl.scrollHeight))));
   postParent({
     tag: VIEW_TAG,
     kind: "size",
@@ -159,6 +172,19 @@ function renderCard(msg: CardViewMessage): void {
   }, SLOW_IMAGE_FALLBACK_MS);
 }
 
+async function loadCardSize(): Promise<void> {
+  if (typeof chrome === "undefined" || !chrome.storage?.local) return;
+  const gen = cardSizeGen.next();
+  try {
+    const stored = await chrome.storage.local.get([STORAGE_KEYS.cardSizePct]);
+    if (!cardSizeGen.isCurrent(gen)) return;
+    applyCardScale(clampCardSizePct(stored[STORAGE_KEYS.cardSizePct]));
+  } catch {
+    if (!cardSizeGen.isCurrent(gen)) return;
+    applyCardScale(CARD_SIZE_DEFAULT);
+  }
+}
+
 async function loadPackArtContext(): Promise<void> {
   const gen = contextLoadGen.next();
   if (packKey === BUILTIN_TOY_PACK_KEY) {
@@ -231,11 +257,18 @@ window.addEventListener("message", (event) => {
 
 if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName === "local" && changes[STORAGE_KEYS.packRevision]) {
+    if (areaName !== "local") return;
+    if (changes[STORAGE_KEYS.packRevision]) {
       void loadPackArtContext();
+    }
+    const sizeChange = changes[STORAGE_KEYS.cardSizePct];
+    if (sizeChange) {
+      cardSizeGen.next();
+      applyCardScale(clampCardSizePct(sizeChange.newValue));
     }
   });
 }
 
+void loadCardSize();
 void loadPackArtContext();
 postParent({ tag: VIEW_TAG, kind: "ready" });

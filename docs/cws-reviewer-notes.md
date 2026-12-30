@@ -27,38 +27,36 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
 
 ### Step B: Pack Manager (`manager.html`)
 
-1. Click the **TabletopCV** toolbar icon, then click **Manage Packs**.
+1. Click the **TabletopCV** toolbar icon, then click **Install Game Packs** (or **Manage / Add Packs**).
 2. A persistent browser tab (`manager.html`) opens showing:
    - a top-right **Test on Toy Table** button for quick offline testing;
-   - **Get Game Packs**:
-     - **Browse Community Packs** (opens `https://tabletop.cv/packs/` for 1-click Consent Card
-       handoff via `externally_connectable`; packs with an attributed `art.mode: "template"` host
-       disclose that exact HTTPS image host on the Consent Card, enabled on fresh install unless
-       unchecked and defaulted off if an update introduces or changes the art host, loading
-       hovered card images directly with `referrerpolicy="no-referrer"` and falling back to
-       `namesOnly` whenever art is disabled, absent, or offline);
-     - **Build a Pack in Browser (No CLI)** (opens `https://tabletop.cv/studio/#build`, where a
-       user can drop card images locally in their browser, download a Hosted Pack `.zip` for
-       GitHub Pages / Hugging Face or unzip it, and load it via **Load Local Folder**);
-   - **Custom & Offline Packs**:
+   - **Installed Packs** at the top: shows active game status, local IndexedDB storage usage, the
+     built-in read-only **Toy Card Game (Built-in Demo)** pack, and **Set Active / Pause**,
+     **Show Card Art / Hide Card Art** (for packs declaring an art host), **Disable/Enable**,
+     **Check Update**, and **Remove** controls;
+   - **Reference Packs**: 1-click install cards straight inside the extension plus links to
+     **Browse Community Packs** (`https://tabletop.cv/packs/`) and **Build a Pack in Browser (No CLI)**
+     (`https://tabletop.cv/studio/#build`). Every install opens a centered native `<dialog>`
+     **Consent Card** listing every resolved download origin, an opt-in **Card Art Host** checkbox
+     (for packs with `art.mode: "template"`, enabled on fresh install unless unchecked and defaulted
+     off if an update introduces or changes the art host), and inline download/SHA-256 progress;
+   - **Custom URL & Local Folder**:
      - **Add Pack by HTTPS URL** (fetches a user-supplied JSON manifest and binary embedding bank
-       over HTTPS with CORS enforcement, streamed byte caps, SHA-256 verification, and an explicit
-       **Consent Card** listing every origin before downloading binaries);
+       over HTTPS with CORS enforcement, streamed byte caps, SHA-256 verification, and the same
+       centered Consent Card modal);
      - **Load Local Folder** (loads an offline Pack v1 folder built in the browser studio or with
-       the open-source CLI `tabletopcv pack build`);
-   - **Installed Packs**: the built-in read-only **Toy Card Game (Built-in Demo)** pack, local
-     IndexedDB storage usage, and **Enable/Disable**, **Show Card Art / Hide Card Art** (for
-     packs declaring an art host), **Check Update**, and **Remove** controls.
+       the open-source CLI `tabletopcv pack build`).
 
-### Step C: YouTube Hover Test (Manual Activation)
+### Step C: YouTube Hover Test (Sticky Active Pack & In-Player Drawer)
 
 1. Open the public 30-second Toy Game Table demo video on YouTube:
    `<INSERT PUBLIC YOUTUBE TOY GAME VIDEO URL BEFORE SUBMISSION>`
-2. Click the **TabletopCV** toolbar icon. Under **Pack for this tab**, choose
-   **Toy Card Game (Built-in Demo)** (TabletopCV never silently activates on YouTube videos without
-   explicit user selection).
+2. Click the **TabletopCV** toolbar icon (or click the collapsible right-edge handle on the video
+   player / press `Alt+Shift+T`). Choose **Toy Card Game (Built-in Demo)** under **Active game
+   pack** (TabletopCV never silently activates on YouTube videos from video titles; once selected,
+   your active pack stays selected across video clicks until switched or paused).
 3. Hover any synthetic card in the YouTube video player: its card name tooltip appears beside the
-   card.
+   card, scalable from `70%` to `140%` via the **Card hover size** slider.
 
 ## 2. Permission & Policy Justifications
 

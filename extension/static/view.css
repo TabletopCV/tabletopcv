@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+:root {
+  --card-scale: 1;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -17,7 +21,7 @@ html, body {
   flex-direction: column;
   gap: 8px;
   min-width: 156px;
-  max-width: 288px;
+  max-width: calc(288px * var(--card-scale));
   padding: 10px 12px;
   border-radius: 12px;
   background: rgba(14, 13, 20, 0.95);
@@ -26,26 +30,28 @@ html, body {
 }
 
 .tooltip-card.has-art {
-  width: 244px;
+  width: calc(244px * var(--card-scale));
+  max-width: calc(244px * var(--card-scale));
   padding: 8px;
 }
 
 .tooltip-card.has-art.is-landscape {
-  width: 284px;
+  width: calc(284px * var(--card-scale));
+  max-width: calc(284px * var(--card-scale));
 }
 
 .tooltip-art {
   display: block;
   width: 100%;
   height: auto;
-  max-height: 320px;
+  max-height: calc(320px * var(--card-scale));
   border-radius: 7px;
   background: #171521;
   object-fit: contain;
 }
 
 .tooltip-card.is-landscape .tooltip-art {
-  max-height: 204px;
+  max-height: calc(204px * var(--card-scale));
 }
 
 .tooltip-meta {
