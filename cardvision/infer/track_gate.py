@@ -126,7 +126,7 @@ def _extract_patch_8x8(rgb: np.ndarray | None, box: tuple[float, float, float, f
 
 
 def _patch_metrics(cur: np.ndarray | None, ref: np.ndarray | None) -> tuple[float, float]:
-    """Return ``(mad, ncc)`` comparing two ``16x16`` patches.
+    """Return ``(mad, ncc)`` comparing two ``8x8`` area-averaged patches.
 
     When both patches are low-texture (std < 5), returns ``ncc = 1.0`` so ``mad`` governs;
     when only one is low-texture (texture appeared/disappeared), returns ``ncc = 0.0`` to force
@@ -389,7 +389,7 @@ class TrackGate:
         self._heartbeats_run = 0
 
     def reset(self) -> None:
-        """Clear all cached anchors, unlocked trackers, and luma history (keeps cumulative stats? No: resets state)."""
+        """Clear cached anchors, unlocked trackers, and luma history while keeping cumulative stats."""
         self._anchors.clear()
         self._unlocked.clear()
         self._prev_luma = None
@@ -606,7 +606,7 @@ class TrackGate:
                     anchor = None
 
                 if is_hand_covered:
-                    if anchor is not None:
+                    if anchor is not None and anchor.from_visible:
                         resolved_look = self._resolve_carried_look(anchor, card.quad, max_err_deg=90.0)
                         if resolved_look is None:
                             resolved_look = anchor.look_fallback
@@ -621,6 +621,7 @@ class TrackGate:
                     if (
                         is_heavy_overlap
                         and tr.state == "OCCLUDED_BY"
+                        and rgb is not None
                         and not is_high_motion
                         and self._geometry_matches(
                             tr.box,
@@ -688,7 +689,7 @@ class TrackGate:
                 ref_prev_box = tr.settled_box if (tr.settled_box[2] > 0.0 and tr.settled_box[3] > 0.0) else tr.box
                 ref_prev_quad = tr.settled_quad if tr.settled_quad is not None else tr.quad
 
-                if anchor.from_visible and tr.state == "VISIBLE" and not is_heavy_overlap:
+                if anchor.from_visible and tr.state == "VISIBLE" and not is_heavy_overlap and rgb is not None:
                     geom_ok = self._geometry_matches(
                         ref_prev_box,
                         ref_prev_quad,
@@ -706,10 +707,9 @@ class TrackGate:
                     )
                     if not geom_ok:
                         continue
-                    if rgb is not None:
-                        mad, ncc = _patch_metrics(cur_patch, anchor.patch)
-                        if mad > self.config.max_patch_mad or ncc < self.config.min_patch_ncc:
-                            continue
+                    mad, ncc = _patch_metrics(cur_patch, anchor.patch)
+                    if mad > self.config.max_patch_mad or ncc < self.config.min_patch_ncc:
+                        continue
                     resolved_look = self._resolve_carried_look(
                         anchor,
                         card.quad,
@@ -757,9 +757,9 @@ class TrackGate:
                                 continue
 
                 # Currently heavy-overlapped locked track: BoardGraph skips belief update on
-                # heavy-overlapped locked tracks; require unchanged patch so Z-Stack card
-                # replacement never skips.
-                if is_heavy_overlap:
+                # heavy-overlapped locked tracks; require a visible-born anchor and unchanged RGB
+                # patch so occluded-born anchors never leak and Z-Stack replacement never skips.
+                if anchor.from_visible and is_heavy_overlap and rgb is not None:
                     geom_ok = self._geometry_matches(
                         ref_prev_box,
                         ref_prev_quad,
@@ -775,10 +775,8 @@ class TrackGate:
                         min_iou=self.config.min_quad_iou,
                         max_axis_deg=self.config.max_axis_diff_deg,
                     )
-                    patch_ok = True
-                    if rgb is not None:
-                        mad, ncc = _patch_metrics(cur_patch, anchor.patch)
-                        patch_ok = mad <= self.config.max_patch_mad and ncc >= self.config.min_patch_ncc
+                    mad, ncc = _patch_metrics(cur_patch, anchor.patch)
+                    patch_ok = mad <= self.config.max_patch_mad and ncc >= self.config.min_patch_ncc
                     if geom_ok and patch_ok:
                         resolved_look = self._resolve_carried_look(
                             anchor,
@@ -807,6 +805,7 @@ class TrackGate:
                 )
                 if (
                     ue is not None
+                    and rgb is not None
                     and ue.count >= min_tries
                     and ue.was_occluded == is_occ
                     and (t_sec - ue.last_embed_t) < self.config.unlocked_retry_sec
@@ -827,22 +826,21 @@ class TrackGate:
                         max_axis_deg=self.config.max_axis_diff_deg,
                     )
                 ):
-                    if rgb is not None:
-                        mad, ncc = _patch_metrics(cur_patch, ue.patch)
-                        if mad > self.config.max_patch_mad or ncc < self.config.min_patch_ncc:
-                            continue
+                    mad, ncc = _patch_metrics(cur_patch, ue.patch)
+                    if mad > self.config.max_patch_mad or ncc < self.config.min_patch_ncc:
+                        continue
                     skip_map[didx] = ("unlocked", _unrecognized_obs(card))
 
         # 3. Staggered round-robin heartbeat: cap per-frame heartbeat load so steady-state frames
-        # never suffer multi-card spikes (hard-overdue tracks still fire 1 per frame even on busy frames;
-        # soft-overdue tracks run when non-heartbeat embeds <= 1).
+        # never suffer multi-card spikes (when max_heartbeats_per_frame > 0, hard-overdue tracks
+        # still fire up to hb_cap per frame even on busy frames; soft-overdue tracks run when
+        # non-heartbeat embeds <= 1; setting max_heartbeats_per_frame=0 disables heartbeats).
         heartbeats_scheduled = 0
         non_hb_embeds = sum(1 for c in face_cards if c.index not in skip_map)
         hb_cap = max(0, self.config.max_heartbeats_per_frame)
-        if hard_heartbeats:
-            hard_cap = max(1, hb_cap)
+        if hb_cap > 0 and hard_heartbeats:
             hard_heartbeats.sort(key=lambda item: (item[0], item[1]))
-            for _, _, pick_idx in hard_heartbeats[:hard_cap]:
+            for _, _, pick_idx in hard_heartbeats[:hb_cap]:
                 if pick_idx in skip_map:
                     skip_map.pop(pick_idx)
                     heartbeats_scheduled += 1
@@ -1051,7 +1049,12 @@ def analyze_tracked_frame(
         and callable(getattr(pipeline, "detect_frame", None))
         and callable(getattr(pipeline, "recognize_detections", None))
     )
-    has_spatial = getattr(getattr(pipeline, "recognizer", None), "spatial", None) is not None
+    rec_obj = getattr(pipeline, "recognizer", None)
+    has_spatial = (
+        getattr(rec_obj, "spatial", None) is not None
+        or getattr(rec_obj, "geometric", None) is not None
+    )
+    effective_all_looks = bool(all_looks) and (gate.config.all_looks if gate is not None else True)
 
     if can_split:
         assert gate is not None
@@ -1079,7 +1082,7 @@ def analyze_tracked_frame(
             allowlist_mode=allowlist_mode,
             allowlist_boost=allowlist_boost,
             top_k=top_k,
-            all_looks=gate.config.all_looks if all_looks else False,
+            all_looks=effective_all_looks,
         )
         rec_ms = round((time.perf_counter() - rec_t0) * 1000, 2)
         base_obs = observations_from_frame_result(result, identities=identities)
@@ -1122,7 +1125,7 @@ def analyze_tracked_frame(
         "top_k": top_k,
         "exclude_rects": exclude_rects,
     }
-    if all_looks and _supports_keyword(pipeline.analyze, "all_looks"):
+    if effective_all_looks and _supports_keyword(pipeline.analyze, "all_looks"):
         analyze_kwargs["all_looks"] = True
     t0 = time.perf_counter()
     result = pipeline.analyze(rgb, **analyze_kwargs)

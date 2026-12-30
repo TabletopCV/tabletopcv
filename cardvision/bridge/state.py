@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -19,8 +20,13 @@ import numpy as np
 from cardvision.bridge.art import art_origin, resolve_card_art, validate_art_url
 from cardvision.core.catalog import Catalog
 from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS
-from cardvision.detect.quad import fold_angle_deg, quad_tilt_deg
-from cardvision.infer.board_graph import BoardCandidate, BoardGraph, BoardGraphConfig, BoardObservation
+from cardvision.detect.quad import fold_angle_deg
+from cardvision.infer.board_graph import (
+    BoardGraph,
+    BoardGraphConfig,
+    BoardObservation,
+    observations_from_frame_result,
+)
 from cardvision.infer.pipeline import Card
 from cardvision.infer.table_state import (
     DEFAULT_ANGLE_AGREE_DEG,
@@ -770,63 +776,10 @@ class BridgeState:
             }
 
     def _build_observation(self, card: Card) -> BoardObservation:
-        if card.cls == DETECTOR_HAND_CLASS:
-            return BoardObservation(
-                det_index=card.index,
-                box=card.box,
-                det_score=float(card.score),
-                cls=DETECTOR_HAND_CLASS,
-                quad=card.quad,
-            )
-        rec = card.recognition
-        candidates: list[BoardCandidate] = []
-        top1_sim = 0.0
-        margin = 0.0
-        raw_accepted = False
-        used_spatial = False
-        embedding: np.ndarray | None = None
-        look = 0
-        if rec is not None:
-            look = int(rec.look)
-            top1_sim = float(rec.similarity)
-            margin = float(rec.margin)
-            raw_accepted = bool(rec.accepted)
-            used_spatial = rec.geometric is not None
-            raw_emb = getattr(rec, "embedding", None)
-            if raw_emb is not None:
-                embedding = np.asarray(raw_emb, dtype=np.float32)
-            source_cands = rec.top_k if rec.top_k else (rec.names or rec.rows)
-            for cand in source_cands:
-                ident = (
-                    self.slot.catalog.identity_of(cand.card_id)
-                    if cand.card_id in self.slot.catalog
-                    else cand.card_id
-                )
-                candidates.append(
-                    BoardCandidate(
-                        identity=ident,
-                        card_id=cand.card_id,
-                        name=cand.name,
-                        similarity=float(cand.similarity),
-                        prior_boost=float(cand.boost_delta or 0.0),
-                    )
-                )
-        tilt = quad_tilt_deg(card.quad) if card.quad is not None else 0.0
-        return BoardObservation(
-            det_index=card.index,
-            box=card.box,
-            det_score=float(card.score),
-            cls=card.cls,
-            quad=card.quad,
-            tilt_deg=tilt,
-            orientation=look,
-            top_candidates=tuple(candidates),
-            top1_sim=top1_sim,
-            margin=margin,
-            raw_accepted=raw_accepted,
-            embedding=embedding,
-            used_spatial_escalation=used_spatial,
-        )
+        return observations_from_frame_result(
+            SimpleNamespace(cards=(card,)),
+            identities=self._ident_map,
+        )[0]
 
     def process_frame(
         self,

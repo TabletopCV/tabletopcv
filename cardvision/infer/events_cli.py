@@ -44,7 +44,7 @@ MAX_CPU_THREADS = 64
 
 
 def default_cpu_threads() -> int:
-    """Default ONNX Runtime intra-op CPU thread count for live/VOD Level 2 runs."""
+    """Default ONNX Runtime intra-op CPU thread count for video event and bridge runs."""
     return max(1, min(4, os.cpu_count() or 2))
 
 
