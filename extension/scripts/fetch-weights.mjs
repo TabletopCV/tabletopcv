@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 export const RELEASE_TAG = "v0.24.0";
-export const BASE_URL = "https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/";
+export const BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/";
 
 export const WEIGHT_PINS = Object.freeze([
   Object.freeze({

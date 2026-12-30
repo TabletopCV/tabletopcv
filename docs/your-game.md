@@ -64,7 +64,7 @@ and what to do next, with the command to paste; it changes nothing.
 ## The three lines
 
 **1. Get the released weights.** One command downloads the four universal zero-shot files (~33.4 MB)
-of this repository's [v0.20.0 release](https://github.com/ryangswe/tabletopcv/releases/tag/v0.20.0)
+of this repository's [v0.20.0 release](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.20.0)
 into `$WEIGHTS` and checks each against the hashes this repository pins and `SHA256SUMS`
 ([Getting the released weights](release-files.md) has the same by hand, plus `--release v0.1.0`
 for the legacy Riftbound bundle). **Checked, not run here:** it needs the network. Paste this
@@ -77,7 +77,7 @@ cardvision fetch-weights "$WEIGHTS"
 You should see the notice, then one line per file, then the verification summary:
 
 ```
-downloading 4 files (about 33.4 MB) from https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/ into ...
+downloading 4 files (about 33.4 MB) from https://github.com/TabletopCV/tabletopcv/releases/download/v0.20.0/ into ...
   SHA256SUMS: ok (303 bytes)
   universal_dinov2_s_spatial.onnx: ok (22331558 bytes)
   yolox_s_quad_v3_960x544-int8w.onnx: ok (9117668 bytes)

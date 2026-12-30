@@ -7,7 +7,7 @@ spatial-patch verification, and debounced video appearance scanning for browsers
 and Node.js — powered by ONNX Runtime Web.
 
 This package is the decoupled vision core of
-[TabletopCV](https://tabletop.cv) ([ryangswe/tabletopcv](https://github.com/ryangswe/tabletopcv)).
+[TabletopCV](https://tabletop.cv) ([TabletopCV/tabletopcv](https://github.com/TabletopCV/tabletopcv)).
 It carries no browser-extension host, capture-polling, remote-release, store-packaging, or
 OpenCV.js dependencies.
 
@@ -104,4 +104,4 @@ import { loadRelease, CardAppearanceScanner } from "@tabletopcv/core/wasm";
 ## License
 
 Apache-2.0. See `LICENSE`, `NOTICE`, `PROVENANCE.md`, and `TRADEMARK.md` in this package and
-[ryangswe/tabletopcv](https://github.com/ryangswe/tabletopcv).
+[TabletopCV/tabletopcv](https://github.com/TabletopCV/tabletopcv).

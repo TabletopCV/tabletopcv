@@ -2726,7 +2726,7 @@ Initial public release.
 - The browser runtime, the labeling tool and a hosted demo.
 - Apache-2.0 code and weights, CC BY 4.0 labels.
 
-[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/TabletopCV/tabletopcv/compare/v0.24.0...HEAD
 [0.24.0]: https://github.com/ryangswe/tabletopcv/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/ryangswe/tabletopcv/compare/v0.21.0...v0.22.0

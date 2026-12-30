@@ -65,7 +65,7 @@ Riftbound bundle). By hand, the block of
 
 ```
 for name in universal_dinov2_s_spatial.onnx yolox_s_quad_v3_960x544-int8w.onnx yolox_nano_quad_v3_640x384-fp16w.onnx SHA256SUMS; do
-    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/$name"
+    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/$name"
 done
 (cd "$WEIGHTS" && echo "00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
 ```

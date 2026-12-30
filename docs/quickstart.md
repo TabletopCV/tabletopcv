@@ -67,7 +67,7 @@ this into the terminal, in the folder that is to hold the repository (on Windows
 after `cd ~`):
 
 ```
-git clone https://github.com/ryangswe/tabletopcv.git
+git clone https://github.com/TabletopCV/tabletopcv.git
 cd tabletopcv
 ```
 

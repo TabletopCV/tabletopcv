@@ -20,7 +20,7 @@ permissions: read-all
 jobs:
   analysis:
     name: Scorecard analysis
-    if: github.repository == 'ryangswe/tabletopcv'
+    if: github.repository == 'TabletopCV/tabletopcv'
     runs-on: ubuntu-latest
     permissions:
       # The findings, to code scanning.

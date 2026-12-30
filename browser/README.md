@@ -610,7 +610,7 @@ The maintainer's steps:
    and try the games as in "Previewing it". This is the site that will be published.
 2. In Settings, Pages, Build and deployment: set Source to `GitHub Actions`.
 3. In Actions, run `Hosted demo` on `main`. Its deploy job gives the address,
-   `https://ryangswe.github.io/tabletopcv/`.
+   `https://tabletopcv.github.io/tabletopcv/`.
 4. Open the address and repeat the check of step 1: the three choices show, the toy game names a
    card on the example table, the One Piece game says `Model: one-piece-tcg · 5489 cards`, "Your
    game" offers **Choose the release folder…**, and the browser console shows no
