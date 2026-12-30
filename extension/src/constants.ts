@@ -32,9 +32,9 @@ export const MODE_A_PARSE_CEILINGS = Object.freeze({
   spatialBytes: PACK_LIMITS.spatialBytes,
   maxBankHeaderBytes: 8 * 1024 * 1024,
   maxBankDim: 2048,
-  maxBankEntries: 50_000,
+  maxBankEntries: 100_000,
   maxSpatialHeaderBytes: 8 * 1024 * 1024,
-  maxSpatialCards: 50_000,
+  maxSpatialCards: 100_000,
   maxSpatialStride: 512 * 1024,
   maxLocalFolderTotalBytes: PACK_LIMITS.manifestBytes + PACK_LIMITS.catalogBytes + PACK_LIMITS.bankBytes + PACK_LIMITS.spatialBytes,
 });

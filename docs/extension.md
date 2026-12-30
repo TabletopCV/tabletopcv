@@ -11,14 +11,17 @@ it is not a stream-side overlay.**
 
 Starting in `v0.22.0`, this repository includes a zero-bundled-publisher-IP Manifest V3 Chrome
 extension under [`extension/`](../extension/README.md). Instead of shipping a separate
-extension per TCG, the extension bundles only the shared Apache-2.0 universal `v0.20.0` models
+extension per TCG, the extension bundles only the shared Apache-2.0 universal `v0.24.0` models
 (capability-routed to `yolox_s` on WebGPU and `yolox_nano` on CPU WebAssembly) plus a synthetic
 20-card Toy Game starter pack.
 
 Viewers load any community or local game via a portable **`tabletopcv-pack.json` v1** manifest
 ([pack-spec.md](pack-spec.md), <https://tabletop.cv/packs/>):
 
-1. Build a local or hosted pack from your `tabletopcv try` output:
+1. Build a pack either in the browser with no CLI at
+   <https://tabletop.cv/studio/#build> (drop your card images, download a Hosted Pack `.zip` to
+   publish on free CORS-enabled HTTPS hosting such as GitHub Pages or Hugging Face, or unzip it
+   for a local folder), or from your `tabletopcv try` output with the CLI:
    ```bash
    tabletopcv pack build --release "$GAME/cardvision-try" --out "$GAME/my-game-pack"
    tabletopcv pack verify "$GAME/my-game-pack"
@@ -26,9 +29,10 @@ Viewers load any community or local game via a portable **`tabletopcv-pack.json`
 2. Open the extension's full-tab **Pack Manager**, choose **Load local folder** or **Add pack
    by HTTPS URL** (verified against SHA-256 hashes, byte caps, CORS `*`, and an origin consent
    card before saving to IndexedDB), and enable your game.
-3. Hover cards on YouTube or Twitch. Tooltips are strictly `namesOnly` and `textContent`-only —
-   zero publisher artwork is bundled or downloaded, and permissions stay minimal (`storage`
-   only, scoped strictly to YouTube and Twitch).
+3. Hover cards on YouTube or Twitch. Tooltips are strictly `namesOnly` and `textContent`-only:
+   Mode A ignores any pack art links (such as `art.mode: "template"` entries used by the web
+   Studio) so zero publisher artwork is bundled or fetched by the extension, and permissions
+   stay minimal (`storage` only, scoped strictly to YouTube and Twitch).
 
 See [extension/README.md](../extension/README.md) to build and load the extension locally.
 
