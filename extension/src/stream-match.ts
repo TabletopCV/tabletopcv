@@ -34,8 +34,8 @@ export interface ActivationInput {
   readonly channelKey: string | null;
   /** Explicit per-tab manual selection (`null` = not set, `"off"` = forced off, else `packKey`). */
   readonly tabOverride: string | null;
-  /** Remembered per-channel pack selections. */
-  readonly channelPrefs: Readonly<ChannelPackPrefs>;
+  /** Deprecated legacy per-channel map (ignored since sticky global active pack replaced per-channel prefs). */
+  readonly channelPrefs?: Readonly<ChannelPackPrefs>;
   /** Sticky global active pack (`null`/`undefined` = unset, `"off"` = paused everywhere, else `packKey`). */
   readonly globalActivePackKey?: string | null;
   /** Whether Twitch exact category matching is active (defaults to true). */
@@ -98,23 +98,14 @@ export function resolveStreamActivation(input: ActivationInput): ActivationDecis
     return { kind: "active", packKey: input.tabOverride, reason: "tab-override" };
   }
 
-  // 2. Remembered per-channel preference (applies to both YouTube and Twitch).
-  if (input.channelKey) {
-    const pref = input.channelPrefs[input.channelKey];
-    if (pref === "off") return { kind: "idle", reason: "forced-off" };
-    if (pref && isSelectablePack(pref, input.packs)) {
-      return { kind: "active", packKey: pref, reason: "channel-pref" };
-    }
-  }
-
-  // 3. Global pause ("off") pauses hovering across YouTube and Twitch until resumed.
+  // 2. Global pause ("off") pauses hovering across YouTube and Twitch until resumed.
   const globalKey = input.globalActivePackKey ?? null;
   if (globalKey === "off") {
     return { kind: "idle", reason: "forced-off" };
   }
   const hasValidGlobal = globalKey !== null && isSelectablePack(globalKey, input.packs);
 
-  // 4. YouTube NEVER silently auto-activates from titles in v0.1; uses explicit sticky global pack if set.
+  // 3. YouTube NEVER silently auto-activates from titles in v0.1; uses explicit sticky global pack if set.
   if (input.site === "youtube") {
     if (hasValidGlobal) {
       return { kind: "active", packKey: globalKey, reason: "global-active" };
@@ -122,7 +113,7 @@ export function resolveStreamActivation(input: ActivationInput): ActivationDecis
     return { kind: "idle", reason: "youtube-manual-only" };
   }
 
-  // 5. Twitch exact category match across enabled packs when auto-match is enabled.
+  // 4. Twitch exact category match across enabled packs when auto-match is enabled.
   const twitchAuto = input.twitchAutoMatch !== false;
   if (twitchAuto) {
     const rawCat = input.twitchCategory?.trim() ?? "";

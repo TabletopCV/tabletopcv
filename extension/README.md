@@ -33,7 +33,7 @@ weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v3_960x544-int8w.onnx`
   `innerHTML` and zero bundled card artwork. All 6 Reference Packs declare an HTTPS `art.urlTemplate`
   host disclosed on the Consent Card before install (and re-prompted if an update changes the art
   host); approved card images load strictly inside the isolated `view.html` iframe with
-  `referrerpolicy="no-referrer"`, scalable from `70%` to `140%`, falling back cleanly to names only
+  `referrerpolicy="no-referrer"`, scalable from `70%` to `150%`, falling back cleanly to names only
   if an image host is unreachable or offline.
 - **Sticky active pack & collapsible in-player drawer (`Alt+Shift+T`):** Your active game pack
   persists across YouTube SPA video clicks, navigation, and new tabs until you switch games or

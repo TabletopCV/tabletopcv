@@ -91,7 +91,19 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
     });
     expect(ytIdle).toEqual({ kind: "idle", reason: "youtube-manual-only" });
 
-    const ytRemembered = resolveStreamActivation({
+    // Legacy channelPrefs from earlier builds must NEVER hijack YouTube or override global "off".
+    const ytLegacyIgnored = resolveStreamActivation({
+      site: "youtube",
+      packs: [PACK_A],
+      twitchCategory: null,
+      channelKey: "yt:@cardcreator",
+      tabOverride: null,
+      channelPrefs: { "yt:@cardcreator": "url:aaa" },
+      globalActivePackKey: "off",
+    });
+    expect(ytLegacyIgnored).toEqual({ kind: "idle", reason: "forced-off" });
+
+    const ytLegacyNoGlobal = resolveStreamActivation({
       site: "youtube",
       packs: [PACK_A],
       twitchCategory: null,
@@ -99,7 +111,7 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
       tabOverride: null,
       channelPrefs: { "yt:@cardcreator": "url:aaa" },
     });
-    expect(ytRemembered).toEqual({ kind: "active", packKey: "url:aaa", reason: "channel-pref" });
+    expect(ytLegacyNoGlobal).toEqual({ kind: "idle", reason: "youtube-manual-only" });
 
     const ytTabOverride = resolveStreamActivation({
       site: "youtube",

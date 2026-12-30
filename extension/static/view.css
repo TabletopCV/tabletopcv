@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+/* Full-bleed card artwork fills the tooltip frame (sized & rounded by the host adapter);
+   compact pill fallback shows only when a card has no image or fails to load. */
 :root {
-  --card-scale: 1;
+  color-scheme: normal;
 }
 
 * {
@@ -9,71 +11,76 @@
   padding: 0;
 }
 
-html, body {
+html,
+body {
+  width: 100%;
+  height: 100%;
   background: transparent;
   font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   color: #f7f4fa;
   overflow: hidden;
 }
 
-.tooltip-card {
+[hidden] {
+  display: none !important;
+}
+
+.art-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: #171521;
+}
+
+.art-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+}
+
+.held-tag {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(14, 13, 20, 0.84);
+  border: 1px solid rgba(196, 181, 253, 0.55);
+  color: #e9e4ff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.pill {
+  position: absolute;
+  top: 0;
+  left: 0;
   display: inline-flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 3px;
+  width: max-content;
   min-width: 156px;
-  max-width: calc(288px * var(--card-scale));
-  padding: 10px 12px;
+  max-width: 320px;
+  padding: 9px 13px;
   border-radius: 12px;
   background: rgba(14, 13, 20, 0.95);
   border: 1px solid rgba(196, 181, 253, 0.48);
-  box-shadow: 0 12px 30px rgba(8, 7, 12, 0.68);
 }
 
-.tooltip-card.has-art {
-  width: calc(244px * var(--card-scale));
-  max-width: calc(244px * var(--card-scale));
-  padding: 8px;
-}
-
-.tooltip-card.has-art.is-landscape {
-  width: calc(284px * var(--card-scale));
-  max-width: calc(284px * var(--card-scale));
-}
-
-.tooltip-art {
-  display: block;
-  width: 100%;
-  height: auto;
-  max-height: calc(320px * var(--card-scale));
-  border-radius: 7px;
-  background: #171521;
-  object-fit: contain;
-}
-
-.tooltip-card.is-landscape .tooltip-art {
-  max-height: calc(204px * var(--card-scale));
-}
-
-.tooltip-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 0 2px;
-}
-
-.tooltip-name {
+.pill-name {
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.28;
   color: #f7f4fa;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
-.tooltip-badge {
+.pill-badge {
   font-size: 11px;
   font-weight: 500;
   color: #c4b5fd;
-  letter-spacing: 0.01em;
   line-height: 1.25;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
