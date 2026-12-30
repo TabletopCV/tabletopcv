@@ -50,7 +50,7 @@ pip install "tabletopcv[video]"
 2. Download the pinned universal weights once:
 
 ```sh
-tabletopcv fetch-weights --out ./weights
+tabletopcv fetch-weights ./weights
 ```
 
 3. Start the server with one or more local packs (or `--release` folders):

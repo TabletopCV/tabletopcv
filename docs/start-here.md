@@ -28,9 +28,9 @@ fits you.
    ```
    . .venv/bin/activate
    export GAME="$HOME/Downloads/my-game"
-   export WEIGHTS="$HOME/Downloads/tabletopcv-weights"
-   tabletopcv fetch-weights --out "$WEIGHTS"
-   tabletopcv try "$GAME/cards.csv" --images "$GAME/images" --video "$GAME/video.mp4" --weights "$WEIGHTS"
+   export WEIGHTS="$HOME/Downloads/cardvision-weights"
+   cardvision fetch-weights "$WEIGHTS"
+   cardvision try "$GAME/cards.csv" --images "$GAME/images" --video "$GAME/video.mp4" --weights "$WEIGHTS"
    open "$GAME/cardvision-try/report.html"
    ```
 
