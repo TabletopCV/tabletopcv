@@ -3,9 +3,9 @@
 # Getting the released weights
 
 The default released weights are the universal zero-shot models of
-[v0.24.0](https://github.com/ryangswe/tabletopcv/releases/tag/v0.24.0), release
+[v0.24.0](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.24.0), release
 `universal-v0.24.0` (game-agnostic: no game catalog or bank). Each file's address is
-`https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/` followed by its name:
+`https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/` followed by its name:
 
 | File | What it is | SHA-256 |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ this into the terminal, from the repository's root:
 export WEIGHTS="$HOME/Downloads/cardvision-weights"
 mkdir -p "$WEIGHTS"
 for name in universal_dinov2_s_spatial.onnx yolox_s_quad_v3_960x544-int8w.onnx yolox_nano_quad_v3_640x384-fp16w.onnx SHA256SUMS; do
-    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/$name"
+    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/$name"
 done
 (cd "$WEIGHTS" && echo "00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
 ```
@@ -61,9 +61,9 @@ published as ONNX only: no PyTorch checkpoint and no pickle.
 ## Previous universal v0.20.0
 
 The prior universal zero-shot recognizer and quad detectors remain pinned as release assets of
-[v0.20.0](https://github.com/ryangswe/tabletopcv/releases/tag/v0.20.0), release
+[v0.20.0](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.20.0), release
 `universal-v0.20.0`. Fetch them with `cardvision fetch-weights --release v0.20.0 "$WEIGHTS"`. Each
-file's address is `https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/` followed by
+file's address is `https://github.com/TabletopCV/tabletopcv/releases/download/v0.20.0/` followed by
 its name:
 
 | File | What it is | SHA-256 |
@@ -80,9 +80,9 @@ Both detector files are identical between `v0.20.0` and `v0.24.0`; only
 
 The original MobileNetV3-Small + AABB YOLOX-Nano weights, Riftbound bank, catalog, and release
 document remain pinned as release assets of
-[v0.1.0](https://github.com/ryangswe/tabletopcv/releases/tag/v0.1.0), release
+[v0.1.0](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.1.0), release
 `201478a00d6ef6ba`. Fetch them with `cardvision fetch-weights --release v0.1.0 "$WEIGHTS"`. Each
-file's address is `https://github.com/ryangswe/tabletopcv/releases/download/v0.1.0/` followed by
+file's address is `https://github.com/TabletopCV/tabletopcv/releases/download/v0.1.0/` followed by
 its name:
 
 | File | What it is | SHA-256 |
@@ -102,7 +102,7 @@ its name:
 export WEIGHTS="$HOME/Downloads/cardvision-weights-v0.1.0"
 mkdir -p "$WEIGHTS"
 for name in release.json detector.onnx recognizer.onnx bank.json identity-groups.json catalog.json accept.json SHA256SUMS; do
-    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/ryangswe/tabletopcv/releases/download/v0.1.0/$name"
+    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/TabletopCV/tabletopcv/releases/download/v0.1.0/$name"
 done
 (cd "$WEIGHTS" && echo "5054fc41bc3d85a66d934e494ef9f114a7b27ac08eca0a6328c95750428e0a73  release.json" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
 cardvision verify-release "$WEIGHTS/release.json"

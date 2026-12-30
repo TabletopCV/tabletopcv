@@ -63,7 +63,7 @@ export function thirdPartyNotices(apache, ortVersion) {
     "",
     "The scripts and WebAssembly files beside this file include the third-party code below. Each",
     "keeps its own license. This project's own code is Apache-2.0:",
-    "https://github.com/ryangswe/tabletopcv",
+    "https://github.com/TabletopCV/tabletopcv",
     "",
     RULE,
     `ONNX Runtime Web ${ortVersion} (onnxruntime-web, onnxruntime-common)`,

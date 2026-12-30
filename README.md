@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryangswe/tabletopcv/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ryangswe/tabletopcv?label=release&color=7c3aed&labelColor=2b2540"></a>
-  <a href="https://github.com/ryangswe/tabletopcv/actions/workflows/tests.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/ryangswe/tabletopcv/tests.yml?branch=main&label=tests&labelColor=2b2540"></a>
-  <a href="https://github.com/ryangswe/tabletopcv/actions/workflows/browser.yml"><img alt="Browser runtime tests" src="https://img.shields.io/github/actions/workflow/status/ryangswe/tabletopcv/browser.yml?branch=main&label=browser%20runtime&labelColor=2b2540"></a>
+  <a href="https://github.com/TabletopCV/tabletopcv/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/TabletopCV/tabletopcv?label=release&color=7c3aed&labelColor=2b2540"></a>
+  <a href="https://github.com/TabletopCV/tabletopcv/actions/workflows/tests.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/TabletopCV/tabletopcv/tests.yml?branch=main&label=tests&labelColor=2b2540"></a>
+  <a href="https://github.com/TabletopCV/tabletopcv/actions/workflows/browser.yml"><img alt="Browser runtime tests" src="https://img.shields.io/github/actions/workflow/status/TabletopCV/tabletopcv/browser.yml?branch=main&label=browser%20runtime&labelColor=2b2540"></a>
   <a href="LICENSE"><img alt="Code and weights: Apache-2.0" src="https://img.shields.io/badge/code-Apache--2.0-3b82f6?labelColor=2b2540"></a>
   <a href="LICENSE-DATA"><img alt="Labels: CC BY 4.0" src="https://img.shields.io/badge/labels-CC%20BY%204.0-0ea5e9?labelColor=2b2540"></a>
   <a href="docs/stability.md#supported-versions"><img alt="Python 3.11 to 3.14" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-a78bfa?logo=python&logoColor=white&labelColor=2b2540"></a>
-  <a href="https://scorecard.dev/viewer/?uri=github.com/ryangswe/tabletopcv"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/ryangswe/tabletopcv/badge"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/TabletopCV/tabletopcv"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/TabletopCV/tabletopcv/badge"></a>
   <a href="https://tabletop.cv"><img alt="Demo: try it in your browser" src="https://img.shields.io/badge/demo-try%20it%20in%20your%20browser-c026d3?labelColor=2b2540"></a>
 </p>
 
@@ -109,7 +109,7 @@ no download beyond the Python packages. You need Python 3.11, 3.12, 3.13 or 3.14
 under WSL 2 on Windows), and Node 22 or later for the browser part. Paste this into the terminal:
 
 ```
-git clone https://github.com/ryangswe/tabletopcv.git
+git clone https://github.com/TabletopCV/tabletopcv.git
 cd tabletopcv
 python3 -m venv .venv
 . .venv/bin/activate

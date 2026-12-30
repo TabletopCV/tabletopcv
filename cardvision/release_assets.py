@@ -16,7 +16,7 @@ from typing import NamedTuple
 
 RELEASE_TAG = "v0.24.0"
 MODEL_RELEASE_ID = "universal-v0.24.0"
-BASE_URL = "https://github.com/ryangswe/tabletopcv/releases/download/v0.24.0/"
+BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/"
 
 UNIVERSAL_RECOGNIZER_NAME = "universal_dinov2_s_spatial.onnx"
 UNIVERSAL_DETECTOR_NAME = "yolox_s_quad_v3_960x544-int8w.onnx"
@@ -42,7 +42,7 @@ ASSETS: tuple[Asset, ...] = (
 # Previous universal zero-shot v0.20.0 bundle (kept pinned for ``--release v0.20.0``).
 V020_RELEASE_TAG = "v0.20.0"
 V020_MODEL_RELEASE_ID = "universal-v0.20.0"
-V020_BASE_URL = "https://github.com/ryangswe/tabletopcv/releases/download/v0.20.0/"
+V020_BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.20.0/"
 V020_ASSETS: tuple[Asset, ...] = (
     Asset(UNIVERSAL_RECOGNIZER_NAME, 22331558, "bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06"),
     Asset(UNIVERSAL_DETECTOR_NAME, 9117668, "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03"),
@@ -53,7 +53,7 @@ V020_ASSETS: tuple[Asset, ...] = (
 # Legacy v0.1.0 Riftbound-specific bundle (MobileNetV3-Small + AABB YOLOX-Nano).
 LEGACY_RELEASE_TAG = "v0.1.0"
 LEGACY_MODEL_RELEASE_ID = "201478a00d6ef6ba"
-LEGACY_BASE_URL = "https://github.com/ryangswe/tabletopcv/releases/download/v0.1.0/"
+LEGACY_BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.1.0/"
 LEGACY_ASSETS: tuple[Asset, ...] = (
     Asset("release.json", 2601, "5054fc41bc3d85a66d934e494ef9f114a7b27ac08eca0a6328c95750428e0a73"),
     Asset("detector.onnx", 3701029, "dd9dc32b74756d83316bf8347784f09fad69d6f54c55384c1d093cb312727185"),

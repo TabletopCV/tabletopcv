@@ -22,7 +22,7 @@ permissions:
 jobs:
   release:
     name: Tag, release and start the uploads
-    if: github.repository == 'ryangswe/tabletopcv'
+    if: github.repository == 'TabletopCV/tabletopcv'
     runs-on: ubuntu-latest
     concurrency: release
     permissions:

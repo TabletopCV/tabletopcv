@@ -192,11 +192,11 @@ export async function packCore(options = {}) {
     homepage: "https://tabletop.cv",
     repository: {
       type: "git",
-      url: "git+https://github.com/ryangswe/tabletopcv.git",
+      url: "git+https://github.com/TabletopCV/tabletopcv.git",
       directory: "browser",
     },
     bugs: {
-      url: "https://github.com/ryangswe/tabletopcv/issues",
+      url: "https://github.com/TabletopCV/tabletopcv/issues",
     },
     publishConfig: {
       access: "public",

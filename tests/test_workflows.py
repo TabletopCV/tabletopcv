@@ -520,7 +520,7 @@ def test_the_release_workflow_decides_before_it_creates_or_dispatches_and_holds_
     trigger = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
     assert "paths" not in trigger and "pull_request" not in trigger and "workflow_dispatch" not in trigger
     assert text.count("\njobs:\n  release:\n") == 1
-    assert "    if: github.repository == 'ryangswe/tabletopcv'\n" in text
+    assert "    if: github.repository == 'TabletopCV/tabletopcv'\n" in text
     assert "    concurrency: release\n" in text and "cancel-in-progress" not in text
     # Read-only at the top, contents and actions write on the job, nothing else anywhere.
     lines = text.splitlines()
