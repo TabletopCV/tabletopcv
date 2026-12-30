@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Isolated extension-origin tooltip iframe (`view.html`).
 //
-// Renders card text strictly via `textContent` (zero `innerHTML`). When the active pack has
-// user-approved opt-in card art (`art.mode: "template"`), resolves the image URL strictly from
-// extension-origin IndexedDB via `resolveApprovedCardArt()` and loads it with
-// `referrerPolicy = "no-referrer"`. Scales cleanly via user-configured `cardSizePct` (70-140%)
-// and falls back cleanly to a compact name-only card whenever art is disabled, absent, or fails.
+// Renders full-bleed card artwork at natural aspect ratio (320px portrait base / 448px landscape
+// base, matching RiftSight & Kenbunshoku; host `view-adapter.ts` applies user cardSizePct 70-150%
+// and viewport fitting without any iframe storage races). Strictly resolves image URLs inside
+// extension origin from IndexedDB via `resolveApprovedCardArt()` and enforces
+// `referrerPolicy = "no-referrer"`. Falls back cleanly to a compact name pill when art is absent
+// or fails to load, using `textContent` only (zero `innerHTML`).
 
 import { allowedParentOrigin } from "@cardvision/host-settings";
 import type { PackManifestV1 } from "@tabletopcv/pack";
 
 import { createLatestAsyncGuard, parseCatalogExternalIds, resolveApprovedCardArt } from "./art-resolver.js";
 import { makeProductConfig } from "./config.js";
-import { BUILTIN_TOY_PACK_KEY, CARD_SIZE_DEFAULT, clampCardSizePct, STORAGE_KEYS } from "./constants.js";
+import { BUILTIN_TOY_PACK_KEY, STORAGE_KEYS } from "./constants.js";
 import { openPackDb } from "./db.js";
 import { type FromViewMessage, parseToView, type ToViewMessage, VIEW_TAG } from "./messages.js";
 
@@ -26,10 +27,15 @@ interface PackArtContext {
 type CardViewMessage = Extract<ToViewMessage, { readonly kind: "card" }>;
 
 const SLOW_IMAGE_FALLBACK_MS = 450;
+const PORTRAIT_BASE_WIDTH = 320;
+const LANDSCAPE_BASE_WIDTH = 448;
+const DEFAULT_CARD_ASPECT = 88 / 63;
 
 const config = makeProductConfig();
-const cardEl = document.getElementById("card") as HTMLElement;
+const artWrapEl = document.getElementById("art-wrap") as HTMLElement;
 const artEl = document.getElementById("art") as HTMLImageElement;
+const heldTagEl = document.getElementById("held-tag") as HTMLElement;
+const pillEl = document.getElementById("pill") as HTMLElement;
 const nameEl = document.getElementById("name") as HTMLElement;
 const badgeEl = document.getElementById("badge") as HTMLElement;
 
@@ -40,20 +46,10 @@ const parentOrigin = ancestor !== undefined && allowedParentOrigin(ancestor, con
 const packKey = new URLSearchParams(window.location.search).get("packKey") || BUILTIN_TOY_PACK_KEY;
 
 const contextLoadGen = createLatestAsyncGuard();
-const cardSizeGen = createLatestAsyncGuard();
 let artContext: PackArtContext | null = null;
 let lastCardMsg: CardViewMessage | null = null;
-let cardSizePct = CARD_SIZE_DEFAULT;
 let renderToken = 0;
 let slowTimer: number | null = null;
-
-function applyCardScale(pct: number): void {
-  cardSizePct = clampCardSizePct(pct);
-  document.documentElement.style.setProperty("--card-scale", String(cardSizePct / 100));
-  if (lastCardMsg !== null) {
-    if (!cardEl.hidden) reportSize(lastCardMsg);
-  }
-}
 
 function clearSlowTimer(): void {
   if (slowTimer !== null) {
@@ -68,16 +64,35 @@ function postParent(message: FromViewMessage): void {
   }
 }
 
-function reportSize(msg: CardViewMessage): void {
-  const scale = cardSizePct / 100;
-  const maxWidth = Math.min(460, Math.round(320 * scale));
-  const maxHeight = Math.min(640, Math.round(440 * scale));
-  const rect = cardEl.getBoundingClientRect();
-  const width = Math.min(maxWidth, Math.max(140, Math.ceil(Math.max(rect.width, cardEl.scrollWidth))));
-  const height = Math.min(maxHeight, Math.max(44, Math.ceil(Math.max(rect.height, cardEl.scrollHeight))));
+function computeBaseArtSize(naturalWidth: number, naturalHeight: number): { width: number; height: number } {
+  if (!(naturalWidth > 0 && naturalHeight > 0)) {
+    return { width: PORTRAIT_BASE_WIDTH, height: Math.round(PORTRAIT_BASE_WIDTH * DEFAULT_CARD_ASPECT) };
+  }
+  const landscape = naturalWidth > naturalHeight * 1.08;
+  const width = landscape ? LANDSCAPE_BASE_WIDTH : PORTRAIT_BASE_WIDTH;
+  const height = Math.max(120, Math.round((width * naturalHeight) / naturalWidth));
+  return { width, height };
+}
+
+function showPill(msg: CardViewMessage, clearSrc = true): void {
+  if (clearSrc) {
+    artEl.onload = null;
+    artEl.onerror = null;
+    artEl.removeAttribute("src");
+  }
+  artWrapEl.hidden = true;
+  heldTagEl.hidden = true;
+  nameEl.textContent = msg.name;
+  badgeEl.textContent = msg.held ? "TabletopCV · held" : "TabletopCV";
+  pillEl.hidden = false;
+
+  const rect = pillEl.getBoundingClientRect();
+  const width = Math.min(320, Math.max(156, Math.ceil(Math.max(rect.width, pillEl.scrollWidth))));
+  const height = Math.min(180, Math.max(48, Math.ceil(Math.max(rect.height, pillEl.scrollHeight))));
   postParent({
     tag: VIEW_TAG,
     kind: "size",
+    shape: "pill",
     cardId: msg.cardId,
     seq: msg.seq,
     width,
@@ -85,29 +100,20 @@ function reportSize(msg: CardViewMessage): void {
   });
 }
 
-function showNamesOnly(msg: CardViewMessage, clearSrc = true): void {
-  if (clearSrc) {
-    artEl.onload = null;
-    artEl.onerror = null;
-    artEl.removeAttribute("src");
-  }
-  artEl.hidden = true;
-  cardEl.classList.remove("has-art", "is-landscape");
-  nameEl.textContent = msg.name;
-  badgeEl.textContent = msg.held ? "TabletopCV · held" : "TabletopCV · names only";
-  cardEl.hidden = false;
-  reportSize(msg);
-}
-
-function showWithLoadedArt(msg: CardViewMessage, attribution: string): void {
-  const landscape = artEl.naturalWidth > artEl.naturalHeight * 1.08;
-  artEl.hidden = false;
-  cardEl.classList.add("has-art");
-  cardEl.classList.toggle("is-landscape", landscape);
-  nameEl.textContent = msg.name;
-  badgeEl.textContent = msg.held ? `${attribution} · held` : attribution;
-  cardEl.hidden = false;
-  reportSize(msg);
+function showWithLoadedArt(msg: CardViewMessage): void {
+  pillEl.hidden = true;
+  artWrapEl.hidden = false;
+  heldTagEl.hidden = msg.held !== true;
+  const { width, height } = computeBaseArtSize(artEl.naturalWidth, artEl.naturalHeight);
+  postParent({
+    tag: VIEW_TAG,
+    kind: "size",
+    shape: "card",
+    cardId: msg.cardId,
+    seq: msg.seq,
+    width,
+    height,
+  });
 }
 
 function renderCard(msg: CardViewMessage): void {
@@ -126,16 +132,16 @@ function renderCard(msg: CardViewMessage): void {
     : null;
 
   if (!resolved) {
-    showNamesOnly(msg, true);
+    showPill(msg, true);
     return;
   }
 
   artEl.referrerPolicy = "no-referrer";
   artEl.alt = msg.name;
 
-  // Fast path: exact approved HTTPS URL is already loaded in the browser image cache.
+  // Fast path: exact approved HTTPS URL is already decoded in the image cache.
   if (artEl.getAttribute("src") === resolved.url && artEl.complete && artEl.naturalWidth > 0) {
-    showWithLoadedArt(msg, resolved.attribution);
+    showWithLoadedArt(msg);
     return;
   }
 
@@ -143,46 +149,33 @@ function renderCard(msg: CardViewMessage): void {
     if (token !== renderToken) return;
     clearSlowTimer();
     if (artEl.naturalWidth > 0) {
-      showWithLoadedArt(msg, resolved.attribution);
+      showWithLoadedArt(msg);
     } else {
-      showNamesOnly(msg, true);
+      showPill(msg, true);
     }
   };
 
   const onError = (): void => {
     if (token !== renderToken) return;
     clearSlowTimer();
-    showNamesOnly(msg, true);
+    showPill(msg, true);
   };
 
   artEl.onload = onLoad;
   artEl.onerror = onError;
-  artEl.hidden = true;
-  cardEl.classList.remove("has-art", "is-landscape");
+  artWrapEl.hidden = true;
+  pillEl.hidden = true;
   artEl.src = resolved.url;
 
-  // If the remote art host is slow, surface the readable name-only card after 450ms, then
-  // seamlessly expand with artwork once `onload` completes for this hover.
+  // If the remote art host is slow, surface the compact name pill after 450ms, then expand
+  // seamlessly to full-bleed card artwork once `onload` completes for this hover.
   slowTimer = window.setTimeout(() => {
     if (token !== renderToken) return;
     slowTimer = null;
-    if (artEl.hidden) {
-      showNamesOnly(msg, false);
+    if (artWrapEl.hidden) {
+      showPill(msg, false);
     }
   }, SLOW_IMAGE_FALLBACK_MS);
-}
-
-async function loadCardSize(): Promise<void> {
-  if (typeof chrome === "undefined" || !chrome.storage?.local) return;
-  const gen = cardSizeGen.next();
-  try {
-    const stored = await chrome.storage.local.get([STORAGE_KEYS.cardSizePct]);
-    if (!cardSizeGen.isCurrent(gen)) return;
-    applyCardScale(clampCardSizePct(stored[STORAGE_KEYS.cardSizePct]));
-  } catch {
-    if (!cardSizeGen.isCurrent(gen)) return;
-    applyCardScale(CARD_SIZE_DEFAULT);
-  }
 }
 
 async function loadPackArtContext(): Promise<void> {
@@ -247,9 +240,9 @@ window.addEventListener("message", (event) => {
     lastCardMsg = null;
     artEl.onload = null;
     artEl.onerror = null;
-    artEl.hidden = true;
-    cardEl.classList.remove("has-art", "is-landscape");
-    cardEl.hidden = true;
+    artWrapEl.hidden = true;
+    heldTagEl.hidden = true;
+    pillEl.hidden = true;
     return;
   }
   renderCard(msg);
@@ -261,14 +254,8 @@ if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
     if (changes[STORAGE_KEYS.packRevision]) {
       void loadPackArtContext();
     }
-    const sizeChange = changes[STORAGE_KEYS.cardSizePct];
-    if (sizeChange) {
-      cardSizeGen.next();
-      applyCardScale(clampCardSizePct(sizeChange.newValue));
-    }
   });
 }
 
-void loadCardSize();
 void loadPackArtContext();
 postParent({ tag: VIEW_TAG, kind: "ready" });

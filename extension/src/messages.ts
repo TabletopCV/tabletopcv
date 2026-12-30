@@ -11,10 +11,20 @@ export type ToViewMessage =
   | { readonly tag: typeof VIEW_TAG; readonly kind: "card"; readonly cardId: string; readonly name: string; readonly held?: true; readonly seq: number }
   | { readonly tag: typeof VIEW_TAG; readonly kind: "hide" };
 
+export type TooltipShape = "card" | "pill";
+
 /** Messages sent from view.html tooltip iframe -> content script. */
 export type FromViewMessage =
   | { readonly tag: typeof VIEW_TAG; readonly kind: "ready" }
-  | { readonly tag: typeof VIEW_TAG; readonly kind: "size"; readonly cardId: string; readonly seq: number; readonly width: number; readonly height: number };
+  | {
+      readonly tag: typeof VIEW_TAG;
+      readonly kind: "size";
+      readonly cardId: string;
+      readonly seq: number;
+      readonly width: number;
+      readonly height: number;
+      readonly shape: TooltipShape;
+    };
 
 export function parseToView(data: unknown): ToViewMessage | null {
   if (typeof data !== "object" || data === null) return null;
@@ -58,7 +68,8 @@ export function parseFromView(data: unknown): FromViewMessage | null {
     Number.isFinite(m.height) &&
     m.height > 0
   ) {
-    return { tag: VIEW_TAG, kind: "size", cardId: m.cardId, seq: m.seq, width: m.width, height: m.height };
+    const shape: TooltipShape = m.shape === "pill" ? "pill" : "card";
+    return { tag: VIEW_TAG, kind: "size", cardId: m.cardId, seq: m.seq, width: m.width, height: m.height, shape };
   }
   return null;
 }
@@ -86,7 +97,7 @@ export type InternalMessage =
   | { readonly type: "open-toy-table" }
   | { readonly type: "packs-changed"; readonly removedPackKey?: string }
   | { readonly type: "get-tab-status" }
-  | { readonly type: "set-tab-pack"; readonly packKey: string | null }
+  | { readonly type: "set-tab-pack"; readonly packKey: string | null; readonly globalActivePackKey?: string | null }
   | { readonly type: "list-matchable-packs" };
 
 /** External messages allowed strictly from https://tabletop.cv/* via externally_connectable. */

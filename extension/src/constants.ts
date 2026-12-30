@@ -24,9 +24,9 @@ export const SUPPORTED_MODEL_PROFILE = UNIVERSAL_MODEL_PROFILE;
 /** Hard watchdog timeout (ms) before terminating an isolated untrusted-pack parse worker. */
 export const PARSE_WORKER_TIMEOUT_MS = 15_000;
 
-/** Hover card scale range (percentage of default tooltip dimensions). */
+/** Hover card scale range (percentage of default 320x448 / 448 landscape card art dimensions). */
 export const CARD_SIZE_MIN = 70;
-export const CARD_SIZE_MAX = 140;
+export const CARD_SIZE_MAX = 150;
 export const CARD_SIZE_STEP = 10;
 export const CARD_SIZE_DEFAULT = 100;
 

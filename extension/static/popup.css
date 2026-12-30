@@ -151,7 +151,7 @@ body {
   --slider-fill-color: #c4b5fd;
   --slider-thumb-color: #f7f4fa;
   --attr-min: 70;
-  --attr-max: 140;
+  --attr-max: 150;
   --control-value: 100;
   --slider-progress: calc((var(--control-value) - var(--attr-min)) / (var(--attr-max) - var(--attr-min)) * 100%);
   appearance: none;

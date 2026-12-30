@@ -212,7 +212,11 @@ packSelect.addEventListener("change", () => {
     await chrome.storage.local.set(updates);
     if (currentTabId !== null) {
       try {
-        await chrome.tabs.sendMessage(currentTabId, { type: "set-tab-pack", packKey: plan.tabOverride });
+        await chrome.tabs.sendMessage(currentTabId, {
+          type: "set-tab-pack",
+          packKey: plan.tabOverride,
+          globalActivePackKey: plan.globalActivePackKey,
+        });
       } catch {
         // non-watch tab
       }
@@ -221,10 +225,42 @@ packSelect.addEventListener("change", () => {
   })();
 });
 
+let sliderDragging = false;
+const endSliderDrag = (): void => {
+  sliderDragging = false;
+};
+sizeRange.addEventListener("pointerdown", () => {
+  sliderDragging = true;
+});
+document.addEventListener("pointerup", endSliderDrag, true);
+document.addEventListener("pointercancel", endSliderDrag, true);
+sizeRange.addEventListener("blur", endSliderDrag);
+sizeRange.addEventListener("change", () => {
+  sliderDragging = false;
+  const next = clampCardSizePct(Number(sizeRange.value));
+  syncSliderUi(next);
+  void chrome.storage.local.set({ [STORAGE_KEYS.cardSizePct]: next });
+});
 sizeRange.addEventListener("input", () => {
   const next = clampCardSizePct(Number(sizeRange.value));
   syncSliderUi(next);
   void chrome.storage.local.set({ [STORAGE_KEYS.cardSizePct]: next });
+});
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") return;
+  if (
+    changes[STORAGE_KEYS.activePackKey] ||
+    changes[STORAGE_KEYS.packRevision] ||
+    changes[STORAGE_KEYS.twitchAutoMatch]
+  ) {
+    void loadState();
+    return;
+  }
+  const sizeChange = changes[STORAGE_KEYS.cardSizePct];
+  if (sizeChange && !sliderDragging) {
+    syncSliderUi(clampCardSizePct(sizeChange.newValue));
+  }
 });
 
 twitchAutoCheck.addEventListener("change", () => {

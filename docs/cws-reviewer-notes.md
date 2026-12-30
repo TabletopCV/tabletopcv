@@ -57,7 +57,7 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
    once selected, your active pack stays selected across video clicks until switched or paused).
 3. Hover any card in the YouTube video player: its full card artwork tooltip (fetched directly from
    the approved card art host with `referrerpolicy="no-referrer"`) appears beside the card, scalable
-   from `70%` to `140%` via the **Card hover size** slider.
+   from `70%` to `150%` via the **Card hover size** slider.
 
 ## 2. Permission & Policy Justifications
 

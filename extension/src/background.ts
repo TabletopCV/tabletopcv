@@ -37,17 +37,24 @@ export interface StorageLike {
 
 const enqueueStorageMutation = createMutationQueue();
 
-/** Open an extension page tab, or focus/update an existing one matching `basePath`. */
+/** Open an extension page tab, or focus an existing one (and its browser window) matching `basePath`. */
 async function openOrFocusExtensionPage(basePath: string, query = ""): Promise<void> {
   const baseUrl = chrome.runtime.getURL(basePath);
   const fullUrl = query ? `${baseUrl}?${query}` : baseUrl;
   const existing = await chrome.tabs.query({ url: `${baseUrl}*` });
   const first = existing[0];
   if (first?.id !== undefined) {
-    await chrome.tabs.update(first.id, { url: fullUrl, active: true });
+    const updateProps: { url?: string; active?: boolean } = query ? { url: fullUrl, active: true } : { active: true };
+    await chrome.tabs.update(first.id, updateProps);
+    if (first.windowId !== undefined && chrome.windows?.update) {
+      await chrome.windows.update(first.windowId, { focused: true }).catch(() => undefined);
+    }
     return;
   }
-  await chrome.tabs.create({ url: fullUrl, active: true });
+  const created = await chrome.tabs.create({ url: fullUrl, active: true });
+  if (created.windowId !== undefined && chrome.windows?.update) {
+    await chrome.windows.update(created.windowId, { focused: true }).catch(() => undefined);
+  }
 }
 
 /** Validate an incoming externally_connectable message strictly against https://tabletop.cv. */
@@ -101,7 +108,7 @@ export async function bumpPackRevision(storage: StorageLike, removedPackKey?: st
   return nextRev;
 }
 
-/** Clear any legacy `builtin:toy-game` selection left in storage from earlier versions. */
+/** Clear legacy `builtin:toy-game` active selection and retired `channelPrefs` overrides left from earlier builds. */
 export async function clearStaleBuiltinToySelection(storage: StorageLike): Promise<boolean> {
   const stored = await storage.get([STORAGE_KEYS.activePackKey, STORAGE_KEYS.channelPrefs]);
   const updates: Record<string, unknown> = {};
@@ -111,9 +118,8 @@ export async function clearStaleBuiltinToySelection(storage: StorageLike): Promi
   const rawPrefs = stored[STORAGE_KEYS.channelPrefs];
   if (typeof rawPrefs === "object" && rawPrefs !== null && !Array.isArray(rawPrefs)) {
     const prefs = rawPrefs as ChannelPackPrefs;
-    const pruned = pruneRemovedPackFromPrefs(prefs, BUILTIN_TOY_PACK_KEY);
-    if (Object.keys(pruned).length !== Object.keys(prefs).length) {
-      updates[STORAGE_KEYS.channelPrefs] = pruned;
+    if (Object.keys(prefs).length > 0) {
+      updates[STORAGE_KEYS.channelPrefs] = {};
     }
   }
   if (Object.keys(updates).length === 0) return false;

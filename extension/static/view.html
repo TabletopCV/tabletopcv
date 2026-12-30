@@ -8,12 +8,13 @@
   <script type="module" src="view.js"></script>
 </head>
 <body>
-  <div id="card" class="tooltip-card" hidden>
-    <img id="art" class="tooltip-art" alt="" referrerpolicy="no-referrer" decoding="async" hidden />
-    <div class="tooltip-meta">
-      <div id="name" class="tooltip-name"></div>
-      <div id="badge" class="tooltip-badge"></div>
-    </div>
+  <div id="art-wrap" class="art-wrap" hidden>
+    <img id="art" class="art-img" alt="" referrerpolicy="no-referrer" decoding="async" />
+    <span id="held-tag" class="held-tag" hidden>Held</span>
+  </div>
+  <div id="pill" class="pill" hidden>
+    <div id="name" class="pill-name"></div>
+    <div id="badge" class="pill-badge"></div>
   </div>
 </body>
 </html>

@@ -95,12 +95,12 @@ describe("player-drawer & UX helpers", () => {
     expect(writtenRevs).toEqual([6, 7, 8]);
     expect(mem[STORAGE_KEYS.activePackKey]).toBeNull();
 
-    // Upgrading users with stale builtin:toy-game selection are cleanly migrated to unset.
+    // Upgrading users with stale builtin:toy-game selection or legacy channelPrefs are migrated cleanly.
     mem[STORAGE_KEYS.activePackKey] = BUILTIN_TOY_PACK_KEY;
     mem[STORAGE_KEYS.channelPrefs] = { "yt:@legacy": BUILTIN_TOY_PACK_KEY, "yt:@keep": "url:p2" };
     expect(await clearStaleBuiltinToySelection(storage)).toBe(true);
     expect(mem[STORAGE_KEYS.activePackKey]).toBeNull();
-    expect(mem[STORAGE_KEYS.channelPrefs]).toEqual({ "yt:@keep": "url:p2" });
+    expect(mem[STORAGE_KEYS.channelPrefs]).toEqual({});
     expect(await clearStaleBuiltinToySelection(storage)).toBe(false);
   });
 
@@ -129,10 +129,15 @@ describe("player-drawer & UX helpers", () => {
     const contentTs = readFileSync(join(extRoot, "src", "content.ts"), "utf-8");
     expect(contentTs).toContain("createPlayerDrawer(");
     expect(contentTs).toContain("planManualPackSelection(");
+    expect(contentTs).toContain("shouldSuppress: () => drawer.isOpen()");
+    expect(contentTs).toContain("drawer.setInvalidated()");
+    expect(contentTs).toContain("activeViewAdapter?.setCardSize(");
 
     const drawerTs = readFileSync(join(extRoot, "src", "player-drawer.ts"), "utf-8");
     expect(drawerTs).not.toContain("Toy Card Game");
     expect(drawerTs).not.toContain("Show card art");
+    expect(drawerTs).toContain("setInvalidated()");
+    expect(CARD_SIZE_MAX).toBe(150);
     const greenCheck = /#[0-9a-f]{6}\b/gi;
     for (const m of drawerTs.matchAll(greenCheck)) {
       const hex = m[0].slice(1);

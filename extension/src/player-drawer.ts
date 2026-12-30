@@ -42,11 +42,13 @@ export interface PlayerDrawerCallbacks {
   readonly onSetCardSizePct: (pct: number) => void;
   readonly onSetTwitchAutoMatch: (enabled: boolean) => void;
   readonly onOpenManager: () => void;
+  readonly onOpenChange?: (open: boolean) => void;
 }
 
 export interface PlayerDrawerController {
   setContainer(container: HTMLElement | null): void;
   updateState(state: PlayerDrawerState): void;
+  setInvalidated(): void;
   isOpen(): boolean;
   setOpen(open: boolean): void;
   host(): HTMLElement | null;
@@ -486,7 +488,7 @@ const DRAWER_CSS = `
   --slider-fill-color: #c4b5fd;
   --slider-thumb-color: #f7f4fa;
   --attr-min: 70;
-  --attr-max: 140;
+  --attr-max: 150;
   --control-value: 100;
   --slider-progress: calc((var(--control-value) - var(--attr-min)) / (var(--attr-max) - var(--attr-min)) * 100%);
   appearance: none;
@@ -597,6 +599,21 @@ const DRAWER_CSS = `
   font-size: 10.5px;
   color: #a4a0b3;
 }
+.tcv-stale-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 107, 157, 0.45);
+  background: rgba(255, 107, 157, 0.12);
+  color: #f7f4fa;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.tcv-stale-banner .tcv-btn {
+  align-self: flex-start;
+}
 `;
 
 export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbacks): PlayerDrawerController {
@@ -606,6 +623,8 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
   let open = false;
   let pointerOver = false;
   let destroyed = false;
+  let invalidated = false;
+  let sliderDragging = false;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let lastPackListSig = "";
   let lastRecentSig = "";
@@ -613,6 +632,11 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
   let handleBtn: HTMLButtonElement | null = null;
   let handleDot: HTMLElement | null = null;
   let statusPill: HTMLElement | null = null;
+  let bodyEl: HTMLElement | null = null;
+  let staleBannerEl: HTMLElement | null = null;
+  let packSectionEl: HTMLElement | null = null;
+  let displaySectionEl: HTMLElement | null = null;
+  let footEl: HTMLElement | null = null;
   let packHintEl: HTMLElement | null = null;
   let packListEl: HTMLElement | null = null;
   let sizeInputEl: HTMLInputElement | null = null;
@@ -700,20 +724,25 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     if (handleBtn) {
       handleBtn.setAttribute("aria-expanded", open ? "true" : "false");
     }
+    callbacks.onOpenChange?.(open);
   };
 
   const clearChildren = (el: HTMLElement): void => {
     while (el.firstChild) el.removeChild(el.firstChild);
   };
 
-  const syncSliderCss = (pct: number): void => {
+  const syncSliderCss = (pct: number, forceValue = false): void => {
     if (!sizeInputEl || !sizeValEl) return;
+    if (sliderDragging && !forceValue) return;
     const clamped = clampCardSizePct(pct);
-    sizeInputEl.value = String(clamped);
+    const strVal = String(clamped);
+    if (sizeInputEl.value !== strVal) {
+      sizeInputEl.value = strVal;
+    }
     sizeInputEl.setAttribute("aria-valuetext", `${clamped}%`);
     sizeInputEl.style.setProperty("--attr-min", String(CARD_SIZE_MIN));
     sizeInputEl.style.setProperty("--attr-max", String(CARD_SIZE_MAX));
-    sizeInputEl.style.setProperty("--control-value", String(clamped));
+    sizeInputEl.style.setProperty("--control-value", strVal);
     sizeValEl.textContent = `${clamped}%`;
   };
 
@@ -721,6 +750,22 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     if (!shadow || !handleDot || !statusPill || !packHintEl || !packListEl || !twitchRowEl || !twitchCheckEl || !recentSectionEl || !recentListEl) {
       return;
     }
+
+    if (invalidated) {
+      handleDot.dataset.active = "false";
+      statusPill.dataset.state = "idle";
+      statusPill.textContent = "Reload";
+      if (staleBannerEl) staleBannerEl.hidden = false;
+      if (packSectionEl) packSectionEl.hidden = true;
+      if (displaySectionEl) displaySectionEl.hidden = true;
+      recentSectionEl.hidden = true;
+      if (footEl) footEl.hidden = true;
+      return;
+    }
+    if (staleBannerEl) staleBannerEl.hidden = true;
+    if (packSectionEl) packSectionEl.hidden = false;
+    if (displaySectionEl) displaySectionEl.hidden = false;
+    if (footEl) footEl.hidden = false;
 
     const isActive = state.activePackKey !== null;
     handleDot.dataset.active = isActive ? "true" : "false";
@@ -815,6 +860,20 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
       ev.stopPropagation();
     };
 
+    const stopEvents = [
+      "pointerdown",
+      "pointerup",
+      "pointermove",
+      "mousedown",
+      "mouseup",
+      "mousemove",
+      "mouseover",
+      "dblclick",
+      "keydown",
+      "keyup",
+      "keypress",
+    ] as const;
+
     // Collapsed right-edge pill handle
     handleBtn = makeEl(doc, "button", { className: "tcv-handle" });
     handleBtn.type = "button";
@@ -823,12 +882,17 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     handleBtn.appendChild(createBrandMarkSvg(doc));
     handleDot = makeEl(doc, "span", { className: "tcv-handle-dot" });
     handleBtn.appendChild(handleDot);
-    handleBtn.addEventListener("pointerdown", stopBubble);
-    handleBtn.addEventListener("mousedown", stopBubble);
-    handleBtn.addEventListener("mouseup", stopBubble);
-    handleBtn.addEventListener("keydown", stopBubble);
-    handleBtn.addEventListener("keyup", stopBubble);
-    handleBtn.addEventListener("keypress", stopBubble);
+    for (const evName of stopEvents) {
+      handleBtn.addEventListener(evName, (ev) => {
+        ev.stopPropagation();
+        if (evName === "pointermove") {
+          onContainerPointerMove();
+        }
+      });
+    }
+    handleBtn.addEventListener("pointerenter", () => {
+      onContainerPointerMove();
+    });
     handleBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       setOpen(true);
@@ -839,14 +903,10 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     const drawer = makeEl(doc, "aside", { className: "tcv-drawer" });
     drawer.setAttribute("aria-label", "TabletopCV player controls");
     drawer.addEventListener("click", stopBubble);
-    drawer.addEventListener("pointerdown", stopBubble);
-    drawer.addEventListener("mousedown", stopBubble);
-    drawer.addEventListener("mouseup", stopBubble);
-    drawer.addEventListener("dblclick", stopBubble);
     drawer.addEventListener("wheel", stopBubble, { passive: true });
-    drawer.addEventListener("keydown", stopBubble);
-    drawer.addEventListener("keyup", stopBubble);
-    drawer.addEventListener("keypress", stopBubble);
+    for (const evName of stopEvents) {
+      drawer.addEventListener(evName, stopBubble);
+    }
 
     // Header
     const head = makeEl(doc, "div", { className: "tcv-head" });
@@ -862,20 +922,34 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     drawer.appendChild(head);
 
     // Scrollable body
-    const body = makeEl(doc, "div", { className: "tcv-body" });
+    bodyEl = makeEl(doc, "div", { className: "tcv-body" });
+
+    // Shown only if Chrome reloads/updates the extension while this tab stayed open.
+    staleBannerEl = makeEl(doc, "div", { className: "tcv-stale-banner" });
+    staleBannerEl.hidden = true;
+    staleBannerEl.appendChild(
+      makeEl(doc, "span", { text: "TabletopCV was updated or reloaded. Refresh this tab to reconnect." }),
+    );
+    const refreshBtn = makeEl(doc, "button", { className: "tcv-btn", text: "Refresh tab" });
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", () => {
+      doc.defaultView?.location.reload();
+    });
+    staleBannerEl.appendChild(refreshBtn);
+    bodyEl.appendChild(staleBannerEl);
 
     // Section 1: Active Game Pack
-    const packSection = makeEl(doc, "section", { className: "tcv-section" });
-    packSection.appendChild(makeEl(doc, "div", { className: "tcv-section-label", text: "Active Game Pack" }));
+    packSectionEl = makeEl(doc, "section", { className: "tcv-section" });
+    packSectionEl.appendChild(makeEl(doc, "div", { className: "tcv-section-label", text: "Active Game Pack" }));
     packHintEl = makeEl(doc, "p", { className: "tcv-hint" });
-    packSection.appendChild(packHintEl);
+    packSectionEl.appendChild(packHintEl);
     packListEl = makeEl(doc, "div", { className: "tcv-pack-list" });
-    packSection.appendChild(packListEl);
-    body.appendChild(packSection);
+    packSectionEl.appendChild(packListEl);
+    bodyEl.appendChild(packSectionEl);
 
     // Section 2: Hover Display
-    const displaySection = makeEl(doc, "section", { className: "tcv-section" });
-    displaySection.appendChild(makeEl(doc, "div", { className: "tcv-section-label", text: "Hover Display" }));
+    displaySectionEl = makeEl(doc, "section", { className: "tcv-section" });
+    displaySectionEl.appendChild(makeEl(doc, "div", { className: "tcv-section-label", text: "Hover Display" }));
 
     const sizeRow = makeEl(doc, "div", { className: "tcv-control-row" });
     const sizeHead = makeEl(doc, "div", { className: "tcv-slider-head" });
@@ -894,13 +968,25 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     sizeInputEl.max = String(CARD_SIZE_MAX);
     sizeInputEl.step = String(CARD_SIZE_STEP);
     sizeInputEl.value = String(CARD_SIZE_DEFAULT);
+    sizeInputEl.addEventListener("pointerdown", () => {
+      sliderDragging = true;
+    });
+    sizeInputEl.addEventListener("blur", () => {
+      sliderDragging = false;
+    });
+    sizeInputEl.addEventListener("change", () => {
+      sliderDragging = false;
+      const next = clampCardSizePct(Number(sizeInputEl!.value));
+      syncSliderCss(next, true);
+      callbacks.onSetCardSizePct(next);
+    });
     sizeInputEl.addEventListener("input", () => {
       const next = clampCardSizePct(Number(sizeInputEl!.value));
-      syncSliderCss(next);
+      syncSliderCss(next, true);
       callbacks.onSetCardSizePct(next);
     });
     sizeRow.appendChild(sizeInputEl);
-    displaySection.appendChild(sizeRow);
+    displaySectionEl.appendChild(sizeRow);
 
     twitchRowEl = makeEl(doc, "div", { className: "tcv-control-row" });
     const twitchLabel = makeEl(doc, "label", { className: "tcv-toggle-label" });
@@ -913,9 +999,9 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     });
     twitchLabel.appendChild(twitchCheckEl);
     twitchRowEl.appendChild(twitchLabel);
-    displaySection.appendChild(twitchRowEl);
+    displaySectionEl.appendChild(twitchRowEl);
 
-    body.appendChild(displaySection);
+    bodyEl.appendChild(displaySectionEl);
 
     // Section 3: Recent hovered cards
     recentSectionEl = makeEl(doc, "section", { className: "tcv-section" });
@@ -924,20 +1010,20 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     recentListEl = doc.createElement("ul");
     recentListEl.className = "tcv-recent-list";
     recentSectionEl.appendChild(recentListEl);
-    body.appendChild(recentSectionEl);
+    bodyEl.appendChild(recentSectionEl);
 
-    drawer.appendChild(body);
+    drawer.appendChild(bodyEl);
 
     // Footer
-    const foot = makeEl(doc, "div", { className: "tcv-foot" });
+    footEl = makeEl(doc, "div", { className: "tcv-foot" });
     const manageBtn = makeEl(doc, "button", { className: "tcv-btn", text: "Manage / Add Packs" });
     manageBtn.type = "button";
     manageBtn.addEventListener("click", () => {
       callbacks.onOpenManager();
     });
-    foot.appendChild(manageBtn);
-    foot.appendChild(makeEl(doc, "span", { className: "tcv-kbd", text: "Alt+Shift+T" }));
-    drawer.appendChild(foot);
+    footEl.appendChild(manageBtn);
+    footEl.appendChild(makeEl(doc, "span", { className: "tcv-kbd", text: "Alt+Shift+T" }));
+    drawer.appendChild(footEl);
 
     shadow.appendChild(drawer);
     syncHostAttrs();
@@ -986,8 +1072,14 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
     setOpen(false);
   };
 
+  const onDocPointerEnd = (): void => {
+    sliderDragging = false;
+  };
+
   doc.addEventListener("keydown", onDocKeydown, true);
   doc.addEventListener("pointerdown", onDocPointerDown, true);
+  doc.addEventListener("pointerup", onDocPointerEnd, true);
+  doc.addEventListener("pointercancel", onDocPointerEnd, true);
 
   return {
     setContainer(next) {
@@ -1013,6 +1105,12 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
       renderState();
     },
 
+    setInvalidated() {
+      if (destroyed || invalidated) return;
+      invalidated = true;
+      renderState();
+    },
+
     isOpen: () => open,
     setOpen: (next) => setOpen(next),
     host: () => hostEl,
@@ -1025,6 +1123,8 @@ export function createPlayerDrawer(doc: Document, callbacks: PlayerDrawerCallbac
       shadow = null;
       doc.removeEventListener("keydown", onDocKeydown, true);
       doc.removeEventListener("pointerdown", onDocPointerDown, true);
+      doc.removeEventListener("pointerup", onDocPointerEnd, true);
+      doc.removeEventListener("pointercancel", onDocPointerEnd, true);
     },
   };
 }

@@ -57,4 +57,8 @@ declare namespace chrome {
     function update(tabId: number, updateProperties: { url?: string; active?: boolean }): Promise<Tab>;
     function sendMessage<T = unknown>(tabId: number, message: unknown): Promise<T>;
   }
+
+  namespace windows {
+    function update(windowId: number, updateInfo: { focused?: boolean }): Promise<unknown>;
+  }
 }
