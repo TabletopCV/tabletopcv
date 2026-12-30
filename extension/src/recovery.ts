@@ -48,3 +48,24 @@ export function planRecovery(failed: FailedRuntime, excluded: readonly Execution
   const exclude = ALL_EXECUTION_PROVIDERS.filter((ep) => excluded.includes(ep) || dropped.includes(ep));
   return { kind: "recreate", exclude, from, to };
 }
+
+/** Decide recovery action when the compute host reports a worker crash, GPU error, or watchdog timeout. */
+export function decideRuntimeRecovery(
+  backend: string | null,
+  reason: string,
+  excluded: readonly ExecutionProvider[],
+): RecoveryPlan | { readonly kind: "ignore" } {
+  const isGpuError = /webgpu|device.?lost|gpu.*lost|context.?lost|timed out/i.test(reason);
+  if (backend === "wasm" && !excluded.includes("webgpu")) {
+    // Allow default single worker restart for non-GPU WASM crashes instead of excluding WebGPU needlessly.
+    return { kind: "ignore" };
+  }
+  const inUse: ExecutionProvider[] =
+    backend === "webgpu" || (backend === null && isGpuError && !excluded.includes("webgpu"))
+      ? ["webgpu"]
+      : ["wasm"];
+  return planRecovery(
+    { executionProviders: ["webgpu", "wasm"], inUse, hasFallbackTier: true },
+    excluded,
+  );
+}

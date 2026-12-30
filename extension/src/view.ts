@@ -47,6 +47,7 @@ const packKey = new URLSearchParams(window.location.search).get("packKey") || BU
 
 const contextLoadGen = createLatestAsyncGuard();
 let artContext: PackArtContext | null = null;
+let loadedContextKey: string | null = null;
 let lastCardMsg: CardViewMessage | null = null;
 let renderToken = 0;
 let slowTimer: number | null = null;
@@ -186,6 +187,7 @@ async function loadPackArtContext(): Promise<void> {
     return;
   }
   let nextContext: PackArtContext | null = null;
+  let nextContextKey: string | null = null;
   try {
     const db = await openPackDb();
     try {
@@ -195,6 +197,10 @@ async function loadPackArtContext(): Promise<void> {
       if (active && active.record.enabled) {
         const artEnabled = active.record.artEnabled === true;
         const approvedArtOrigin = active.record.approvedArtOrigin ?? null;
+        nextContextKey = `${packKey}|${active.record.activeGen}|${artEnabled ? 1 : 0}|${approvedArtOrigin ?? ""}|1`;
+        if (nextContextKey === loadedContextKey && artContext !== null) {
+          return;
+        }
         let externalIdsByCardId: ReadonlyMap<string, Readonly<Record<string, string>>> = new Map();
         if (artEnabled && approvedArtOrigin && active.record.manifest.art.mode === "template") {
           try {
@@ -218,10 +224,12 @@ async function loadPackArtContext(): Promise<void> {
     }
   } catch {
     nextContext = null;
+    nextContextKey = null;
   }
 
   if (!contextLoadGen.isCurrent(gen)) return;
   artContext = nextContext;
+  loadedContextKey = nextContextKey;
 
   if (lastCardMsg !== null) {
     renderCard(lastCardMsg);

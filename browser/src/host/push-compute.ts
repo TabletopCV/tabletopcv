@@ -74,6 +74,8 @@ interface PendingRequest {
 }
 
 const DEFAULT_ANALYSIS_WIDTH = { min: 720, max: 1920 } as const;
+const CONSECUTIVE_FRAME_ERROR_LIMIT = 3;
+const FATAL_FRAME_ERROR_RE = /webgpu|device.?lost|gpu.*lost|context.?lost|out of memory/i;
 
 function clampAnalysisWidth(range?: { min: number; max: number }): { min: number; max: number } {
   if (!range || !Number.isFinite(range.min) || !Number.isFinite(range.max) || range.min <= 0 || range.max < range.min) {
@@ -244,6 +246,7 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
   let backend: ExecutionProvider | null = null;
   let analyzedFrames = 0;
   let lastFrameError: string | null = null;
+  let consecutiveFrameErrors = 0;
   let lastWorkerMs: number | null = null;
   let spatialStatus: Omit<SpatialStatus, "kind"> | null = null;
   let nextRequestId = 1;
@@ -367,7 +370,7 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
         lastError = null;
         workerReady = true;
         const analysisWidth = clampAnalysisWidth(reply.release?.analysisWidth);
-        postToClient({ kind: "ready", analysisWidth });
+        postToClient({ kind: "ready", analysisWidth, ...(backend !== null ? { backend } : {}) });
         return;
       }
       case "frame-result": {
@@ -376,6 +379,21 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
         pendingRequests.delete(reply.envelope.requestId);
         lastWorkerMs = Number.isFinite(reply.workerMs) ? reply.workerMs : null;
         lastFrameError = reply.error ?? null;
+        if (reply.error) {
+          if (reply.error !== "busy" && reply.error !== "no-cached-frame") {
+            if (FATAL_FRAME_ERROR_RE.test(reply.error)) {
+              failSession(reply.error);
+              return;
+            }
+            consecutiveFrameErrors += 1;
+            if (consecutiveFrameErrors >= CONSECUTIVE_FRAME_ERROR_LIMIT) {
+              failSession(`${CONSECUTIVE_FRAME_ERROR_LIMIT} consecutive frame errors: ${reply.error}`);
+              return;
+            }
+          }
+        } else {
+          consecutiveFrameErrors = 0;
+        }
         const analysis = reply.analysis;
         if (analysis) {
           analyzedFrames += 1;
@@ -455,6 +473,7 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
     stageWaiting = null;
     spatialWaiting = null;
     workerReady = false;
+    consecutiveFrameErrors = 0;
     let toSend = request;
     const geo = splitGeometric(toSend);
     if (geo) {

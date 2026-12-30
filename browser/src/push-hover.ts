@@ -67,6 +67,10 @@ export interface PushLimits {
   idleUnloadMs: number;
   /** Maximum off-pointer faces recognized per Phase-2 `"recognized-idle"` slice. */
   ambientStepFaces: number;
+  /** Watchdog timeout for an in-flight worker request after the first analysis completes. */
+  requestTimeoutMs: number;
+  /** Watchdog timeout for the opening worker request (allows shader compilation / warm-up). */
+  openingRequestTimeoutMs: number;
 }
 
 export const DEFAULT_PUSH_LIMITS: Readonly<PushLimits> = Object.freeze({
@@ -78,6 +82,8 @@ export const DEFAULT_PUSH_LIMITS: Readonly<PushLimits> = Object.freeze({
   shownHoldMisses: 2,
   idleUnloadMs: 600_000,
   ambientStepFaces: 4,
+  requestTimeoutMs: 10_000,
+  openingRequestTimeoutMs: 20_000,
 });
 
 /** Messages sent to the worker over a private MessagePort (invisible to the host page). */
@@ -88,7 +94,7 @@ export type PushWorkerReq =
 
 /** Replies from the worker over the private MessagePort. */
 export type PushWorkerRes =
-  | { kind: "ready"; analysisWidth?: { min: number; max: number } }
+  | { kind: "ready"; analysisWidth?: { min: number; max: number }; backend?: string }
   | {
       kind: "answer";
       seq: number;
@@ -151,12 +157,17 @@ export interface PushControllerDeps {
   spawnWorker: (bundledFallback: boolean, onMessage: (res: PushWorkerRes) => void) => PrivatePort;
   /** Called whenever the shown tooltip card changes (Phase-1 priority). */
   onShown: (card: PushHoverCard | null) => void;
-  /** Called when the worker reports `ready`, with the release's analysis width if supplied. */
-  onReady?: (analysisWidth?: { min: number; max: number }) => void;
+  /** Called when the worker reports `ready`, with the release's analysis width and backend if supplied. */
+  onReady?: (analysisWidth?: { min: number; max: number }, backend?: string) => void;
   /** Called after `checkIdle()` unloads an idle worker so a host can tear down its frames. */
   onIdle?: () => void;
+  /** Called when the worker crashes or an in-flight request times out. Returning `true` indicates
+   *  the host took over recovery (skipping the controller's default bundled restart). */
+  onCrash?: (reason: string, backend: string | null) => boolean | void;
   /** Called when the worker enters the terminal `"failed"` state after exhausting restarts. */
   onError?: (reason: string) => void;
+  /** Optional timers override for watchdog timeouts in tests. */
+  timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
   /** Called with detector face boxes when `ambientMode` is `"boxes"` or `"recognized-idle"`. */
   onAmbientBoxes?: (boxes: readonly PushBox[]) => void;
   /** Called with incrementally recognized off-pointer cards when `ambientMode === "recognized-idle"`. */
@@ -278,17 +289,26 @@ export function attachVideoFrameCounter(
   };
 }
 
+const defaultPushTimers = {
+  set: (fn: () => void, ms: number): unknown => setTimeout(fn, ms),
+  clear: (handle: unknown): void => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 /**
  * Single push-driven hover controller: owns pointer authority, cadence, hold, Phase-2 ambient
- * idle scheduling, idle unload, and 1-restart crash fallback in one unified state machine.
+ * idle scheduling, idle unload, in-flight request watchdog, and 1-restart crash fallback.
  */
 export class PushHoverController {
   private readonly limits: PushLimits;
+  private readonly timers: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
   private holdMode: PushHoldMode;
   private readonly ambientMode: AmbientMode;
   private port: PrivatePort | null = null;
   private workerState: "idle" | "loading" | "ready" | "failed" = "idle";
   private restarts = 0;
+  private hasAnalyzed = false;
+  private activeBackend: string | null = null;
+  private requestTimer: unknown = null;
   private seq = 0;
   private ambientSeq = 0;
   private grabSeq = 0;
@@ -314,6 +334,7 @@ export class PushHoverController {
 
   constructor(private readonly deps: PushControllerDeps) {
     this.limits = { ...DEFAULT_PUSH_LIMITS, ...deps.limits };
+    this.timers = deps.timers ?? defaultPushTimers;
     this.holdMode = deps.hold ?? "shown";
     this.ambientMode = deps.ambientMode ?? "off";
   }
@@ -422,6 +443,7 @@ export class PushHoverController {
     this.ambientInFlight = true;
     this.ambientSeq = ++this.seq;
     this.lastActivityAt = this.deps.now();
+    this.armRequestWatchdog();
     this.port.post({
       kind: "ambient-step",
       seq: this.ambientSeq,
@@ -435,11 +457,13 @@ export class PushHoverController {
   checkIdle(): void {
     if (this.workerState !== "ready" || this.inFlight || this.grabbing || this.ambientInFlight || this.shown !== null) return;
     if (this.deps.now() - this.lastActivityAt >= this.limits.idleUnloadMs) {
+      this.clearRequestWatchdog();
       this.grabSeq += 1;
       this.cancelScheduledAmbient();
       this.port?.close();
       this.port = null;
       this.workerState = "idle";
+      this.hasAnalyzed = false;
       this.workerCachedFrameId = null;
       this.lastAnsweredFrameId = null;
       this.lastAnsweredPoint = null;
@@ -450,12 +474,14 @@ export class PushHoverController {
 
   /** Cleanly shut down the controller and release its worker port. */
   stop(): void {
+    this.clearRequestWatchdog();
     this.grabSeq += 1;
     this.grabbing = false;
     this.cancelScheduledAmbient();
     this.port?.close();
     this.port = null;
     this.workerState = "idle";
+    this.hasAnalyzed = false;
     this.inFlight = false;
     this.ambientInFlight = false;
     this.pointerNeedsPush = false;
@@ -470,6 +496,53 @@ export class PushHoverController {
     this.clearAmbient();
   }
 
+  private clearRequestWatchdog(): void {
+    if (this.requestTimer !== null) {
+      this.timers.clear(this.requestTimer);
+      this.requestTimer = null;
+    }
+  }
+
+  private armRequestWatchdog(): void {
+    this.clearRequestWatchdog();
+    const timeoutMs = this.hasAnalyzed ? this.limits.requestTimeoutMs : this.limits.openingRequestTimeoutMs;
+    if (!(timeoutMs > 0 && Number.isFinite(timeoutMs))) return;
+    this.requestTimer = this.timers.set(() => {
+      this.requestTimer = null;
+      if (this.workerState !== "ready" || (!this.inFlight && !this.ambientInFlight)) return;
+      this.handleCrash(`request timed out after ${timeoutMs} ms`);
+    }, timeoutMs);
+  }
+
+  private handleCrash(reason: string): void {
+    const backend = this.activeBackend;
+    this.clearRequestWatchdog();
+    this.grabSeq += 1;
+    this.grabbing = false;
+    this.cancelScheduledAmbient();
+    this.port?.close();
+    this.port = null;
+    this.inFlight = false;
+    this.inFlightPoint = null;
+    this.ambientInFlight = false;
+    this.pointerNeedsPush = false;
+    this.pendingAmbient = 0;
+    this.hold = null;
+    this.publish(null);
+    this.clearAmbient();
+    if (this.deps.onCrash?.(reason, backend) === true) {
+      this.workerState = "idle";
+      return;
+    }
+    if (this.workerState === "ready" && this.restarts < 1) {
+      this.restarts += 1;
+      this.startWorker(true);
+    } else {
+      this.workerState = "failed";
+      this.deps.onError?.(reason);
+    }
+  }
+
   private ensureWorker(): void {
     if (this.workerState === "idle") {
       this.startWorker(false);
@@ -477,10 +550,13 @@ export class PushHoverController {
   }
 
   private startWorker(bundledFallback: boolean): void {
+    this.clearRequestWatchdog();
     this.grabSeq += 1;
     this.grabbing = false;
     this.cancelScheduledAmbient();
     this.workerState = "loading";
+    this.hasAnalyzed = false;
+    this.activeBackend = null;
     this.inFlight = false;
     this.ambientInFlight = false;
     this.pointerNeedsPush = false;
@@ -531,6 +607,7 @@ export class PushHoverController {
       const point = { x: this.pointer.x, y: this.pointer.y };
       this.inFlightPoint = point;
       this.inFlightStaleCache = frameChanged;
+      this.armRequestWatchdog();
       this.port.post({
         kind: "hover-cached",
         seq: ++this.seq,
@@ -574,6 +651,7 @@ export class PushHoverController {
           const point = { x: this.pointer.x, y: this.pointer.y };
           this.inFlightPoint = point;
           this.inFlightStaleCache = false;
+          this.armRequestWatchdog();
           targetPort.post({
             kind: "identify",
             seq: ++this.seq,
@@ -600,6 +678,7 @@ export class PushHoverController {
     const point = { x: this.pointer.x, y: this.pointer.y };
     this.inFlightPoint = point;
     this.inFlightStaleCache = false;
+    this.armRequestWatchdog();
     this.port.post({
       kind: "identify",
       seq: ++this.seq,
@@ -614,36 +693,20 @@ export class PushHoverController {
     const t = this.deps.now();
     if (res.kind === "ready") {
       this.workerState = "ready";
+      this.activeBackend = res.backend ?? null;
       this.lastActivityAt = t;
-      this.deps.onReady?.(res.analysisWidth);
+      this.deps.onReady?.(res.analysisWidth, res.backend);
       this.maybePush(t, true);
       return;
     }
     if (res.kind === "crashed") {
-      this.grabSeq += 1;
-      this.grabbing = false;
-      this.cancelScheduledAmbient();
-      this.port?.close();
-      this.port = null;
-      this.inFlight = false;
-      this.inFlightPoint = null;
-      this.ambientInFlight = false;
-      this.pointerNeedsPush = false;
-      this.pendingAmbient = 0;
-      this.hold = null;
-      this.publish(null);
-      this.clearAmbient();
-      if (this.workerState === "ready" && this.restarts < 1) {
-        this.restarts += 1;
-        this.startWorker(true);
-      } else {
-        this.workerState = "failed";
-        this.deps.onError?.(res.reason);
-      }
+      this.handleCrash(res.reason);
       return;
     }
     if (res.kind === "ambient-answer") {
+      this.clearRequestWatchdog();
       this.ambientInFlight = false;
+      this.hasAnalyzed = true;
       if (res.seq === this.ambientSeq && res.frameId === this.workerCachedFrameId) {
         this.pendingAmbient = Math.max(0, res.pendingAmbient);
         if (this.ambientMode === "recognized-idle") {
@@ -660,7 +723,9 @@ export class PushHoverController {
       return;
     }
     if (res.seq !== this.seq) return; // stale response after discontinuity/restart
+    this.clearRequestWatchdog();
     this.inFlight = false;
+    this.hasAnalyzed = true;
     const answeredPoint = this.inFlightPoint;
     const staleCache = this.inFlightStaleCache;
     this.inFlightPoint = null;

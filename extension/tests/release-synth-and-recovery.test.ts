@@ -8,8 +8,8 @@ import { type PackBankEntry, type PackManifestV1 } from "@tabletopcv/pack";
 import { loadReleaseData, parseRelease } from "@tabletopcv/release";
 import { describe, expect, it } from "vitest";
 
-import { handleExternalSiteMessage } from "../src/background.js";
-import { excludeQuery, parseExcludedProviders, planRecovery } from "../src/recovery.js";
+import { focusOrOpenExtensionPage, handleExternalSiteMessage } from "../src/background.js";
+import { decideRuntimeRecovery, excludeQuery, parseExcludedProviders, planRecovery } from "../src/recovery.js";
 import { type BundledModelsMeta, synthesizePackRelease } from "../src/release-synth.js";
 
 function sha256(bytes: Uint8Array): string {
@@ -186,6 +186,57 @@ describe("recovery: WebGPU loss fallback to WASM Nano", () => {
 
     const r2 = planRecovery({ executionProviders: ["webgpu", "wasm"], inUse: ["wasm"], hasFallbackTier: true }, ["webgpu"]);
     expect(r2.kind).toBe("give-up");
+
+    expect(decideRuntimeRecovery("webgpu", "request timed out", [])).toEqual({
+      kind: "recreate",
+      exclude: ["webgpu"],
+      from: ["webgpu"],
+      to: ["wasm"],
+    });
+    expect(decideRuntimeRecovery("wasm", "worker error", [])).toEqual({ kind: "ignore" });
+    expect(decideRuntimeRecovery(null, "WebGPU device lost", [])).toEqual({
+      kind: "recreate",
+      exclude: ["webgpu"],
+      from: ["webgpu"],
+      to: ["wasm"],
+    });
+    expect(decideRuntimeRecovery("wasm", "worker error", ["webgpu"]).kind).toBe("give-up");
+  });
+});
+
+describe("background: focusOrOpenExtensionPage preserves active manager downloads", () => {
+  it("delivers install URLs via in-page message instead of force-reloading an open manager tab", async () => {
+    const updated: Array<{ tabId: number; props: { url?: string; active?: boolean } }> = [];
+    const sent: Array<{ tabId: number; msg: Record<string, unknown> }> = [];
+    await focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fp.json", {
+      getUrl: (p) => `chrome-extension://abc/${p}`,
+      queryTabs: async () => [{ id: 7, windowId: 2 }],
+      updateTab: async (tabId, props) => {
+        updated.push({ tabId, props });
+      },
+      createTab: async () => ({ windowId: 2 }),
+      sendTabMessage: async (tabId, msg) => {
+        sent.push({ tabId, msg });
+        return { ok: true };
+      },
+    });
+    expect(sent).toEqual([{ tabId: 7, msg: { type: "open-install-url", url: "https://cdn.example.com/p.json" } }]);
+    expect(updated).toEqual([{ tabId: 7, props: { active: true } }]);
+
+    // Falls back to URL reload only if the existing tab cannot receive the message.
+    const fallbackUpdated: Array<{ tabId: number; props: { url?: string; active?: boolean } }> = [];
+    await focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fp.json", {
+      getUrl: (p) => `chrome-extension://abc/${p}`,
+      queryTabs: async () => [{ id: 7, windowId: 2 }],
+      updateTab: async (tabId, props) => {
+        fallbackUpdated.push({ tabId, props });
+      },
+      createTab: async () => ({ windowId: 2 }),
+      sendTabMessage: async () => {
+        throw new Error("no receiver");
+      },
+    });
+    expect(fallbackUpdated.at(-1)?.props.url).toBe("chrome-extension://abc/manager.html?install=https%3A%2F%2Fcdn.example.com%2Fp.json");
   });
 });
 
@@ -236,5 +287,41 @@ describe("background: H10 externally_connectable origin enforcement", () => {
     );
     expect(ok).toEqual({ ok: true, openedManager: true });
     expect(opened).toEqual(["https://cdn.example.com/packs/demo/tabletopcv-pack.json"]);
+  });
+});
+
+describe("parse-client: cleans up worker on synchronous postMessage throw", () => {
+  it("terminates worker and resolves cleanly with error when postMessage throws synchronously", async () => {
+    const { parsePackInIsolatedWorker } = await import("../src/parse-client.js");
+    let terminated = false;
+    const res = await parsePackInIsolatedWorker(
+      {
+        expectedMode: "local",
+        manifestBytes: new Uint8Array([123, 125]),
+        catalogBytes: new Uint8Array([123, 125]),
+        bankBytes: new Uint8Array([1, 2, 3]),
+        spatialBytes: null,
+      },
+      {
+        timeoutMs: 5_000,
+        workerFactory: {
+          create: () => ({
+            onmessage: null,
+            onerror: null,
+            postMessage() {
+              throw new Error("DataCloneError: allocation failed");
+            },
+            terminate() {
+              terminated = true;
+            },
+          }),
+        },
+      },
+    );
+    expect(terminated).toBe(true);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.issues[0]?.message).toContain("allocation failed");
+    }
   });
 });

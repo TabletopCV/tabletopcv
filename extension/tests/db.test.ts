@@ -6,11 +6,11 @@
 import type { PackBankEntry, PackManifestV1 } from "@tabletopcv/pack";
 import { describe, expect, it } from "vitest";
 
-import { type InstalledPackRecord, openPackDb } from "../src/db.js";
+import { type InstalledPackRecord, openPackDb, PACK_DB_LOCK_NAME, withPackDbLock } from "../src/db.js";
 import { remotePackKey } from "../src/pack-verify.js";
 
 /** Minimal in-memory IDBFactory implementing transactional rollback & compound keyPaths. */
-function createMemoryIdbFactory(): IDBFactory {
+function createMemoryIdbFactory(): IDBFactory & { readonly blobGetAllCalls: number } {
   const databases = new Map<string, Map<string, { keyPath: string | string[]; rows: Map<string, unknown> }>>();
 
   const keyOf = (keyPath: string | string[], value: unknown): string => {
@@ -20,21 +20,39 @@ function createMemoryIdbFactory(): IDBFactory {
   };
   const keyArg = (k: unknown): string => JSON.stringify(k);
 
-  const makeReq = <T>(run: () => T): IDBRequest<T> => {
-    const req: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
-    queueMicrotask(() => {
-      try {
-        req.result = run();
-        (req.onsuccess as (() => void) | null)?.();
-      } catch (err) {
-        req.error = err;
-        (req.onerror as (() => void) | null)?.();
+  let blobGetAllCalls = 0;
+  const parseKey = (serialized: string): unknown => JSON.parse(serialized);
+  const cmp = (a: unknown, b: unknown): number => {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i += 1) {
+        const d = cmp(a[i], b[i]);
+        if (d !== 0) return d;
       }
-    });
-    return req as unknown as IDBRequest<T>;
+      return a.length - b.length;
+    }
+    if (typeof a === "number" && typeof b === "number") return a - b;
+    if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
+    return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+  };
+  const inRange = (k: unknown, range: unknown): boolean => {
+    if (range === undefined || range === null) return true;
+    const r = range as { lower?: unknown; upper?: unknown; lowerOpen?: boolean; upperOpen?: boolean };
+    if ("lower" in r && r.lower !== undefined) {
+      const d = cmp(k, r.lower);
+      if (d < 0 || (d === 0 && r.lowerOpen)) return false;
+    }
+    if ("upper" in r && r.upper !== undefined) {
+      const d = cmp(k, r.upper);
+      if (d > 0 || (d === 0 && r.upperOpen)) return false;
+    }
+    return true;
   };
 
   return {
+    get blobGetAllCalls() {
+      return blobGetAllCalls;
+    },
     open(name: string): IDBOpenDBRequest {
       let stores = databases.get(name);
       const needsUpgrade = !stores;
@@ -43,7 +61,9 @@ function createMemoryIdbFactory(): IDBFactory {
         databases.set(name, stores);
       }
       const dbStores = stores;
+      let rwTail: Promise<void> = Promise.resolve();
       const dbObj = {
+        onversionchange: null as (() => void) | null,
         objectStoreNames: {
           contains: (n: string) => dbStores.has(n),
         },
@@ -51,14 +71,65 @@ function createMemoryIdbFactory(): IDBFactory {
           dbStores.set(n, { keyPath: opts?.keyPath ?? "id", rows: new Map() });
           return {} as IDBObjectStore;
         },
-        transaction(names: string[], _mode?: IDBTransactionMode): IDBTransaction {
-          // Snapshot involved stores so tx.abort() rolls back every write cleanly!
-          const snapshots = new Map<string, Map<string, unknown>>();
-          for (const n of names) {
-            const st = dbStores.get(n);
-            if (st) snapshots.set(n, new Map(st.rows));
+        transaction(names: string[], mode: IDBTransactionMode = "readonly"): IDBTransaction {
+          // Real IndexedDB serializes overlapping readwrite transactions strictly.
+          let releaseLock!: () => void;
+          const gate = mode === "readwrite" ? rwTail : Promise.resolve();
+          if (mode === "readwrite") {
+            rwTail = new Promise<void>((resolve) => {
+              releaseLock = resolve;
+            });
           }
+          const snapshots = new Map<string, Map<string, unknown>>();
+          let snapshotsTaken = false;
+          const ensureSnapshots = () => {
+            if (snapshotsTaken) return;
+            snapshotsTaken = true;
+            for (const n of names) {
+              const st = dbStores.get(n);
+              if (st) snapshots.set(n, new Map(st.rows));
+            }
+          };
           let aborted = false;
+          let released = false;
+          let completed = false;
+          let pending = 0;
+          let finishTimer: ReturnType<typeof setTimeout> | null = null;
+          const unlock = () => {
+            if (mode === "readwrite" && !released) {
+              released = true;
+              releaseLock();
+            }
+          };
+          const scheduleComplete = () => {
+            if (aborted || completed) return;
+            if (finishTimer !== null) clearTimeout(finishTimer);
+            finishTimer = setTimeout(() => {
+              if (aborted || completed || pending > 0) return;
+              completed = true;
+              (tx.oncomplete as (() => void) | null)?.();
+              unlock();
+            }, 0);
+          };
+          const gatedReq = <T>(run: () => T): IDBRequest<T> => {
+            pending += 1;
+            const req: Record<string, unknown> = { result: undefined, error: null, onsuccess: null, onerror: null };
+            void gate.then(() => {
+              ensureSnapshots();
+              queueMicrotask(() => {
+                pending -= 1;
+                try {
+                  req.result = run();
+                  (req.onsuccess as (() => void) | null)?.();
+                } catch (err) {
+                  req.error = err;
+                  (req.onerror as (() => void) | null)?.();
+                }
+                scheduleComplete();
+              });
+            });
+            return req as unknown as IDBRequest<T>;
+          };
           const tx: Record<string, unknown> = {
             error: null,
             oncomplete: null,
@@ -67,49 +138,72 @@ function createMemoryIdbFactory(): IDBFactory {
             abort() {
               if (aborted) return;
               aborted = true;
-              for (const [n, snap] of snapshots) {
-                const st = dbStores.get(n);
-                if (st) st.rows = snap;
+              if (finishTimer !== null) clearTimeout(finishTimer);
+              if (snapshotsTaken) {
+                for (const [n, snap] of snapshots) {
+                  const st = dbStores.get(n);
+                  if (st) st.rows = snap;
+                }
               }
               tx.error = new Error("Transaction aborted");
-              queueMicrotask(() => (tx.onabort as (() => void) | null)?.());
+              queueMicrotask(() => {
+                (tx.onabort as (() => void) | null)?.();
+                unlock();
+              });
             },
             objectStore(n: string) {
               const st = dbStores.get(n);
               if (!st) throw new Error(`missing store ${n}`);
               return {
-                get: (k: unknown) => makeReq(() => st.rows.get(keyArg(k))),
-                getAll: () => makeReq(() => [...st.rows.values()]),
+                get: (k: unknown) => gatedReq(() => st.rows.get(keyArg(k))),
+                getAll: () =>
+                  gatedReq(() => {
+                    if (n === "blobs") blobGetAllCalls += 1;
+                    return [...st.rows.values()];
+                  }),
+                getAllKeys: (query?: unknown) =>
+                  gatedReq(() => {
+                    const out: unknown[] = [];
+                    for (const serialized of st.rows.keys()) {
+                      const k = parseKey(serialized);
+                      if (inRange(k, query)) out.push(k);
+                    }
+                    return out;
+                  }),
                 put: (v: unknown) =>
-                  makeReq(() => {
+                  gatedReq(() => {
                     if (!aborted) st.rows.set(keyOf(st.keyPath, v), v);
                     return undefined;
                   }),
                 delete: (k: unknown) =>
-                  makeReq(() => {
+                  gatedReq(() => {
                     if (!aborted) st.rows.delete(keyArg(k));
                     return undefined;
                   }),
               };
             },
           };
-          // Resolve oncomplete after pending microtasks drain.
-          setTimeout(() => {
-            if (!aborted) (tx.oncomplete as (() => void) | null)?.();
-          }, 0);
+          void gate.then(() => scheduleComplete());
           return tx as unknown as IDBTransaction;
         },
         close() {},
       };
 
-      const openReq: Record<string, unknown> = { result: dbObj, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      const openReq: Record<string, unknown> = {
+        result: dbObj,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
       queueMicrotask(() => {
         if (needsUpgrade) (openReq.onupgradeneeded as (() => void) | null)?.();
         (openReq.onsuccess as (() => void) | null)?.();
       });
       return openReq as unknown as IDBOpenDBRequest;
     },
-  } as unknown as IDBFactory;
+  } as unknown as IDBFactory & { readonly blobGetAllCalls: number };
 }
 
 const dummyBank: PackBankEntry = {
@@ -227,6 +321,136 @@ describe("PackDatabase (IndexedDB atomic staging-then-swap)", () => {
     expect(await db.removePack(key)).toBe(true);
     expect(await db.getActivePackFiles(key)).toBeNull();
     expect(await db.listPacks()).toHaveLength(0);
+  });
+
+  it("uses key-only queries on blobs store instead of getAll()", async () => {
+    const factory = createMemoryIdbFactory();
+    const db = await openPackDb(factory);
+    const key = await remotePackKey("https://cdn.example.com/key-only/tabletopcv-pack.json");
+    await db.stagePackFiles(key, 1, makeStagedFiles("v1"));
+    await db.commitPack(makeRecord({ packKey: key, activeGen: 1 }));
+    await db.stagePackFiles(key, 2, makeStagedFiles("v2"));
+    await db.commitPack(makeRecord({ packKey: key, activeGen: 2 }));
+    await db.sweepOrphanBlobs();
+    await db.removePack(key);
+    expect(factory.blobGetAllCalls).toBe(0);
+  });
+
+  it("commitValidatedPackFiles stages, swaps, and prunes in one transaction without colliding with concurrent commits or sweeps", async () => {
+    const factory = createMemoryIdbFactory();
+    const db = await openPackDb(factory);
+    const key = await remotePackKey("https://cdn.example.com/atomic/tabletopcv-pack.json");
+
+    const baseManifest: PackManifestV1 = makeRecord({ packKey: key }).manifest;
+    const [r1, r2, swept] = await Promise.all([
+      db.commitValidatedPackFiles({
+        packKey: key,
+        source: "remote",
+        canonicalUrl: "https://cdn.example.com/atomic/tabletopcv-pack.json",
+        homepage: null,
+        manifest: { ...baseManifest, version: "1.0.0" },
+        bank: dummyBank,
+        cardCount: 2,
+        consentedOrigins: ["https://cdn.example.com"],
+        consentedMatchers: ["Game A"],
+        artEnabled: false,
+        approvedArtOrigin: null,
+        hasSpatial: false,
+        files: makeStagedFiles("v1"),
+      }),
+      db.commitValidatedPackFiles({
+        packKey: key,
+        source: "remote",
+        canonicalUrl: "https://cdn.example.com/atomic/tabletopcv-pack.json",
+        homepage: null,
+        manifest: { ...baseManifest, version: "2.0.0" },
+        bank: dummyBank,
+        cardCount: 2,
+        consentedOrigins: ["https://cdn.example.com"],
+        consentedMatchers: ["Game A"],
+        artEnabled: false,
+        approvedArtOrigin: null,
+        hasSpatial: false,
+        files: makeStagedFiles("v2"),
+      }),
+      db.sweepOrphanBlobs(),
+    ]);
+
+    expect(r1.activeGen).not.toBe(r2.activeGen);
+    expect(swept).toBe(0);
+    const active = await db.getActivePackFiles(key);
+    expect(active).not.toBeNull();
+    expect(active?.record.activeGen).toBe(Math.max(r1.activeGen, r2.activeGen));
+    expect(await active?.bankBlob.text()).toBe(r2.activeGen > r1.activeGen ? "b:v2" : "b:v1");
+    expect(await db.sweepOrphanBlobs()).toBe(0);
+    expect(factory.blobGetAllCalls).toBe(0);
+  });
+
+  it("withPackDbLock uses Web Locks API when present and falls back cleanly without it", async () => {
+    const order: string[] = [];
+    let chain = Promise.resolve();
+    const fakeLocks = {
+      request: async <T>(name: string, cb: () => Promise<T>): Promise<T> => {
+        expect(name).toBe(PACK_DB_LOCK_NAME);
+        const run = chain.then(cb, cb);
+        chain = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return run;
+      },
+    } as unknown as Pick<LockManager, "request">;
+
+    await Promise.all([
+      withPackDbLock(async () => {
+        order.push("a-start");
+        await Promise.resolve();
+        order.push("a-end");
+      }, fakeLocks),
+      withPackDbLock(async () => {
+        order.push("b-start");
+        order.push("b-end");
+      }, fakeLocks),
+    ]);
+    expect(order).toEqual(["a-start", "a-end", "b-start", "b-end"]);
+
+    expect(await withPackDbLock(async () => 42, undefined)).toBe(42);
+  });
+
+  it("openPackDb closes connection on versionchange and rejects on blocked upgrade", async () => {
+    let closed = false;
+    let capturedDb: { onversionchange: (() => void) | null; close: () => void } | null = null;
+    const versionChangeFactory = {
+      open() {
+        const dbObj = {
+          onversionchange: null as (() => void) | null,
+          objectStoreNames: { contains: () => true },
+          createObjectStore: () => ({}),
+          close() {
+            closed = true;
+          },
+        };
+        capturedDb = dbObj;
+        const req: Record<string, unknown> = { result: dbObj, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+        queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+        return req as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    await openPackDb(versionChangeFactory);
+    expect(capturedDb).not.toBeNull();
+    capturedDb!.onversionchange?.();
+    expect(closed).toBe(true);
+
+    const blockedFactory = {
+      open() {
+        const req: Record<string, unknown> = { onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+        queueMicrotask(() => (req.onblocked as (() => void) | null)?.());
+        return req as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    await expect(openPackDb(blockedFactory)).rejects.toThrow(/blocked/i);
   });
 
   it("persists opt-in card art preference and clears approvedArtOrigin when disabled", async () => {

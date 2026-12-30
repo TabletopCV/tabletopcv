@@ -94,6 +94,7 @@ export interface TabWatchStatus {
 /** Internal messages handled by background service worker or content script. */
 export type InternalMessage =
   | { readonly type: "open-manager"; readonly installUrl?: string }
+  | { readonly type: "open-install-url"; readonly url: string }
   | { readonly type: "open-toy-table" }
   | { readonly type: "packs-changed"; readonly removedPackKey?: string }
   | { readonly type: "get-tab-status" }

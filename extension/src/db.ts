@@ -14,9 +14,28 @@ import type { PackBankEntry, PackManifestV1 } from "@tabletopcv/pack";
 
 export const PACK_DB_NAME = "tabletopcv-packs-v1";
 export const PACK_DB_VERSION = 1;
+export const PACK_DB_LOCK_NAME = "tabletopcv-pack-db";
 const PACKS_STORE = "packs";
 const BLOBS_STORE = "blobs";
 const META_STORE = "meta";
+
+/** Run an async pack DB mutation under a cross-tab Web Lock when supported. */
+export async function withPackDbLock<T>(
+  fn: () => Promise<T>,
+  locksApi: Pick<LockManager, "request"> | undefined = typeof navigator !== "undefined" ? navigator.locks : undefined,
+): Promise<T> {
+  if (typeof locksApi?.request === "function") {
+    return locksApi.request(PACK_DB_LOCK_NAME, () => fn());
+  }
+  return fn();
+}
+
+function packKeyRange(packKey: string): IDBKeyRange | undefined {
+  if (typeof IDBKeyRange !== "undefined" && typeof IDBKeyRange.bound === "function") {
+    return IDBKeyRange.bound([packKey, -Infinity, ""], [packKey, Infinity, "\uffff"]);
+  }
+  return undefined;
+}
 
 export type PackFileName = "tabletopcv-pack.json" | "catalog.json" | "bank.bin" | "spatial.bin";
 
@@ -151,14 +170,95 @@ export class PackDatabase {
     packsStore.put(record);
     metaStore.put({ key: "lastCommitAt", value: record.updatedAt });
 
-    // Prune older generations for this packKey in the same transaction.
-    const allBlobs = await reqPromise(blobsStore.getAll() as IDBRequest<StagedBlobEntry[]>);
-    for (const entry of allBlobs) {
-      if (entry.packKey === record.packKey && entry.gen !== record.activeGen) {
-        blobsStore.delete([entry.packKey, entry.gen, entry.fileName]);
+    // Prune older generations for this packKey using key-only range lookup.
+    const keys = await reqPromise(blobsStore.getAllKeys(packKeyRange(record.packKey)));
+    for (const key of keys) {
+      if (Array.isArray(key) && key[0] === record.packKey && key[1] !== record.activeGen) {
+        blobsStore.delete(key);
       }
     }
     await txDone(tx);
+  }
+
+  /**
+   * Stage verified blobs, compute the next generation, swap `packs[packKey]`, and prune older
+   * generations for that packKey inside a single atomic readwrite transaction. Prevents orphan
+   * sweeps or concurrent tabs from deleting in-flight blobs or colliding on `nextGen`.
+   */
+  async commitValidatedPackFiles(opts: {
+    readonly packKey: string;
+    readonly source: "remote" | "local";
+    readonly canonicalUrl: string | null;
+    readonly version?: string;
+    readonly homepage: string | null;
+    readonly manifest: PackManifestV1;
+    readonly bank: PackBankEntry;
+    readonly cardCount: number;
+    readonly consentedOrigins: readonly string[];
+    readonly consentedMatchers: readonly string[];
+    readonly artEnabled: boolean;
+    readonly approvedArtOrigin: string | null;
+    readonly hasSpatial: boolean;
+    readonly files: readonly Omit<StagedBlobEntry, "packKey" | "gen">[];
+  }): Promise<InstalledPackRecord> {
+    const tx = this.db.transaction([PACKS_STORE, BLOBS_STORE, META_STORE], "readwrite");
+    const packsStore = tx.objectStore(PACKS_STORE);
+    const blobsStore = tx.objectStore(BLOBS_STORE);
+    const metaStore = tx.objectStore(META_STORE);
+
+    const existing = await reqPromise(packsStore.get(opts.packKey) as IDBRequest<InstalledPackRecord | undefined>);
+    const nextGen = (existing?.activeGen ?? 0) + 1;
+    for (const f of opts.files) {
+      const entry: StagedBlobEntry = {
+        packKey: opts.packKey,
+        gen: nextGen,
+        fileName: f.fileName,
+        bytes: f.bytes,
+        sha256: f.sha256,
+        blob: f.blob,
+      };
+      blobsStore.put(entry);
+    }
+
+    const now = Date.now();
+    const totalBytes = opts.files.reduce((sum, f) => sum + f.bytes, 0);
+    const record: InstalledPackRecord = {
+      packKey: opts.packKey,
+      source: opts.source,
+      canonicalUrl: opts.canonicalUrl,
+      packId: opts.manifest.packId,
+      displayName: opts.manifest.displayName,
+      shortName: opts.manifest.shortName,
+      version: opts.manifest.version,
+      homepage: opts.homepage,
+      license: opts.manifest.license,
+      cardCount: opts.cardCount,
+      twitchCategories: [...opts.consentedMatchers],
+      consentedOrigins: [...opts.consentedOrigins],
+      consentedMatchers: [...opts.consentedMatchers],
+      manifest: opts.manifest,
+      bank: opts.bank,
+      hasSpatial: opts.hasSpatial,
+      activeGen: nextGen,
+      totalBytes,
+      installedAt: existing?.installedAt ?? now,
+      updatedAt: now,
+      enabled: existing?.enabled ?? true,
+      artEnabled: opts.artEnabled,
+      approvedArtOrigin: opts.artEnabled ? opts.approvedArtOrigin : null,
+    };
+
+    packsStore.put(record);
+    metaStore.put({ key: "lastCommitAt", value: record.updatedAt });
+
+    const keys = await reqPromise(blobsStore.getAllKeys(packKeyRange(opts.packKey)));
+    for (const key of keys) {
+      if (Array.isArray(key) && key[0] === opts.packKey && key[1] !== nextGen) {
+        blobsStore.delete(key);
+      }
+    }
+    await txDone(tx);
+    return record;
   }
 
   /** Delete any staged blobs that do not match an installed pack's `activeGen`. */
@@ -169,11 +269,11 @@ export class PackDatabase {
     for (const p of packs) activeGenByKey.set(p.packKey, p.activeGen);
 
     const blobsStore = tx.objectStore(BLOBS_STORE);
-    const blobs = await reqPromise(blobsStore.getAll() as IDBRequest<StagedBlobEntry[]>);
+    const keys = await reqPromise(blobsStore.getAllKeys());
     let deleted = 0;
-    for (const b of blobs) {
-      if (activeGenByKey.get(b.packKey) !== b.gen) {
-        blobsStore.delete([b.packKey, b.gen, b.fileName]);
+    for (const key of keys) {
+      if (Array.isArray(key) && typeof key[0] === "string" && typeof key[1] === "number" && activeGenByKey.get(key[0]) !== key[1]) {
+        blobsStore.delete(key);
         deleted += 1;
       }
     }
@@ -253,10 +353,10 @@ export class PackDatabase {
     const blobsStore = tx.objectStore(BLOBS_STORE);
     const existing = await reqPromise(packsStore.get(packKey) as IDBRequest<InstalledPackRecord | undefined>);
     packsStore.delete(packKey);
-    const allBlobs = await reqPromise(blobsStore.getAll() as IDBRequest<StagedBlobEntry[]>);
-    for (const b of allBlobs) {
-      if (b.packKey === packKey) {
-        blobsStore.delete([b.packKey, b.gen, b.fileName]);
+    const keys = await reqPromise(blobsStore.getAllKeys(packKeyRange(packKey)));
+    for (const key of keys) {
+      if (Array.isArray(key) && key[0] === packKey) {
+        blobsStore.delete(key);
       }
     }
     await txDone(tx);
@@ -299,7 +399,14 @@ export function openPackDb(idbFactory: IDBFactory = indexedDB): Promise<PackData
         db.createObjectStore(META_STORE, { keyPath: "key" });
       }
     };
-    req.onsuccess = () => resolve(new PackDatabase(req.result));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+      };
+      resolve(new PackDatabase(db));
+    };
+    req.onblocked = () => reject(new Error("IndexedDB pack store upgrade is blocked by another open tab"));
     req.onerror = () => reject(req.error ?? new Error("failed to open IndexedDB pack store"));
   });
 }

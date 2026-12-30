@@ -966,4 +966,269 @@ describe("Push Host v2 end-to-end (content <-> MessageChannel <-> compute <-> wo
     expect(compute.release.id).toBe("rel-bundled");
     h.content.stop();
   });
+
+  it("emits crashed on repeated analysis-failed replies and immediately on fatal WebGPU device loss", async () => {
+    const h = createE2EHarness();
+    await h.flushMicrotasks();
+    h.win.fire("pointermove", { isTrusted: true, clientX: 200, clientY: 250, pointerType: "mouse" });
+    await h.flushMicrotasks();
+    h.workerReady(h.workers[0]!);
+    await h.flushMicrotasks();
+
+    // Three consecutive non-fatal analysis-failed replies trigger crash recovery (restarts worker once).
+    for (let i = 0; i < 3; i++) {
+      const fReq = h.workers[0]!.posted.at(-1) as Extract<WorkerRequest, { kind: "frame" }>;
+      expect(fReq.kind).toBe("frame");
+      h.workers[0]!.reply({
+        kind: "frame-result",
+        envelope: fReq.envelope,
+        videoTimeSec: fReq.videoTimeSec,
+        width: 1000,
+        height: 1000,
+        workerMs: 5,
+        error: "analysis-failed: transient runtime error",
+        analysis: null,
+      });
+      await h.flushMicrotasks();
+      if (i < 2) {
+        expect(h.workers).toHaveLength(1);
+        h.advance(600);
+        h.emitVideoFrame(10 + i, 2 + i);
+        await h.flushMicrotasks();
+      }
+    }
+    expect(h.workers).toHaveLength(2);
+    expect(h.workers[0]!.terminated).toBe(true);
+
+    // Fatal WebGPU device-lost frame error escalates immediately on the first failure.
+    h.workerReady(h.workers[1]!);
+    await h.flushMicrotasks();
+    const fGpu = h.workers[1]!.posted.at(-1) as Extract<WorkerRequest, { kind: "frame" }>;
+    h.workers[1]!.reply({
+      kind: "frame-result",
+      envelope: fGpu.envelope,
+      videoTimeSec: fGpu.videoTimeSec,
+      width: 1000,
+      height: 1000,
+      workerMs: 5,
+      error: "analysis-failed: WebGPU device lost",
+      analysis: null,
+    });
+    await h.flushMicrotasks();
+    expect(h.workers[1]!.terminated).toBe(true);
+    expect(h.content.state).not.toBe("live");
+
+    h.content.stop();
+  });
+
+  it("triggers onRuntimeFailure with backend info on hung request watchdog timeout and suppresses duplicate restart when handled", async () => {
+    const failures: Array<{ reason: string; backend: string | null }> = [];
+    const h = createE2EHarness({
+      capabilities: { focusOnly: true },
+    });
+    h.content.stop();
+
+    // Build a dedicated harness with onRuntimeFailure wired up and WebGPU backend reported.
+    let clock = 1_000;
+    const scheduled = new Map<number, { fn: () => void; at: number }>();
+    let nextId = 1;
+    const timers = {
+      set(fn: () => void, ms: number): number {
+        const id = nextId++;
+        scheduled.set(id, { fn, at: clock + ms });
+        return id;
+      },
+      clear(handle: unknown): void {
+        scheduled.delete(handle as number);
+      },
+    };
+    const bus = createRuntimeBus();
+    const workers: FakeWorker[] = [];
+    const parentWinToken = {};
+    const config = makeConfig({ focusOnly: true });
+    const winTarget = new MiniTarget();
+    const docTarget = new MiniTarget();
+    const makeEl = (tag: string): any => {
+      const el: any = Object.assign(new MiniTarget(), {
+        tagName: tag,
+        children: [] as any[],
+        style: {} as Record<string, string>,
+        parent: null as any,
+        root: tag === "HTML",
+        src: "",
+        tabIndex: 0,
+        contentWindow: null as any,
+        setAttribute() {},
+        attachShadow() {
+          return { appendChild() {} };
+        },
+        appendChild(child: any) {
+          child.parent = this;
+          this.children.push(child);
+          if (child.tagName === "IFRAME" && child.src.endsWith(config.frames.compute)) {
+            const cwin = createComputeWindow(parentWinToken);
+            child.contentWindow = {
+              get location(): { origin: string } {
+                throw new DOMException("cross-origin", "SecurityError");
+              },
+              postMessage(data: unknown, _origin: string, transfer?: Transferable[]) {
+                cwin.dispatchMessage(data, {
+                  source: parentWinToken,
+                  origin: YT_ORIGIN,
+                  ports: (transfer ?? []) as unknown as PushPortLike[],
+                });
+              },
+            };
+            startPushHostCompute({
+              config,
+              win: cwin.win,
+              runtime: bus.runtime,
+              createWorker: () => {
+                const w = new FakeWorker();
+                workers.push(w);
+                return w;
+              },
+              loadRequest: () => ({ kind: "load", releaseUrl: `${EXT_ORIGIN}/r.json`, wasmPaths: `${EXT_ORIGIN}/` }),
+            });
+          } else if (child.tagName === "IFRAME") {
+            child.contentWindow = {
+              get location(): { origin: string } {
+                throw new DOMException("cross-origin", "SecurityError");
+              },
+              postMessage() {},
+            };
+          }
+          return child;
+        },
+        remove() {
+          if (this.parent) {
+            this.parent.children = this.parent.children.filter((c: any) => c !== this);
+            this.parent = null;
+          }
+        },
+      });
+      Object.defineProperties(el, {
+        isConnected: {
+          get() {
+            return this.root || Boolean(this.parent?.isConnected);
+          },
+        },
+        parentElement: {
+          get() {
+            return this.parent;
+          },
+        },
+        ownerDocument: {
+          get() {
+            return doc;
+          },
+        },
+      });
+      return el;
+    };
+    const root = makeEl("HTML");
+    const video = Object.assign(makeEl("VIDEO"), {
+      videoWidth: 1000,
+      videoHeight: 1000,
+      readyState: 4,
+      paused: false,
+      ended: false,
+      currentTime: 1,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 1000, right: 1000, bottom: 1000 }),
+    });
+    root.appendChild(video);
+    const win = Object.assign(winTarget, {
+      location: { href: YT_WATCH },
+      innerWidth: 1280,
+      innerHeight: 1080,
+      getComputedStyle: () => ({ objectFit: "contain" }),
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: () => {},
+      createImageBitmap: async () => ({ width: 1000, height: 1000, close: vi.fn() }) as unknown as ImageBitmap,
+    });
+    const doc = Object.assign(docTarget, {
+      documentElement: root,
+      body: root,
+      scrollingElement: root,
+      visibilityState: "visible",
+      fullscreenElement: null,
+      defaultView: win,
+      querySelectorAll: (sel: string) => (sel === "video" ? [video] : []),
+      createElement: (tag: string) =>
+        tag.toUpperCase() === "CANVAS"
+          ? { width: 0, height: 0, getContext: () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(4) }) }) }
+          : makeEl(tag.toUpperCase()),
+    });
+    const content = startPushHostContent({
+      config,
+      win: win as unknown as Window,
+      doc: doc as unknown as Document,
+      extensionUrl: (p) => `${EXT_ORIGIN}/${p}`,
+      storage: memoryStorage(),
+      storageChanges: changeBus(),
+      view: {
+        look: { title: "Card", shadow: "none" },
+        attach() {},
+        detach() {},
+        message: () => false,
+        show: () => true,
+        hide() {},
+      },
+      now: () => clock,
+      timers,
+      limits: { openingRequestTimeoutMs: 500, requestTimeoutMs: 200 },
+      sendNonce: (msg: PushNonceMessage) => bus.send(msg, { id: EXT_ID, origin: YT_ORIGIN }),
+      createChannel: createFakeChannel,
+      onRuntimeFailure: (reason, info) => {
+        failures.push({ reason, backend: info.backend });
+        return true;
+      },
+    });
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    win.fire("pointermove", { isTrusted: true, clientX: 200, clientY: 250, pointerType: "mouse" });
+    await flush();
+    expect(workers).toHaveLength(1);
+    workers[0]!.reply({
+      kind: "release-status",
+      ok: true,
+      error: null,
+      release: {
+        id: "rel-webgpu",
+        game: "test",
+        locale: "en",
+        detector: { version: "v1", ep: "webgpu" },
+        recognizer: { version: "v1", ep: "webgpu" },
+        bankCards: 1,
+        catalogCards: 1,
+        identityLevel: "name",
+        decode: { threshold: 0.3, nmsIou: 0.45, maxProposals: 20, minCropPx: 20 },
+        accept: { tau: 0.6, delta: 0.05, rotationRetry: true },
+        hoverSelection: "accepted-nms",
+        hoverMaxAgeMs: 2000,
+        analysisWidth: { min: 720, max: 1280 },
+        ortWeb: "1.29.0",
+      },
+      cards: [],
+    });
+    await flush();
+    // Simulate hung session.run(): never reply to the frame request, advance past openingRequestTimeoutMs.
+    clock += 500;
+    for (const [id, entry] of [...scheduled.entries()]) {
+      if (entry.at <= clock) {
+        scheduled.delete(id);
+        entry.fn();
+      }
+    }
+    expect(failures).toHaveLength(1);
+    expect(failures[0]!.backend).toBe("webgpu");
+    expect(failures[0]!.reason).toMatch(/timed out/i);
+    // Returning true suppressed default duplicate restart.
+    expect(workers).toHaveLength(1);
+    content.stop();
+  });
 });

@@ -21,7 +21,11 @@ async function probeWebGpuAvailable(): Promise<boolean> {
     const gpu = (navigator as Navigator & { gpu?: GPU }).gpu;
     if (!gpu) return false;
     const adapter = await gpu.requestAdapter();
-    return adapter !== null;
+    if (!adapter) return false;
+    const device = await adapter.requestDevice();
+    if (!device) return false;
+    device.destroy();
+    return true;
   } catch {
     return false;
   }
@@ -128,10 +132,10 @@ startPushHostCompute({
     if (models.standin) {
       throw new Error("Stand-in build has no bundled ONNX weights; run build with real v0.24.0 weights for live inference.");
     }
+    const packData = await loadActivePackBlobs(packKey);
     const useWebGpu = !excludedProviders.includes("webgpu") && (await probeWebGpuAvailable());
     const detMeta = useWebGpu ? models.detectors.webgpu : models.detectors.wasm;
-    const [packData, detectorBlob, recognizerBlob] = await Promise.all([
-      loadActivePackBlobs(packKey),
+    const [detectorBlob, recognizerBlob] = await Promise.all([
       fetchExtensionBlob(detMeta.path),
       fetchExtensionBlob(models.recognizer.path),
     ]);

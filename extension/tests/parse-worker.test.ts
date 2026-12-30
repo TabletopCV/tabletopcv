@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { loadReleaseData } from "@tabletopcv/release";
 import { describe, expect, it } from "vitest";
 
 import { parsePackInIsolatedWorker } from "../src/parse-client.js";
@@ -16,6 +17,7 @@ import {
   checkModeASpatialCeilings,
   validateUntrustedPackPayload,
 } from "../src/parse-worker-core.js";
+import { type BundledModelsMeta, synthesizePackRelease } from "../src/release-synth.js";
 
 const CASES_PATH = fileURLToPath(new URL("../../tests/fixtures/packs/cases.json", import.meta.url));
 
@@ -325,6 +327,177 @@ describe("parse-worker: H4 pre-allocation ceilings & 15s watchdog", () => {
     if (!res.ok) {
       expect(res.issues[0]?.code).toBe("ALLOCATION_BOMB");
       expect(res.issues[0]?.message).toContain("timed out");
+    }
+  });
+
+  it("rejects bank preprocessing, tau, and version mismatches that runtime loadReleaseData refuses", async () => {
+    const enc = new TextEncoder();
+    const cardIds = ["C-1"];
+    const catBytes = enc.encode(JSON.stringify({ game: "demo", locale: "en", cards: [{ id: "C-1", name: "Card One", art: null }] }));
+    const catSha = sha256HexSync(catBytes);
+    const dim = 4;
+    const row = encodeFp16OneZero(dim);
+    const magic = new Uint8Array([0x43, 0x56, 0x42, 0x41, 0x4e, 0x4b, 0x00, 0x01]);
+
+    const runCase = async (hdrPatch: Record<string, unknown>, acceptTau = 0.56) => {
+      const hdr = enc.encode(
+        JSON.stringify({
+          kind: "embedding-bank",
+          version: 1,
+          model: "universal-dinov2-s-spatial",
+          dim,
+          preprocessing: "dinov2_224",
+          dtype: "fp16",
+          entryCount: 1,
+          cardIds,
+          ...hdrPatch,
+        }),
+      );
+      const bankBytes = concatBytes(magic, u32le(hdr.byteLength), hdr, row);
+      const bankSha = sha256HexSync(bankBytes);
+      const manifestBytes = enc.encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          packId: "demo-parity",
+          displayName: "Demo Parity",
+          shortName: "Demo",
+          version: "1.0.0",
+          cardFormat: "standard",
+          languages: ["en"],
+          catalog: { path: "catalog.json", sha256: catSha, bytes: catBytes.byteLength, cardCount: 1 },
+          banks: [
+            {
+              modelProfile: "universal-v0.24",
+              recognizerId: "universal-dinov2-s-spatial",
+              dim,
+              path: "bank.bin",
+              sha256: bankSha,
+              bytes: bankBytes.byteLength,
+              acceptTau,
+              acceptDelta: 0.05,
+              rotationRetry: true,
+            },
+          ],
+          art: { mode: "namesOnly" },
+          streamMatchers: { twitchCategories: [], youtubeTitlePatterns: [] },
+          homepage: null,
+          license: "Apache-2.0",
+        }),
+      );
+      return validateUntrustedPackPayload({
+        id: 1,
+        expectedMode: "local",
+        manifestBytes: toArrayBuffer(manifestBytes),
+        catalogBytes: toArrayBuffer(catBytes),
+        bankBytes: toArrayBuffer(bankBytes),
+        spatialBytes: null,
+      });
+    };
+
+    const badPrep = await runCase({ preprocessing: "full128" });
+    expect(badPrep.ok, "wrong preprocessing must be rejected at install time").toBe(false);
+
+    const badTau = await runCase({ tau: 0.7 }, 0.56);
+    expect(badTau.ok, "mismatched bank.tau must be rejected at install time").toBe(false);
+
+    const badVer = await runCase({ version: 0 });
+    expect(badVer.ok, "bank version 0 must be rejected at install time").toBe(false);
+
+    const validMatchingTau = await runCase({ tau: 0.56 }, 0.56);
+    expect(validMatchingTau.ok, JSON.stringify(validMatchingTau)).toBe(true);
+
+    const validNullTau = await runCase({}, 0.56);
+    expect(validNullTau.ok, JSON.stringify(validNullTau)).toBe(true);
+
+    // Round-trip valid accepted pack through synthesizePackRelease + loadReleaseData.
+    if (validMatchingTau.ok) {
+      const hdr = enc.encode(
+        JSON.stringify({
+          kind: "embedding-bank",
+          version: 1,
+          model: "universal-dinov2-s-spatial",
+          dim,
+          preprocessing: "dinov2_224",
+          dtype: "fp16",
+          entryCount: 1,
+          cardIds,
+          tau: 0.56,
+        }),
+      );
+      const bankBytes = concatBytes(magic, u32le(hdr.byteLength), hdr, row);
+      const detBytes = new Uint8Array([1, 2, 3, 4]);
+      const recBytes = new Uint8Array([5, 6, 7, 8]);
+      const models: BundledModelsMeta = {
+        schemaVersion: 1,
+        standin: false,
+        modelProfile: "universal-v0.24",
+        ortWeb: "1.29.0",
+        recognizer: {
+          path: "weights/rec.onnx",
+          version: "universal-dinov2-s-spatial",
+          weights: "int8w",
+          sha256: sha256HexSync(recBytes),
+          bytes: recBytes.byteLength,
+          dim,
+          inputName: "image",
+          outputName: "embedding",
+          preprocessing: "dinov2_224",
+        },
+        detectors: {
+          webgpu: {
+            tier: "quad-s",
+            path: "weights/s.onnx",
+            version: "yolox-s-quad-v3",
+            weights: "int8w",
+            sha256: sha256HexSync(detBytes),
+            bytes: detBytes.byteLength,
+            inputWidth: 960,
+            inputHeight: 544,
+            inputName: "images",
+            outputName: "output",
+            classes: ["face", "back", "hand"],
+            quadOutput: true,
+          },
+          wasm: {
+            tier: "quad-nano",
+            path: "weights/nano.onnx",
+            version: "yolox-nano-quad-v3",
+            weights: "fp16w",
+            sha256: sha256HexSync(detBytes),
+            bytes: detBytes.byteLength,
+            inputWidth: 640,
+            inputHeight: 384,
+            inputName: "images",
+            outputName: "output",
+            classes: ["face", "back", "hand"],
+            quadOutput: true,
+          },
+        },
+      };
+      const synth = await synthesizePackRelease({
+        manifest: validMatchingTau.manifest,
+        bank: validMatchingTau.bank,
+        catalogBlob: new Blob([catBytes.slice().buffer]),
+        bankBlob: new Blob([bankBytes.slice().buffer]),
+        spatialBlob: null,
+        models,
+        detectorBlob: new Blob([detBytes.slice().buffer]),
+        recognizerBlob: new Blob([recBytes.slice().buffer]),
+        useWebGpu: false,
+      });
+      const loaded = await loadReleaseData(
+        "file:///release.json",
+        {
+          fetchFn: async (u) => {
+            const blob = synth.files[u.replace("file:///", "")];
+            if (!blob) return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+            return { ok: true, status: 200, arrayBuffer: () => blob.arrayBuffer() };
+          },
+          digestSha256Hex: async (buf: ArrayBuffer) => sha256HexSync(new Uint8Array(buf)),
+        },
+        { ortWeb: "1.29.0" },
+      );
+      expect(loaded.ok, JSON.stringify(loaded)).toBe(true);
     }
   });
 });

@@ -47,6 +47,9 @@ export interface PushHostContentEnv extends HostContentEnv {
   limits?: Partial<PushLimits>;
   /** Optional `grabFrame` overrides (useful in tests). */
   grab?: GrabDeps;
+  /** Optional callback invoked when the compute worker crashes, reports fatal GPU/frame errors,
+   *  or exceeds the in-flight request watchdog. Return `true` when the caller takes over recovery. */
+  onRuntimeFailure?: (reason: string, info: { readonly backend: string | null }) => boolean | void;
   /** Optional `MessageChannel` factory (useful in tests). */
   createChannel?: () => PushMessageChannel;
 }
@@ -292,6 +295,7 @@ export function startPushHostContent(env: PushHostContentEnv): HostContent {
 
   const controller = new PushHoverController({
     now,
+    timers,
     ...(env.limits ? { limits: env.limits } : {}),
     hold: "shown",
     ambientMode: env.ambientMode ?? "off",
@@ -342,6 +346,14 @@ export function startPushHostContent(env: PushHostContentEnv): HostContent {
         analysisWidth = { min: Math.min(Math.round(range.min), max), max };
       }
       scheduleIdleCheck();
+    },
+    onCrash: (reason, backend) => {
+      stopIdleTimer();
+      if (env.onRuntimeFailure?.(reason, { backend }) === true) {
+        if (!stopped) removeFrames();
+        return true;
+      }
+      return false;
     },
     onIdle: () => {
       unloadedIdle = true;

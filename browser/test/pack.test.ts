@@ -606,6 +606,66 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     expect(big.ok).toBe(false);
     if (!big.ok) expect(big.issue.code).toBe("BYTE_CAP_EXCEEDED");
   });
+
+  it("aborts hung fetch headers, stalled streams, and caller AbortSignal cleanly", async () => {
+    // 1. Hung fetch headers time out cleanly via idleTimeoutMs.
+    const hungHeaders = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
+      maxBytes: 1024,
+      idleTimeoutMs: 40,
+      fetchFn: (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+          setTimeout(() => reject(new Error("test-guard-expired")), 250);
+        }),
+    });
+    expect(hungHeaders.ok).toBe(false);
+    if (!hungHeaders.ok) {
+      expect(hungHeaders.issue.code).toBe("FETCH_ERROR");
+      expect(hungHeaders.issue.message).toMatch(/timed out|abort/i);
+    }
+
+    // 2. Stalled stream body reader times out cleanly via idleTimeoutMs and cancels stream.
+    let cancelled = false;
+    const stalledBody = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
+      maxBytes: 1024,
+      idleTimeoutMs: 40,
+      fetchFn: async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2]));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        const resp = new Response(stream, { status: 200, headers: { "access-control-allow-origin": "*" } });
+        Object.defineProperty(resp, "url", { value: "https://cdn.example.com/bank.bin" });
+        return resp;
+      },
+    });
+    expect(stalledBody.ok).toBe(false);
+    if (!stalledBody.ok) {
+      expect(stalledBody.issue.code).toBe("FETCH_ERROR");
+      expect(stalledBody.issue.message).toMatch(/timed out|abort/i);
+    }
+    expect(cancelled).toBe(true);
+
+    // 3. External caller AbortSignal aborts immediately.
+    const ac = new AbortController();
+    ac.abort(new DOMException("cancelled by user", "AbortError"));
+    const aborted = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
+      maxBytes: 1024,
+      signal: ac.signal,
+      fetchFn: async () => {
+        throw new Error("should not call fetch after pre-aborted signal");
+      },
+    });
+    expect(aborted.ok).toBe(false);
+    if (!aborted.ok) {
+      expect(aborted.issue.code).toBe("FETCH_ERROR");
+      expect(aborted.issue.message).toMatch(/cancel|abort/i);
+    }
+  });
   it("validates top-level card.externalIds and rejects hostile keys, values, XSS, and excess entries", async () => {
     const enc = new TextEncoder();
     const checkCatalog = async (externalIds: unknown) => {
