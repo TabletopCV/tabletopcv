@@ -14,7 +14,6 @@
 //     cleanly with a Refresh prompt if the extension is reloaded while a tab is open.
 
 import { type HostContent, pagePolicy, startPushHostContent } from "@cardvision/host-content";
-import type { ExecutionProvider } from "@tabletopcv/providers";
 
 import { makeProductConfig } from "./config.js";
 import { CARD_SIZE_DEFAULT, clampCardSizePct, STORAGE_KEYS } from "./constants.js";
@@ -27,7 +26,7 @@ import {
   type RecentCardEntry,
   recordRecentCard,
 } from "./player-drawer.js";
-import { decideRuntimeRecovery, excludeQuery } from "./recovery.js";
+import { createPackRecoveryTracker, excludeQuery } from "./recovery.js";
 import {
   type ActivationDecision,
   type ChannelPackPrefs,
@@ -115,7 +114,7 @@ if (site !== null) {
   let activePackKey: string | null = null;
   let activeHost: HostContent | null = null;
   let activeViewAdapter: CardViewAdapter | null = null;
-  let excludedProviders: ExecutionProvider[] = [];
+  const recovery = createPackRecoveryTracker();
   let recentCards: RecentCardEntry[] = [];
   let invalidated = false;
   const routeConfig = makeProductConfig();
@@ -243,9 +242,12 @@ if (site !== null) {
       });
       tabOverride = plan.tabOverride;
       globalActivePackKey = plan.globalActivePackKey;
+      prefsWriteSeq.active += 1;
+      recovery.resetFailed();
       const updates: Record<string, unknown> = { [STORAGE_KEYS.activePackKey]: plan.globalActivePackKey };
       if (plan.nextChannelPrefs !== null) {
         channelPrefs = plan.nextChannelPrefs;
+        prefsWriteSeq.prefs += 1;
         updates[STORAGE_KEYS.channelPrefs] = plan.nextChannelPrefs;
       }
       if (!safeStorageSet(updates)) return;
@@ -253,11 +255,13 @@ if (site !== null) {
     },
     onSetCardSizePct(pct) {
       const clamped = clampCardSizePct(pct);
+      prefsWriteSeq.size += 1;
       applyCardSize(clamped);
       safeStorageSet({ [STORAGE_KEYS.cardSizePct]: clamped });
     },
     onSetTwitchAutoMatch(enabled) {
       twitchAutoMatch = enabled;
+      prefsWriteSeq.auto += 1;
       if (!safeStorageSet({ [STORAGE_KEYS.twitchAutoMatch]: enabled })) return;
       evaluate();
     },
@@ -271,7 +275,7 @@ if (site !== null) {
 
   const buildComputePath = (packKey: string): string => {
     const parts = [`packKey=${encodeURIComponent(packKey)}`];
-    const ex = excludeQuery(excludedProviders);
+    const ex = excludeQuery(recovery.excluded());
     if (ex) parts.push(ex);
     return `compute.html?${parts.join("&")}`;
   };
@@ -280,10 +284,9 @@ if (site !== null) {
 
   const handleRuntimeFailure = (reason: string, backend: string | null): boolean => {
     if (!activePackKey) return false;
-    const plan = decideRuntimeRecovery(backend, reason, excludedProviders);
+    const plan = recovery.onFailure(activePackKey, backend, reason);
     if (plan.kind === "ignore") return false;
     if (plan.kind === "recreate") {
-      excludedProviders = plan.exclude;
       mountHostForPack(activePackKey);
       return true;
     }
@@ -349,7 +352,9 @@ if (site !== null) {
     lastDecision = decision;
 
     if (decision.kind === "active") {
-      if (activePackKey !== decision.packKey || !activeHost) {
+      if (!recovery.shouldMount(decision.packKey)) {
+        stopHost();
+      } else if (activePackKey !== decision.packKey || !activeHost) {
         mountHostForPack(decision.packKey);
       }
     } else {
@@ -376,6 +381,7 @@ if (site !== null) {
       return;
     }
     packs = nextPacks;
+    recovery.resetFailed();
     if (tabOverride !== null && tabOverride !== "off" && !packs.some((p) => p.packKey === tabOverride && p.enabled)) {
       tabOverride = null;
     }
@@ -412,6 +418,7 @@ if (site !== null) {
       const nextActive = typeof activeChange.newValue === "string" && activeChange.newValue.length > 0 ? activeChange.newValue : null;
       if (nextActive !== globalActivePackKey || tabOverride !== null) {
         globalActivePackKey = nextActive;
+        recovery.resetFailed();
         // Global switch (especially Pause/"off") clears stale per-tab overrides immediately unless
         // set-tab-pack sets a fresh Twitch override synchronously right after.
         if (nextActive === "off" || site !== "twitch") {
@@ -506,6 +513,7 @@ if (site !== null) {
     }
     if (m.type === "set-tab-pack") {
       tabOverride = typeof m.packKey === "string" ? m.packKey : null;
+      recovery.resetFailed();
       if ("globalActivePackKey" in m) {
         globalActivePackKey =
           typeof m.globalActivePackKey === "string" && m.globalActivePackKey.length > 0

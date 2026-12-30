@@ -97,22 +97,36 @@ export function twitchNavigationKey(pathname: string): string {
 }
 
 const NON_WATCH_TWITCH_SEGMENTS = new Set([
+  "bits",
+  "broadcast",
+  "creatorcamp",
   "directory",
-  "settings",
-  "payments",
-  "wallet",
-  "search",
-  "subscriptions",
-  "inventory",
-  "following",
   "downloads",
-  "turbo",
-  "p",
+  "drops",
+  "following",
+  "friends",
+  "inventory",
   "jobs",
+  "messages",
+  "moderator",
+  "p",
+  "payments",
+  "popout",
+  "prime",
+  "privacy",
+  "products",
+  "search",
+  "settings",
+  "store",
+  "subscriptions",
+  "turbo",
+  "u",
+  "wallet",
 ]);
 
-/** Gate drawer mounting and active status to real watch pages (excluding YouTube miniplayers
- *  and non-watch Twitch browse/account routes while keeping shared site-policy contracts intact). */
+/** Gate drawer mounting and active status to real watch pages (excluding YouTube miniplayers,
+ *  the Twitch homepage carousel, and non-watch Twitch routes while keeping shared site-policy
+ *  contracts intact). */
 export function isActiveWatchPage(
   url: Pick<URL, "pathname">,
   policy: { readonly active: boolean; readonly site?: string; readonly route?: string },
@@ -120,7 +134,7 @@ export function isActiveWatchPage(
   if (!policy.active) return false;
   if (policy.site === "twitch" && policy.route === "tw-other") {
     const first = url.pathname.split("/").filter(Boolean)[0]?.toLowerCase() ?? "";
-    if (NON_WATCH_TWITCH_SEGMENTS.has(first)) return false;
+    if (first === "" || NON_WATCH_TWITCH_SEGMENTS.has(first)) return false;
   }
   return true;
 }

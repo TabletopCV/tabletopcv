@@ -9,7 +9,7 @@ import { loadReleaseData, parseRelease } from "@tabletopcv/release";
 import { describe, expect, it } from "vitest";
 
 import { focusOrOpenExtensionPage, handleExternalSiteMessage } from "../src/background.js";
-import { decideRuntimeRecovery, excludeQuery, parseExcludedProviders, planRecovery } from "../src/recovery.js";
+import { createPackRecoveryTracker, decideRuntimeRecovery, excludeQuery, parseExcludedProviders, planRecovery } from "../src/recovery.js";
 import { type BundledModelsMeta, synthesizePackRelease } from "../src/release-synth.js";
 
 function sha256(bytes: Uint8Array): string {
@@ -200,7 +200,46 @@ describe("recovery: WebGPU loss fallback to WASM Nano", () => {
       from: ["webgpu"],
       to: ["wasm"],
     });
+    expect(decideRuntimeRecovery(null, "no available backend found", [])).toEqual({
+      kind: "recreate",
+      exclude: ["webgpu"],
+      from: ["webgpu"],
+      to: ["wasm"],
+    });
+    expect(decideRuntimeRecovery(null, "InferenceSession createSession failed", [])).toEqual({
+      kind: "recreate",
+      exclude: ["webgpu"],
+      from: ["webgpu"],
+      to: ["wasm"],
+    });
+    expect(decideRuntimeRecovery(null, "Failed to request WebGPU adapter", [])).toEqual({
+      kind: "recreate",
+      exclude: ["webgpu"],
+      from: ["webgpu"],
+      to: ["wasm"],
+    });
     expect(decideRuntimeRecovery("wasm", "worker error", ["webgpu"]).kind).toBe("give-up");
+  });
+
+  it("stops remounting a pack after terminal give-up until pack changes or resets", () => {
+    const tracker = createPackRecoveryTracker();
+
+    expect(tracker.shouldMount("url:a")).toBe(true);
+    // 1. WebGPU failure switches to ?exclude=webgpu and stays mountable.
+    expect(tracker.onFailure("url:a", "webgpu", "WebGPU device lost").kind).toBe("recreate");
+    expect(tracker.excluded()).toEqual(["webgpu"]);
+    expect(tracker.shouldMount("url:a")).toBe(true);
+    // 2. Subsequent WASM failure hits give-up and suppresses remounting url:a.
+    expect(tracker.onFailure("url:a", "wasm", "worker error").kind).toBe("give-up");
+    expect(tracker.shouldMount("url:a")).toBe(false);
+    // 3. Switching to another pack allows mounting again and clears failed state.
+    expect(tracker.shouldMount("url:b")).toBe(true);
+    expect(tracker.shouldMount("url:a")).toBe(true);
+    // 4. Explicit reset (pause/resume or pack update) also clears give-up suppression.
+    expect(tracker.onFailure("url:a", "wasm", "worker error").kind).toBe("give-up");
+    expect(tracker.shouldMount("url:a")).toBe(false);
+    tracker.resetFailed();
+    expect(tracker.shouldMount("url:a")).toBe(true);
   });
 });
 

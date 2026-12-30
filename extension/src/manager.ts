@@ -281,6 +281,7 @@ async function stageAndCommitValidatedPack(
     consentedMatchers: readonly string[];
     artEnabled: boolean;
     approvedArtOrigin: string | null;
+    requireExisting?: boolean;
     manifestBytes: Uint8Array;
     catalogBytes: Uint8Array;
     bankBytes: Uint8Array;
@@ -332,6 +333,7 @@ async function stageAndCommitValidatedPack(
       artEnabled: opts.artEnabled,
       approvedArtOrigin: opts.approvedArtOrigin,
       hasSpatial: opts.spatialBytes !== null,
+      ...(opts.requireExisting ? { requireExisting: true } : {}),
       files: toStage,
     }),
   );
@@ -427,6 +429,7 @@ async function startRemoteInspect(
             consentedMatchers: pre.consent.twitchCategories,
             artEnabled: allowArt,
             approvedArtOrigin: allowArt ? parsedArtOrigin : null,
+            requireExisting: existing !== null,
             manifestBytes: pre.manifestBytes,
             catalogBytes: assets.catalogBytes,
             bankBytes: assets.bankBytes,
@@ -823,7 +826,11 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   if (artActive) {
     details.appendChild(makeEl("p", { text: `Card art host: ${declaredArtOrigin}` }));
   } else if (declaredArtOrigin !== null) {
-    details.appendChild(makeEl("p", { text: `Card art: off (click Check Update to approve ${declaredArtOrigin})` }));
+    const actionHint =
+      pack.source === "local"
+        ? `re-import this pack to approve ${declaredArtOrigin}`
+        : `click Check Update to approve ${declaredArtOrigin}`;
+    details.appendChild(makeEl("p", { text: `Card art: off (${actionHint})` }));
   }
   const safeHome = safeHomepageHref(pack.homepage);
   if (safeHome) {

@@ -54,6 +54,7 @@ describe("security hygiene: H5 XSS, H9 origin-locked opt-in art, popup focus wal
     // Ensure content.ts routes runtime failures through startPushHostContent instead of a page window error listener.
     const contentTs = readFileSync(join(extRoot, "src", "content.ts"), "utf-8");
     expect(contentTs).toContain("onRuntimeFailure:");
+    expect(contentTs).toContain("recovery.shouldMount(");
     expect(contentTs).not.toContain('window.addEventListener("error"');
   });
 

@@ -976,7 +976,26 @@ describe("Push Host v2 end-to-end (content <-> MessageChannel <-> compute <-> wo
     await h.flushMicrotasks();
 
     // Three consecutive non-fatal analysis-failed replies trigger crash recovery (restarts worker once).
+    // A transient no-pending-ambient error must NOT count toward the consecutive error limit.
     for (let i = 0; i < 3; i++) {
+      if (i === 1) {
+        const fAmb = h.workers[0]!.posted.at(-1) as Extract<WorkerRequest, { kind: "frame" }>;
+        h.workers[0]!.reply({
+          kind: "frame-result",
+          envelope: fAmb.envelope,
+          videoTimeSec: fAmb.videoTimeSec,
+          width: 1000,
+          height: 1000,
+          workerMs: 1,
+          error: "no-pending-ambient",
+          analysis: null,
+        });
+        await h.flushMicrotasks();
+        expect(h.workers).toHaveLength(1);
+        h.advance(600);
+        h.emitVideoFrame(99, 9);
+        await h.flushMicrotasks();
+      }
       const fReq = h.workers[0]!.posted.at(-1) as Extract<WorkerRequest, { kind: "frame" }>;
       expect(fReq.kind).toBe("frame");
       h.workers[0]!.reply({

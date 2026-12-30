@@ -10,7 +10,10 @@ import { type InstalledPackRecord, openPackDb, PACK_DB_LOCK_NAME, withPackDbLock
 import { remotePackKey } from "../src/pack-verify.js";
 
 /** Minimal in-memory IDBFactory implementing transactional rollback & compound keyPaths. */
-function createMemoryIdbFactory(): IDBFactory & { readonly blobGetAllCalls: number } {
+function createMemoryIdbFactory(): IDBFactory & {
+  readonly blobGetAllCalls: number;
+  readonly blobGetAllKeysQueries: unknown[];
+} {
   const databases = new Map<string, Map<string, { keyPath: string | string[]; rows: Map<string, unknown> }>>();
 
   const keyOf = (keyPath: string | string[], value: unknown): string => {
@@ -21,6 +24,7 @@ function createMemoryIdbFactory(): IDBFactory & { readonly blobGetAllCalls: numb
   const keyArg = (k: unknown): string => JSON.stringify(k);
 
   let blobGetAllCalls = 0;
+  const blobGetAllKeysQueries: unknown[] = [];
   const parseKey = (serialized: string): unknown => JSON.parse(serialized);
   const cmp = (a: unknown, b: unknown): number => {
     if (Array.isArray(a) && Array.isArray(b)) {
@@ -52,6 +56,9 @@ function createMemoryIdbFactory(): IDBFactory & { readonly blobGetAllCalls: numb
   return {
     get blobGetAllCalls() {
       return blobGetAllCalls;
+    },
+    get blobGetAllKeysQueries() {
+      return blobGetAllKeysQueries;
     },
     open(name: string): IDBOpenDBRequest {
       let stores = databases.get(name);
@@ -163,6 +170,7 @@ function createMemoryIdbFactory(): IDBFactory & { readonly blobGetAllCalls: numb
                   }),
                 getAllKeys: (query?: unknown) =>
                   gatedReq(() => {
+                    if (n === "blobs") blobGetAllKeysQueries.push(query);
                     const out: unknown[] = [];
                     for (const serialized of st.rows.keys()) {
                       const k = parseKey(serialized);
@@ -203,7 +211,10 @@ function createMemoryIdbFactory(): IDBFactory & { readonly blobGetAllCalls: numb
       });
       return openReq as unknown as IDBOpenDBRequest;
     },
-  } as unknown as IDBFactory & { readonly blobGetAllCalls: number };
+  } as unknown as IDBFactory & {
+    readonly blobGetAllCalls: number;
+    readonly blobGetAllKeysQueries: unknown[];
+  };
 }
 
 const dummyBank: PackBankEntry = {
@@ -323,17 +334,60 @@ describe("PackDatabase (IndexedDB atomic staging-then-swap)", () => {
     expect(await db.listPacks()).toHaveLength(0);
   });
 
-  it("uses key-only queries on blobs store instead of getAll()", async () => {
+  it("uses key-only queries on blobs store with bounded packKeyRange instead of getAll()", async () => {
+    const prevKeyRange = Object.getOwnPropertyDescriptor(globalThis, "IDBKeyRange");
+    Object.defineProperty(globalThis, "IDBKeyRange", {
+      configurable: true,
+      value: { bound: (lower: unknown, upper: unknown) => ({ lower, upper }) },
+    });
+    try {
+      const factory = createMemoryIdbFactory();
+      const db = await openPackDb(factory);
+      const key = await remotePackKey("https://cdn.example.com/key-only/tabletopcv-pack.json");
+      await db.stagePackFiles(key, 1, makeStagedFiles("v1"));
+      await db.commitPack(makeRecord({ packKey: key, activeGen: 1 }));
+      await db.stagePackFiles(key, 2, makeStagedFiles("v2"));
+      await db.commitPack(makeRecord({ packKey: key, activeGen: 2 }));
+      await db.sweepOrphanBlobs();
+      await db.removePack(key);
+      expect(factory.blobGetAllCalls).toBe(0);
+      expect(factory.blobGetAllKeysQueries).toEqual([
+        { lower: [key, -Infinity, ""], upper: [key, Infinity, "\uffff"] },
+        { lower: [key, -Infinity, ""], upper: [key, Infinity, "\uffff"] },
+        undefined,
+        { lower: [key, -Infinity, ""], upper: [key, Infinity, "\uffff"] },
+      ]);
+    } finally {
+      if (prevKeyRange) Object.defineProperty(globalThis, "IDBKeyRange", prevKeyRange);
+      else Reflect.deleteProperty(globalThis, "IDBKeyRange");
+    }
+  });
+
+  it("commitValidatedPackFiles aborts instead of resurrecting a pack removed before update finishes", async () => {
     const factory = createMemoryIdbFactory();
     const db = await openPackDb(factory);
-    const key = await remotePackKey("https://cdn.example.com/key-only/tabletopcv-pack.json");
-    await db.stagePackFiles(key, 1, makeStagedFiles("v1"));
-    await db.commitPack(makeRecord({ packKey: key, activeGen: 1 }));
-    await db.stagePackFiles(key, 2, makeStagedFiles("v2"));
-    await db.commitPack(makeRecord({ packKey: key, activeGen: 2 }));
-    await db.sweepOrphanBlobs();
-    await db.removePack(key);
-    expect(factory.blobGetAllCalls).toBe(0);
+    const key = await remotePackKey("https://cdn.example.com/removed-mid-update/tabletopcv-pack.json");
+    const baseManifest: PackManifestV1 = makeRecord({ packKey: key }).manifest;
+    await expect(
+      db.commitValidatedPackFiles({
+        packKey: key,
+        source: "remote",
+        canonicalUrl: "https://cdn.example.com/removed-mid-update/tabletopcv-pack.json",
+        homepage: null,
+        manifest: baseManifest,
+        bank: dummyBank,
+        cardCount: 2,
+        consentedOrigins: ["https://cdn.example.com"],
+        consentedMatchers: ["Game A"],
+        artEnabled: false,
+        approvedArtOrigin: null,
+        hasSpatial: false,
+        requireExisting: true,
+        files: makeStagedFiles("v2"),
+      }),
+    ).rejects.toThrow(/removed before update finished/i);
+    expect(await db.getPack(key)).toBeNull();
+    expect(await db.sweepOrphanBlobs()).toBe(0);
   });
 
   it("commitValidatedPackFiles stages, swaps, and prunes in one transaction without colliding with concurrent commits or sweeps", async () => {

@@ -380,7 +380,7 @@ export function startPushHostCompute(env: PushHostComputeEnv): PushHostCompute {
         lastWorkerMs = Number.isFinite(reply.workerMs) ? reply.workerMs : null;
         lastFrameError = reply.error ?? null;
         if (reply.error) {
-          if (reply.error !== "busy" && reply.error !== "no-cached-frame") {
+          if (reply.error !== "busy" && reply.error !== "no-cached-frame" && reply.error !== "no-pending-ambient") {
             if (FATAL_FRAME_ERROR_RE.test(reply.error)) {
               failSession(reply.error);
               return;

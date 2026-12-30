@@ -189,7 +189,6 @@ export class PackDatabase {
     readonly packKey: string;
     readonly source: "remote" | "local";
     readonly canonicalUrl: string | null;
-    readonly version?: string;
     readonly homepage: string | null;
     readonly manifest: PackManifestV1;
     readonly bank: PackBankEntry;
@@ -199,6 +198,7 @@ export class PackDatabase {
     readonly artEnabled: boolean;
     readonly approvedArtOrigin: string | null;
     readonly hasSpatial: boolean;
+    readonly requireExisting?: boolean;
     readonly files: readonly Omit<StagedBlobEntry, "packKey" | "gen">[];
   }): Promise<InstalledPackRecord> {
     const tx = this.db.transaction([PACKS_STORE, BLOBS_STORE, META_STORE], "readwrite");
@@ -207,6 +207,10 @@ export class PackDatabase {
     const metaStore = tx.objectStore(META_STORE);
 
     const existing = await reqPromise(packsStore.get(opts.packKey) as IDBRequest<InstalledPackRecord | undefined>);
+    if (opts.requireExisting && !existing) {
+      tx.abort();
+      throw new Error(`cannot update ${opts.packKey}: pack was removed before update finished`);
+    }
     const nextGen = (existing?.activeGen ?? 0) + 1;
     for (const f of opts.files) {
       const entry: StagedBlobEntry = {

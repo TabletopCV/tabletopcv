@@ -427,6 +427,7 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
     expect(isActiveWatchPage({ pathname: "/videos/123" }, { active: true, site: "twitch", route: "tw-video" })).toBe(true);
     expect(isActiveWatchPage({ pathname: "/streamer" }, { active: true, site: "twitch", route: "tw-channel" })).toBe(true);
     for (const nonWatch of [
+      "/",
       "/directory",
       "/directory/category/magic",
       "/settings",
@@ -440,9 +441,24 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
       "/turbo",
       "/p/about",
       "/jobs",
+      "/bits",
+      "/broadcast",
+      "/creatorcamp",
+      "/drops",
+      "/friends",
+      "/messages",
+      "/moderator/streamer",
+      "/popout/streamer/chat",
+      "/prime",
+      "/privacy",
+      "/products",
+      "/store",
+      "/u/streamer",
     ]) {
       expect(isActiveWatchPage({ pathname: nonWatch }, { active: true, site: "twitch", route: "tw-other" }), nonWatch).toBe(false);
     }
+    expect(isActiveWatchPage({ pathname: "/collections/abc123" }, { active: true, site: "twitch", route: "tw-other" })).toBe(true);
+    expect(isActiveWatchPage({ pathname: "/team/cardteam" }, { active: true, site: "twitch", route: "tw-other" })).toBe(true);
   });
 
   it("scopes Twitch category and YouTube channel selectors away from sidebars and feeds", () => {
@@ -473,7 +489,7 @@ describe("stream-match: H7 Twitch exact match & YouTube manual-only policy", () 
     const mockYtDoc = {
       querySelector(sel: string) {
         capturedSel = sel;
-        return { getAttribute: () => "/@CardCreator", textContent: "Card Creator", href: "https://www.youtube.com/@CardCreator" };
+        return { getAttribute: () => "/@CardCreator", textContent: "Card Creator", href: "/@CardCreator" };
       },
     } as unknown as Pick<Document, "querySelector">;
     expect(readScopedYouTubeChannel(mockYtDoc)).toEqual({ key: "yt:@cardcreator", label: "Card Creator" });

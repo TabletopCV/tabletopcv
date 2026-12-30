@@ -55,7 +55,8 @@ export function decideRuntimeRecovery(
   reason: string,
   excluded: readonly ExecutionProvider[],
 ): RecoveryPlan | { readonly kind: "ignore" } {
-  const isGpuError = /webgpu|device.?lost|gpu.*lost|context.?lost|timed out/i.test(reason);
+  const isGpuError =
+    /webgpu|device.?lost|gpu.*lost|context.?lost|timed out|no available backend|createsession|adapter/i.test(reason);
   if (backend === "wasm" && !excluded.includes("webgpu")) {
     // Allow default single worker restart for non-GPU WASM crashes instead of excluding WebGPU needlessly.
     return { kind: "ignore" };
@@ -68,4 +69,41 @@ export function decideRuntimeRecovery(
     { executionProviders: ["webgpu", "wasm"], inUse, hasFallbackTier: true },
     excluded,
   );
+}
+
+export interface PackRecoveryTracker {
+  onFailure(packKey: string, backend: string | null, reason: string): RecoveryPlan | { readonly kind: "ignore" };
+  shouldMount(packKey: string): boolean;
+  excluded(): readonly ExecutionProvider[];
+  resetFailed(): void;
+}
+
+/** Track excluded execution providers and suppress remount loops after terminal give-up on a pack. */
+export function createPackRecoveryTracker(): PackRecoveryTracker {
+  let excludedProviders: ExecutionProvider[] = [];
+  let failedPackKey: string | null = null;
+
+  return {
+    onFailure(packKey, backend, reason) {
+      const plan = decideRuntimeRecovery(backend, reason, excludedProviders);
+      if (plan.kind === "recreate") {
+        excludedProviders = plan.exclude;
+      } else if (plan.kind === "give-up") {
+        failedPackKey = packKey;
+      }
+      return plan;
+    },
+    shouldMount(packKey) {
+      if (failedPackKey !== null && failedPackKey !== packKey) {
+        failedPackKey = null;
+      }
+      return failedPackKey !== packKey;
+    },
+    excluded() {
+      return excludedProviders;
+    },
+    resetFailed() {
+      failedPackKey = null;
+    },
+  };
 }
