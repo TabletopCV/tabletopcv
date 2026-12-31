@@ -41,6 +41,7 @@ from cardvision.infer.board_graph import (
     _cover_frac,
     _LumaImage,
     _rgb_to_luma,
+    box_center,
     box_iou,
     observations_from_frame_result,
     solve_gated_assignment,
@@ -69,6 +70,21 @@ def _geom_overlap(
     if quad_a is not None and quad_b is not None:
         return quad_iou(quad_a, quad_b)
     return box_iou(box_a, box_b)
+
+
+def _within_board_assoc_radius(tr: TrackGateView, card: Card) -> bool:
+    """Return True when ``card`` overlaps ``tr`` or lies within BoardGraph's max association radius."""
+    if _geom_overlap(tr.settled_box, tr.settled_quad, card.box, card.quad) >= 0.15:
+        return True
+    ocx, ocy = box_center(card.box)
+    for ref_box in (tr.box, tr.settled_box):
+        if ref_box[2] <= 0.0 or ref_box[3] <= 0.0:
+            continue
+        tcx, tcy = box_center(ref_box)
+        short_s = max(20.0, min(ref_box[2], ref_box[3]))
+        if (math.hypot(ocx - tcx, ocy - tcy) / short_s) <= 1.6:
+            return True
+    return False
 
 
 def _aspect_rel_diff(
@@ -379,6 +395,8 @@ class TrackGate:
         self._unlocked: dict[str, _UnlockedTracker] = {}
         self._prev_luma: _LumaImage | None = None
         self._last_t: float | None = None
+        self._last_has_spatial: bool = False
+        self._last_tau_consensus: float = BoardGraphConfig().tau_consensus
         self._frames = 0
         self._faces_detected = 0
         self._faces_embedded = 0
@@ -478,6 +496,8 @@ class TrackGate:
     ) -> GateDecision:
         """Choose which face detection indices in ``detected`` require DINOv2 recognition."""
         started = time.perf_counter()
+        self._last_has_spatial = bool(has_spatial)
+        self._last_tau_consensus = float(board_config.tau_consensus)
         face_cards = [c for c in detected.cards if c.cls == DETECTOR_FACE_CLASS]
         n_faces = len(face_cards)
         if not self.config.enabled or n_faces == 0:
@@ -571,12 +591,12 @@ class TrackGate:
             match = det_to_track.get(didx)
             if match is None:
                 # BoardGraph never updates belief or triggers Z-Stack gate on hand-covered new detections
-                # (even when a spatial stage is loaded), nor on high-motion new detections that do not
-                # overlap an existing locked track.
+                # (even when a spatial stage is loaded). Keep embeddings for high-motion detections
+                # within a confirmed track's association radius so BoardGraph can re-associate moved cards.
                 if is_hand_covered:
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
                 elif is_high_motion and not any(
-                    tr.confirmed and _geom_overlap(tr.settled_box, tr.settled_quad, card.box, card.quad) >= 0.15
+                    tr.confirmed and _within_board_assoc_radius(tr, card)
                     for tr in face_tracks
                 ):
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
@@ -785,6 +805,11 @@ class TrackGate:
                         )
                         if resolved_look is not None:
                             skip_map[didx] = ("occluded", self._carried_locked_obs(card, anchor, resolved_look))
+                            if tr.state == "VISIBLE":
+                                if age >= self.config.hard_heartbeat_sec:
+                                    hard_heartbeats.append((anchor.last_embed_t, tr.num_id, didx))
+                                elif age >= self.config.heartbeat_sec:
+                                    overdue_heartbeats.append((anchor.last_embed_t, tr.num_id, didx))
                             continue
                 continue
 
@@ -794,14 +819,15 @@ class TrackGate:
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
                     continue
                 is_occ = is_hand_covered or is_heavy_overlap
-                if is_occ and not has_spatial and self.config.skip_occluded_without_spatial:
+                if is_hand_covered and not has_spatial and self.config.skip_occluded_without_spatial:
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
                     continue
                 ue = self._unlocked.get(tr.track_id)
-                min_tries = (
+                min_tries = max(
                     self.config.min_embeds_before_occluded_cooldown
                     if is_occ
-                    else self.config.min_embeds_before_unlocked_cooldown
+                    else self.config.min_embeds_before_unlocked_cooldown,
+                    board_config.min_consensus_obs,
                 )
                 if (
                     ue is not None
@@ -951,6 +977,17 @@ class TrackGate:
             else:
                 self._anchors.pop(snap.track_id, None)
                 is_occ = snap.state == "OCCLUDED_BY"
+                if is_occ:
+                    effective_has_spatial = self._last_has_spatial or bool(obs.used_spatial_escalation)
+                    keep_trying = effective_has_spatial and (
+                        obs.raw_accepted
+                        or (obs.used_spatial_escalation and obs.top1_sim >= self._last_tau_consensus)
+                    )
+                else:
+                    keep_trying = bool(obs.raw_accepted)
+                if keep_trying:
+                    self._unlocked.pop(snap.track_id, None)
+                    continue
                 cur_patch = _extract_patch_8x8(rgb, snap.box) if rgb is not None else None
                 prev_ue = self._unlocked.get(snap.track_id)
                 same_spot = (

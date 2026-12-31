@@ -992,6 +992,7 @@ def test_bridge_state_track_gate_skip_reset_config_invalidation_and_cli_threads(
         slot,
         config=BridgeConfig(
             layout="2p_lr",
+            min_consensus_obs=2,
             track_gate=True,
             track_gate_config=TrackGateConfig(min_embeds_before_unlocked_cooldown=2),
         ),
@@ -1328,7 +1329,7 @@ def test_track_gate_rgb_none_refuses_patch_gated_skips() -> None:
     q_nbr = _rotated_quad(220.0, 180.0, 63.0, 88.0, 0.0)
     q_unlk = _rotated_quad(460.0, 180.0, 63.0, 88.0, 0.0)
 
-    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, min_consensus_obs=1)
     board = BoardGraph(bcfg)
     gate = TrackGate(TrackGateConfig(enabled=True, min_embeds_before_unlocked_cooldown=1))
     pipe = _SplitScriptedPipeline()
@@ -1444,3 +1445,294 @@ def test_track_gate_all_looks_disabled_heartbeat_zero_and_geometric_stage() -> N
         bs = board_geo.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
         gate_geo.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
     assert pipe_geo.recognized_history == [(0,), (0,)]
+
+
+def test_track_gate_unlocked_raw_accepted_does_not_cooldown_starve() -> None:
+    # Add glare across ~15% of the card box so BoardGraph blocks single-frame fast lock
+    # while keeping patch NCC/MAD stable across frames.
+    rgb = _textured_frame()
+    q0 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    b0 = _aabb(q0)
+    bx, by, bw, bh = (int(v) for v in b0)
+    rgb[by + 4 : by + 18, bx + 4 : bx + bw - 4] = 240
+
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, min_consensus_obs=5, min_pool_weight=0.05)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(
+        TrackGateConfig(
+            enabled=True,
+            min_embeds_before_unlocked_cooldown=3,
+            unlocked_retry_sec=10.0,
+        )
+    )
+    pipe = _SplitScriptedPipeline()
+
+    # Frames 0..4 rejected -> enters 10s cooldown (max(3, min_consensus_obs=5) = 5 tries).
+    # Retry at t=12.5 returns raw_accepted=True -> must drop unlocked cooldown so t=13.0 embeds immediately.
+    weak = _make_rec(None, None, top_id="C-1", top_name="Amber Kite", sim=0.45, margin=0.01, accepted=False)
+    strong = _make_rec("C-1", "Amber Kite", sim=0.78, margin=0.20, accepted=True)
+    # Keep frame gaps <= discontinuity_forward_sec (5.0s) so the track stays alive during cooldown.
+    times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 5.5, 9.0, 12.5, 13.0, 13.5, 14.0, 14.5]
+    recs = [weak] * 8 + [strong] * 5
+    for rec in recs:
+        pipe.push_frame((DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),), {0: rec})
+
+    for t_sec in times:
+        tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+
+    # First 5 frames embed, frames at 2.5/5.5/9.0 skip during cooldown, retry at 12.5 accepts and
+    # must NOT reset a 10s sleep: frame at 13.0 embeds immediately and track locks cleanly.
+    assert pipe.recognized_history[:9] == [(0,), (0,), (0,), (0,), (0,), (), (), (), (0,)]
+    assert pipe.recognized_history[9] == (0,)
+    assert any(v.confirmed and v.locked_identity == "C-1" for v in board.live_track_views())
+
+    # Cooldown threshold must also respect board_config.min_consensus_obs when larger than config.
+    board2 = BoardGraph(BoardGraphConfig(tau_single=0.62, delta_single=0.05, min_consensus_obs=3))
+    gate2 = TrackGate(TrackGateConfig(enabled=True, min_embeds_before_unlocked_cooldown=1, unlocked_retry_sec=5.0))
+    pipe2 = _SplitScriptedPipeline()
+    for _ in range(4):
+        pipe2.push_frame((DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),), {0: weak})
+    for idx in range(4):
+        t_sec = idx * 0.5
+        tracked = analyze_tracked_frame(pipe2, rgb, t_sec=t_sec, live_tracks=board2.live_track_views(), board_config=board2.config, gate=gate2)
+        bs = board2.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate2.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+    assert pipe2.recognized_history == [(0,), (0,), (0,), ()]
+
+
+def test_track_gate_occluded_unlocked_spatial_keeps_embedding_until_lock() -> None:
+    rgb = _textured_frame()
+    q_buried = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    q_top = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)  # covers >= partial_occ_thresh of q_buried
+    b_buried = _aabb(q_buried)
+    b_top = _aabb(q_top)
+
+    def _run_spatial_case(buried_rec: Recognition, *, steps: int = 6) -> tuple[list[tuple[int, ...]], BoardGraph]:
+        bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, tau_consensus=0.56, min_consensus_obs=4, min_pool_weight=0.001)
+        board = BoardGraph(bcfg)
+        gate = TrackGate(
+            TrackGateConfig(
+                enabled=True,
+                min_embeds_before_occluded_cooldown=3,
+                unlocked_retry_sec=10.0,
+            )
+        )
+        pipe = _SplitScriptedPipeline(has_spatial=True)
+        top_rec = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
+        for _ in range(steps):
+            pipe.push_frame(
+                (
+                    DetectedCard(index=0, box=b_buried, score=0.95, cls=0, quad=q_buried),
+                    DetectedCard(index=1, box=b_top, score=0.95, cls=0, quad=q_top),
+                ),
+                {0: buried_rec, 1: top_rec},
+            )
+        for idx in range(steps):
+            t_sec = idx * 0.5
+            tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+            bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+            gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+        return pipe.recognized_history, board
+
+    # 1. Spatial-escalated result at or above tau_consensus keeps embedding until consensus lock.
+    rec_sp_ok = _make_rec(None, None, top_id="C-1", top_name="Amber Kite", sim=0.58, margin=0.12, accepted=False)
+    object.__setattr__(rec_sp_ok, "geometric", object())
+    hist_ok, board_ok = _run_spatial_case(rec_sp_ok, steps=6)
+    assert all(0 in h for h in hist_ok[:5])
+    assert any(v.confirmed and v.locked_identity == "C-1" for v in board_ok.live_track_views())
+
+    # 2. Raw-accepted result on a spatial pipeline also stays out of cooldown.
+    rec_raw_ok = _make_rec("C-1", "Amber Kite", sim=0.72, margin=0.18, accepted=True)
+    hist_raw, _ = _run_spatial_case(rec_raw_ok, steps=6)
+    assert all(0 in h for h in hist_raw)
+
+    # 3. Genuinely unreadable buried track (below tau_consensus) still cools down after max(3, min_consensus_obs).
+    #    Frame 0 spawns TENTATIVE (was_occluded=False); frames 1..4 are OCCLUDED_BY (count=1..4); frame 5 skips.
+    rec_sp_low = _make_rec(None, None, top_id="UNK-1", top_name="Unknown", sim=0.42, margin=0.01, accepted=False)
+    object.__setattr__(rec_sp_low, "geometric", object())
+    hist_low, _ = _run_spatial_case(rec_sp_low, steps=6)
+    assert [0 in h for h in hist_low] == [True, True, True, True, True, False]
+
+
+def test_track_gate_unmatched_high_motion_preserves_embedding_in_assoc_radius() -> None:
+    rgb = _textured_frame()
+    q0 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    b0 = _aabb(q0)
+    # Near moved box: center shift 80px / short side 63px = 1.27 (<= 1.6), zero overlap with q0.
+    q_near = _rotated_quad(280.0, 180.0, 63.0, 88.0, 0.0)
+    b_near = _aabb(q_near)
+    # Far box: center shift 300px / 63px = 4.76 (> 1.6), zero overlap with q0.
+    q_far = _rotated_quad(500.0, 180.0, 63.0, 88.0, 0.0)
+    b_far = _aabb(q_far)
+
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True))
+    pipe = _SplitScriptedPipeline()
+    pipe.push_frame((DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),), {0: _make_rec("C-1", "Amber Kite")})
+    tracked0 = analyze_tracked_frame(pipe, rgb, t_sec=0.0, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+    bs0 = board.step(0.0, tracked0.observations, frame_rgb=rgb, frame_size=(640, 360))
+    gate.observe_step(bs0, tracked0.observations, t_sec=0.0, rgb=rgb, recognized_indices=tracked0.recognized_indices, frame_stats=tracked0.stats)
+    views = board.live_track_views()
+    assert views[0].confirmed
+
+    # Create high local luma motion at both unmatched boxes.
+    rgb_motion = rgb.copy()
+    for bx_t in (b_near, b_far):
+        x0, y0, bw, bh = (int(v) for v in bx_t)
+        rgb_motion[y0 : y0 + bh, x0 : x0 + bw] = 255
+
+    det = DetectedFrame(
+        name="move",
+        source="mem",
+        t=0.5,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(
+            DetectedCard(index=0, box=b_near, score=0.95, cls=0, quad=q_near),
+            DetectedCard(index=1, box=b_far, score=0.95, cls=0, quad=q_far),
+        ),
+        detect_ms=1.0,
+    )
+    dec = gate.select_for_recognition(det, t_sec=0.5, rgb=rgb_motion, live_tracks=views, board_config=bcfg)
+    assert 0 in dec.recognize_indices
+    assert 1 not in dec.recognize_indices
+
+    # Verify settled_box also qualifies even when live box has drifted away.
+    shifted_view = dc_replace(views[0], box=b_far, quad=q_far, settled_box=b0, settled_quad=q0)
+    det_near_only = DetectedFrame(
+        name="move-settled",
+        source="mem",
+        t=0.5,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(DetectedCard(index=0, box=b_near, score=0.95, cls=0, quad=q_near),),
+        detect_ms=1.0,
+    )
+    dec_settled = gate.select_for_recognition(det_near_only, t_sec=0.5, rgb=rgb_motion, live_tracks=(shifted_view,), board_config=bcfg)
+    assert dec_settled.recognize_indices == (0,)
+
+
+def test_track_gate_no_spatial_heavy_overlap_probes_and_visible_overlap_heartbeat() -> None:
+    rgb = _textured_frame()
+    q0 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    q_nbr = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)
+    q_hand = _rotated_quad(200.0, 180.0, 110.0, 120.0, 0.0)
+    b0, b_nbr, b_hand = _aabb(q0), _aabb(q_nbr), _aabb(q_hand)
+
+    # 1. Without spatial stage, heavy card overlap on an unlocked track still probes up to
+    #    max(min_embeds_before_occluded_cooldown, min_consensus_obs) before cooling down, while
+    #    hand cover still skips immediately.
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, min_consensus_obs=3)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True, skip_occluded_without_spatial=True, min_embeds_before_occluded_cooldown=3))
+    pipe = _SplitScriptedPipeline(has_spatial=False)
+    weak = _make_rec(None, None, top_id="UNK-1", top_name="Unknown", sim=0.42, margin=0.01, accepted=False)
+    top_rec = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
+    for _ in range(5):
+        pipe.push_frame(
+            (
+                DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+                DetectedCard(index=1, box=b_nbr, score=0.95, cls=0, quad=q_nbr),
+            ),
+            {0: weak, 1: top_rec},
+        )
+    for idx in range(5):
+        t_sec = idx * 0.5
+        tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+    # Frame 0 spawn is TENTATIVE (count=1, was_occluded=False); frames 1..3 are OCCLUDED_BY (count=1..3); frame 4 skips.
+    assert [0 in h for h in pipe.recognized_history] == [True, True, True, True, False]
+
+    # Hand-covered unlocked track on no-spatial pipeline still skips immediately.
+    views_hand = board.live_track_views()
+    det_hand = DetectedFrame(
+        name="hand",
+        source="mem",
+        t=2.5,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(
+            DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+            DetectedCard(index=1, box=b_hand, score=0.92, cls=DETECTOR_HAND_CLASS, quad=q_hand),
+        ),
+        detect_ms=1.0,
+    )
+    dec_hand = gate.select_for_recognition(det_hand, t_sec=2.5, rgb=rgb, live_tracks=views_hand, board_config=bcfg, has_spatial=False)
+    assert 0 not in dec_hand.recognize_indices
+
+    # 2. On no-spatial pipeline, raw_accepted on OCCLUDED_BY unlocked track still cools down (does not loop forever).
+    board_ns = BoardGraph(bcfg)
+    gate_ns = TrackGate(TrackGateConfig(enabled=True, skip_occluded_without_spatial=True, min_embeds_before_occluded_cooldown=3))
+    pipe_ns = _SplitScriptedPipeline(has_spatial=False)
+    raw_ok = _make_rec("C-1", "Amber Kite", sim=0.75, margin=0.20, accepted=True)
+    for _ in range(5):
+        pipe_ns.push_frame(
+            (
+                DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+                DetectedCard(index=1, box=b_nbr, score=0.95, cls=0, quad=q_nbr),
+            ),
+            {0: raw_ok, 1: top_rec},
+        )
+    for idx in range(5):
+        t_sec = idx * 0.5
+        tracked = analyze_tracked_frame(pipe_ns, rgb, t_sec=t_sec, live_tracks=board_ns.live_track_views(), board_config=bcfg, gate=gate_ns)
+        bs = board_ns.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate_ns.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+    assert [0 in h for h in pipe_ns.recognized_history] == [True, True, True, True, False]
+
+    # 3. Locked VISIBLE card under heavy overlap still schedules periodic heartbeats;
+    #    locked OCCLUDED_BY card under heavy overlap does not.
+    bcfg_hb = BoardGraphConfig(tau_single=0.62, delta_single=0.05, min_consensus_obs=3, discontinuity_forward_sec=30.0)
+    board_hb = BoardGraph(bcfg_hb)
+    gate_hb = TrackGate(TrackGateConfig(enabled=True, heartbeat_sec=8.0, hard_heartbeat_sec=20.0, max_heartbeats_per_frame=1))
+    pipe_hb = _SplitScriptedPipeline()
+    pipe_hb.push_frame((DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),), {0: raw_ok})
+    tracked_hb = analyze_tracked_frame(pipe_hb, rgb, t_sec=0.0, live_tracks=board_hb.live_track_views(), board_config=bcfg_hb, gate=gate_hb)
+    bs_hb = board_hb.step(0.0, tracked_hb.observations, frame_rgb=rgb, frame_size=(640, 360))
+    gate_hb.observe_step(bs_hb, tracked_hb.observations, t_sec=0.0, rgb=rgb, recognized_indices=tracked_hb.recognized_indices, frame_stats=tracked_hb.stats)
+
+    primary_vis = board_hb.live_track_views()[0]
+    nbr_view = dc_replace(
+        primary_vis,
+        track_id="neighbor-9",
+        num_id=9,
+        state="VISIBLE",
+        box=b_nbr,
+        settled_box=b_nbr,
+        quad=q_nbr,
+        settled_quad=q_nbr,
+        locked_identity="C-2",
+        locked_card_id="C-2",
+    )
+    det_ov = DetectedFrame(
+        name="ov-hb",
+        source="mem",
+        t=9.0,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(
+            DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+            DetectedCard(index=1, box=b_nbr, score=0.95, cls=0, quad=q_nbr),
+        ),
+        detect_ms=1.0,
+    )
+    dec_vis_ov = gate_hb.select_for_recognition(det_ov, t_sec=9.0, rgb=rgb, live_tracks=(primary_vis, nbr_view), board_config=bcfg_hb)
+    assert 0 in dec_vis_ov.recognize_indices
+    assert dec_vis_ov.stats.heartbeats_run == 1
+
+    primary_occ = dc_replace(primary_vis, state="OCCLUDED_BY", settled_streak=0)
+    dec_occ_ov = gate_hb.select_for_recognition(det_ov, t_sec=9.0, rgb=rgb, live_tracks=(primary_occ, nbr_view), board_config=bcfg_hb)
+    assert 0 not in dec_occ_ov.recognize_indices
+    assert dec_occ_ov.stats.heartbeats_run == 0
