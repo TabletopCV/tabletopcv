@@ -92,9 +92,16 @@ class Detector:
             self.classes = CLASS_NAMES
 
     @classmethod
-    def open(cls, model_path: str | Path, *, providers: Sequence[str] = DEFAULT_PROVIDERS, **settings) -> Detector:
+    def open(
+        cls,
+        model_path: str | Path,
+        *,
+        providers: Sequence[str] = DEFAULT_PROVIDERS,
+        intra_op_threads: int = 2,
+        **settings,
+    ) -> Detector:
         """Open a detector ONNX file. ``settings`` are the keyword arguments of the constructor."""
-        return cls(create_session(model_path, providers=providers), **settings)
+        return cls(create_session(model_path, providers=providers, intra_op_threads=intra_op_threads), **settings)
 
     def raw(self, rgb: np.ndarray) -> tuple[np.ndarray, float]:
         """The model's rows for one RGB frame and the letterbox ratio."""

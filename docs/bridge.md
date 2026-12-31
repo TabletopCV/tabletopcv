@@ -64,6 +64,8 @@ Then open `http://127.0.0.1:8788/desk` and drive frames using **Start Browser Ca
 | `--host HOST` | `127.0.0.1` | Bind address (`0.0.0.0` opt-in only on a trusted LAN). |
 | `--port PORT` | `8788` | TCP listen port. |
 | `--enforce-loopback-host` | off | Enforce the loopback `Host` allowlist even when bound to `0.0.0.0` (recommended inside Docker). |
+| `--no-track-gate` | off | Disable track-gated CPU skipping and re-embed every face on every frame (all-4-look reference mode). |
+| `--threads N` | `min(4, cpu)` | ONNX Runtime CPU intra-op thread count (`1..64`). |
 
 OpenCV is optional when pushing frames over HTTP (`POST /v1/frame`) or using the browser webcam in
 `/desk`.
@@ -126,7 +128,7 @@ spotlights, and are `null` for `namesOnly` packs or missing external IDs.
 ## HTTP API
 
 - `GET /v1/health`: Server status, version, loaded game, capture source, active SSE subscriber
-  count, frame count, and target FPS.
+  count, frame count, target FPS, and `trackGate` skip/latency telemetry.
 - `GET /v1/state`: Current `table.snapshot` `BridgeEventV1` envelope (includes additive
   `suppressedInstances` and `layoutSuggestion`, plus `instanceId` and `suspectOverlay` on cards).
 - `GET /v2/state`: Current V2 `table.snapshot` envelope (`schemaVersion: 2`, `seq`, `tMs`, `tSec`,

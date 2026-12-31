@@ -231,10 +231,13 @@ def load_registry(
     releases: Sequence[str] = (),
     weights_dir: str | Path | None = None,
     providers: Sequence[str] = DEFAULT_PROVIDERS,
+    intra_op_threads: int = 2,
 ) -> ServeRegistry:
     """Load all requested ``--pack`` and ``--release`` targets into a ``ServeRegistry``."""
     if not packs and not releases:
         raise ServeLoadError("pass at least one --pack PATH or --release PATH")
+    if isinstance(intra_op_threads, bool) or not isinstance(intra_op_threads, int) or intra_op_threads < 1:
+        raise ServeLoadError(f"intra_op_threads must be a positive integer, got {intra_op_threads!r}")
 
     slots: list[GameSlot] = []
 
@@ -250,8 +253,8 @@ def load_registry(
         if weights_dir is None:
             raise ServeLoadError("--weights DIR is required when loading a --pack (packs never bundle .onnx models)")
         det_path, rec_path = resolve_weights_dir(weights_dir)
-        shared_detector = Detector.open(det_path, providers=providers)
-        shared_rec_session = create_session(rec_path, providers=providers)
+        shared_detector = Detector.open(det_path, providers=providers, intra_op_threads=intra_op_threads)
+        shared_rec_session = create_session(rec_path, providers=providers, intra_op_threads=intra_op_threads)
         shared_rec_dim = output_width(shared_rec_session)
         shared_lock = threading.Lock()
         shared_det_name = det_path.name
@@ -338,7 +341,7 @@ def load_registry(
                 spec = spec.replacing(spatial=release_dir / "spatial.json")
             elif (release_dir / "spatial.bin").is_file():
                 spec = spec.replacing(spatial=release_dir / "spatial.bin")
-            config = open_configuration(spec)
+            config = open_configuration(spec, intra_op_threads=intra_op_threads)
         except Exception as exc:
             raise ServeLoadError(f"--release {target_path}: {exc}") from None
 

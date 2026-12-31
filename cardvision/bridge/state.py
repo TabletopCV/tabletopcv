@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -19,8 +20,13 @@ import numpy as np
 from cardvision.bridge.art import art_origin, resolve_card_art, validate_art_url
 from cardvision.core.catalog import Catalog
 from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS
-from cardvision.detect.quad import fold_angle_deg, quad_tilt_deg
-from cardvision.infer.board_graph import BoardCandidate, BoardGraph, BoardGraphConfig, BoardObservation
+from cardvision.detect.quad import fold_angle_deg
+from cardvision.infer.board_graph import (
+    BoardGraph,
+    BoardGraphConfig,
+    BoardObservation,
+    observations_from_frame_result,
+)
 from cardvision.infer.pipeline import Card
 from cardvision.infer.table_state import (
     DEFAULT_ANGLE_AGREE_DEG,
@@ -43,6 +49,7 @@ from cardvision.infer.table_state import (
     validate_table_layout,
     wrap_deg_180,
 )
+from cardvision.infer.track_gate import TrackGate, TrackGateConfig, TrackGateStats, analyze_tracked_frame
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
 from cardvision.serve.loader import GameSlot
 
@@ -244,6 +251,9 @@ class BridgeConfig:
     subscriber_queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE
     layout: str = "2p_tb"
     table_roi: NormalizedRect | None = None
+    track_gate: bool = True
+    all_looks: bool = True
+    track_gate_config: TrackGateConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -362,21 +372,35 @@ class BridgeState:
         self._last_auto_spotlight_wall = -1e9
         self._spotlight: _ActiveSpotlight | None = None
 
-        self._board = BoardGraph(
-            BoardGraphConfig(
-                tau_single=float(self._rule.tau),
-                delta_single=float(self._rule.delta),
-                tau_consensus=max(0.0, float(self._rule.tau) - 0.06),
-                delta_consensus=float(self._rule.delta),
-                min_consensus_obs=max(1, int(self.config.min_consensus_obs)),
-                min_raw_sim_for_lock=max(0.0, min(float(self._rule.tau) - 0.08, 0.54)),
-                empty_remove_sec=float(self.config.empty_remove_sec),
-                max_card_occluded_sec=float(self.config.max_card_occluded_sec),
-                max_hand_occluded_sec=float(self.config.max_hand_occluded_sec),
-                discontinuity_forward_sec=float(self.config.discontinuity_forward_sec),
-                record_history=False,
+        self._board_config = BoardGraphConfig(
+            tau_single=float(self._rule.tau),
+            delta_single=float(self._rule.delta),
+            tau_consensus=max(0.0, float(self._rule.tau) - 0.06),
+            delta_consensus=float(self._rule.delta),
+            min_consensus_obs=max(1, int(self.config.min_consensus_obs)),
+            min_raw_sim_for_lock=max(0.0, min(float(self._rule.tau) - 0.08, 0.54)),
+            empty_remove_sec=float(self.config.empty_remove_sec),
+            max_card_occluded_sec=float(self.config.max_card_occluded_sec),
+            max_hand_occluded_sec=float(self.config.max_hand_occluded_sec),
+            discontinuity_forward_sec=float(self.config.discontinuity_forward_sec),
+            record_history=False,
+        )
+        self._board = BoardGraph(self._board_config)
+        self._ident_map = slot.catalog.identities()
+        gate_cfg = (
+            self.config.track_gate_config
+            if self.config.track_gate_config is not None
+            else TrackGateConfig(
+                enabled=bool(self.config.track_gate),
+                all_looks=bool(self.config.all_looks),
             )
         )
+        self._track_gate = TrackGate(gate_cfg)
+        self._track_gate_stats: TrackGateStats = TrackGateStats()
+        self._last_frame_ms: float = 0.0
+        self._total_frame_ms: float = 0.0
+        self._prior_generation: int = 0
+        self._seen_prior_generation: int = 0
         self._table_state = TableStateV2(
             TableLayout.preset(
                 self._table_layout.layout,
@@ -731,6 +755,13 @@ class BridgeState:
 
     def health(self) -> dict[str, Any]:
         with self._lock:
+            mean_ms = round(self._total_frame_ms / self._frame_count, 2) if self._frame_count > 0 else 0.0
+            tg = self._track_gate_stats.to_deterministic_json(
+                enabled=self._track_gate.config.enabled,
+                all_looks=self._track_gate.config.all_looks,
+            )
+            tg["lastFrameMs"] = round(self._last_frame_ms, 2)
+            tg["meanFrameMs"] = mean_ms
             return {
                 "status": "ok",
                 "game": self.slot.game,
@@ -741,66 +772,14 @@ class BridgeState:
                 "frameCount": self._frame_count,
                 "fps": self._fps,
                 "artOrigin": self.allowed_art_origin,
+                "trackGate": tg,
             }
 
     def _build_observation(self, card: Card) -> BoardObservation:
-        if card.cls == DETECTOR_HAND_CLASS:
-            return BoardObservation(
-                det_index=card.index,
-                box=card.box,
-                det_score=float(card.score),
-                cls=DETECTOR_HAND_CLASS,
-                quad=card.quad,
-            )
-        rec = card.recognition
-        candidates: list[BoardCandidate] = []
-        top1_sim = 0.0
-        margin = 0.0
-        raw_accepted = False
-        used_spatial = False
-        embedding: np.ndarray | None = None
-        look = 0
-        if rec is not None:
-            look = int(rec.look)
-            top1_sim = float(rec.similarity)
-            margin = float(rec.margin)
-            raw_accepted = bool(rec.accepted)
-            used_spatial = rec.geometric is not None
-            raw_emb = getattr(rec, "embedding", None)
-            if raw_emb is not None:
-                embedding = np.asarray(raw_emb, dtype=np.float32)
-            source_cands = rec.top_k if rec.top_k else (rec.names or rec.rows)
-            for cand in source_cands:
-                ident = (
-                    self.slot.catalog.identity_of(cand.card_id)
-                    if cand.card_id in self.slot.catalog
-                    else cand.card_id
-                )
-                candidates.append(
-                    BoardCandidate(
-                        identity=ident,
-                        card_id=cand.card_id,
-                        name=cand.name,
-                        similarity=float(cand.similarity),
-                        prior_boost=float(cand.boost_delta or 0.0),
-                    )
-                )
-        tilt = quad_tilt_deg(card.quad) if card.quad is not None else 0.0
-        return BoardObservation(
-            det_index=card.index,
-            box=card.box,
-            det_score=float(card.score),
-            cls=card.cls,
-            quad=card.quad,
-            tilt_deg=tilt,
-            orientation=look,
-            top_candidates=tuple(candidates),
-            top1_sim=top1_sim,
-            margin=margin,
-            raw_accepted=raw_accepted,
-            embedding=embedding,
-            used_spatial_escalation=used_spatial,
-        )
+        return observations_from_frame_result(
+            SimpleNamespace(cards=(card,)),
+            identities=self._ident_map,
+        )[0]
 
     def process_frame(
         self,
@@ -816,31 +795,51 @@ class BridgeState:
             if float(t_sec) < 0.0 or float(t_sec) > MAX_T_SEC:
                 raise ValueError(f"tSec must be between 0 and {MAX_T_SEC:g}")
         with self._frame_lock:
+            frame_started_mono = time.monotonic()
             with self._lock:
+                if t_sec is not None:
+                    resolved_t = float(t_sec)
+                else:
+                    elapsed = max(0.0, frame_started_mono - self._started_mono)
+                    resolved_t = elapsed if self._last_t_sec is None else max(elapsed, self._last_t_sec + 0.05)
                 deck_prior = tuple(self._deck_prior) if self._deck_prior else None
                 allowlist_boost = self._allowlist_boost
                 exclude_rects = self._exclude_rects or None
+                table_roi = self._table_layout.table_roi
                 frame_source = source or self._capture_source
+                live_views = self._board.live_track_views()
+                prior_gen = self._prior_generation
+
+            if prior_gen != self._seen_prior_generation:
+                self._track_gate.invalidate_unlocked()
+                self._seen_prior_generation = prior_gen
 
             with self.slot.lock:
-                result = self.slot.pipeline.analyze(
+                tracked = analyze_tracked_frame(
+                    self.slot.pipeline,
                     rgb,
+                    t_sec=resolved_t,
+                    live_tracks=live_views,
+                    board_config=self._board_config,
+                    gate=self._track_gate,
                     name="bridge-frame",
                     source=frame_source,
+                    identities=self._ident_map,
                     allowlist=deck_prior,
                     allowlist_mode="boost",
                     allowlist_boost=allowlist_boost,
                     top_k=10,
                     exclude_rects=exclude_rects,
+                    table_roi=table_roi,
+                    include_backs_in_obs=False,
+                    all_looks=bool(self._track_gate.config.all_looks),
                 )
 
+            result = tracked.frame_result
             now_wall = time.time()
             now_mono = time.monotonic()
-            observations = [
-                self._build_observation(c)
-                for c in result.cards
-                if c.cls in (DETECTOR_FACE_CLASS, DETECTOR_HAND_CLASS)
-            ]
+            frame_elapsed_ms = (now_mono - frame_started_mono) * 1000.0
+            observations = list(tracked.observations)
             card_by_idx = {c.index: c for c in result.cards}
             fw = float(max(1, result.frame_width))
             fh = float(max(1, result.frame_height))
@@ -867,12 +866,6 @@ class BridgeState:
 
             events: list[BridgeEventV1] = []
             with self._lock:
-                if t_sec is not None:
-                    resolved_t = float(t_sec)
-                else:
-                    elapsed = max(0.0, now_mono - self._started_mono)
-                    resolved_t = elapsed if self._last_t_sec is None else max(elapsed, self._last_t_sec + 0.05)
-
                 exp_ev = self._expire_spotlight_locked(now_wall)
                 if exp_ev is not None:
                     events.append(exp_ev)
@@ -883,6 +876,17 @@ class BridgeState:
                     frame_rgb=rgb,
                     frame_size=(result.frame_width, result.frame_height),
                 )
+                self._track_gate.observe_step(
+                    step,
+                    observations,
+                    t_sec=resolved_t,
+                    rgb=rgb,
+                    recognized_indices=tracked.recognized_indices,
+                    frame_stats=tracked.stats,
+                )
+                self._track_gate_stats = self._track_gate.stats()
+                self._last_frame_ms = frame_elapsed_ms
+                self._total_frame_ms += frame_elapsed_ms
                 table_step = self._table_state.step(
                     step,
                     frame_size=(result.frame_width, result.frame_height),
@@ -1173,6 +1177,8 @@ class BridgeState:
             with self._lock:
                 t_sec = self._last_t_sec
                 self._board.reset()
+                self._track_gate.reset()
+                self._track_gate_stats = self._track_gate.stats()
                 self._track_meta.clear()
                 self._cards = []
                 self._hands = []
@@ -1457,9 +1463,11 @@ class BridgeState:
             if parsed_deck is not None:
                 self._deck_prior = parsed_deck
                 changed["deckPrior"] = list(self._deck_prior)
+                self._prior_generation += 1
             if allowlist_boost is not None:
                 self._allowlist_boost = float(allowlist_boost)
                 changed["allowlistBoost"] = self._allowlist_boost
+                self._prior_generation += 1
             if parsed_rects is not None:
                 self._exclude_rects = parsed_rects
                 changed["excludeRects"] = [[round(v, 4) for v in r] for r in self._exclude_rects]

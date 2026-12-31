@@ -23,7 +23,6 @@ from cardvision.core.constants import DETECTOR_HAND_CLASS
 from cardvision.infer.board_graph import (
     BoardGraph,
     BoardGraphConfig,
-    observations_from_frame_result,
 )
 from cardvision.infer.frames import VideoSupportMissing, read_video
 from cardvision.infer.table_state import (
@@ -35,11 +34,18 @@ from cardvision.infer.table_state import (
     events_to_jsonl,
     validate_normalized_rect,
 )
+from cardvision.infer.track_gate import TrackGate, TrackGateConfig, analyze_tracked_frame
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
 from cardvision.serve.loader import ServeLoadError, load_registry
 
 SUMMARY = "Extract deterministic TableEventV2 JSONL events from a video file."
 LAYOUT_CHOICES: tuple[str, ...] = ("2p_lr", "2p_tb", "solo", "unset")
+MAX_CPU_THREADS = 64
+
+
+def default_cpu_threads() -> int:
+    """Default ONNX Runtime intra-op CPU thread count for video event and bridge runs."""
+    return max(1, min(4, os.cpu_count() or 2))
 
 
 def parse_xywh_rect(raw: str, *, field_name: str) -> NormalizedRect:
@@ -179,6 +185,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="N",
         help="optional positive cap on the number of sampled frames to process",
     )
+    parser.add_argument(
+        "--no-track-gate",
+        action="store_true",
+        help="disable track-gated CPU skip and re-embed every detected face on every frame (all-4 reference mode)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help=f"ONNX Runtime CPU intra-op thread count, 1..{MAX_CPU_THREADS} (default min(4, cpu_count))",
+    )
 
 
 def _clamp01(value: float) -> float:
@@ -237,6 +255,13 @@ def run(args: argparse.Namespace) -> int:
     if args.max_frames is not None and args.max_frames < 1:
         print(f"tabletopcv events: --max-frames must be >= 1, got {args.max_frames}", file=sys.stderr)
         return 1
+    threads = default_cpu_threads() if args.threads is None else args.threads
+    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1 or threads > MAX_CPU_THREADS:
+        print(
+            f"tabletopcv events: --threads must be an integer between 1 and {MAX_CPU_THREADS}, got {args.threads}",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         table_roi = (
@@ -262,6 +287,7 @@ def run(args: argparse.Namespace) -> int:
             packs=(args.pack,) if args.pack else (),
             releases=(args.release,) if args.release else (),
             weights_dir=args.weights,
+            intra_op_threads=threads,
         )
     except ServeLoadError as exc:
         print(f"tabletopcv events: failed\n  - {exc}", file=sys.stderr)
@@ -289,6 +315,8 @@ def run(args: argparse.Namespace) -> int:
         record_history=False,
     )
     board = BoardGraph(board_cfg)
+    gate_enabled = not bool(args.no_track_gate)
+    gate = TrackGate(TrackGateConfig(enabled=gate_enabled, all_looks=True))
     layout = TableLayout.preset(args.layout, table_roi=table_roi, exclude_rects=exclude_rects)
     state = TableStateV2(
         layout,
@@ -304,24 +332,41 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         for frame in read_video(video_path, every=every_sec):
+            live_views = board.live_track_views()
             with slot.lock:
-                result = slot.pipeline.analyze(
+                tracked = analyze_tracked_frame(
+                    slot.pipeline,
                     frame.rgb,
+                    t_sec=float(frame.t),
+                    live_tracks=live_views,
+                    board_config=board_cfg,
+                    gate=gate,
                     name=frame.name,
                     source=video_path.name,
-                    t=float(frame.t),
+                    identities=ident_map,
                     allowlist=deck_prior,
                     allowlist_mode="boost",
                     allowlist_boost=float(args.allowlist_boost),
                     top_k=top_k,
                     exclude_rects=exclude_rects or None,
+                    table_roi=table_roi,
+                    include_backs_in_obs=True,
+                    all_looks=True,
                 )
-            obs = observations_from_frame_result(result, identities=ident_map)
+            result = tracked.frame_result
             board_step = board.step(
                 float(frame.t),
-                obs,
+                tracked.observations,
                 frame_rgb=frame.rgb,
                 frame_size=(result.frame_width, result.frame_height),
+            )
+            gate.observe_step(
+                board_step,
+                tracked.observations,
+                t_sec=float(frame.t),
+                rgb=frame.rgb,
+                recognized_indices=tracked.recognized_indices,
+                frame_stats=tracked.stats,
             )
             table_step = state.step(
                 board_step,
@@ -373,6 +418,7 @@ def run(args: argparse.Namespace) -> int:
             "excludeRects": [[round(v, 4) for v in r] for r in exclude_rects],
             "layoutSuggestion": suggestion.to_json() if suggestion is not None else None,
             "suspectOverlays": len(suspect_instances),
+            "trackGate": gate.stats().to_deterministic_json(enabled=gate_enabled, all_looks=True),
         }
         try:
             _write_summary(args.summary, summary_doc)

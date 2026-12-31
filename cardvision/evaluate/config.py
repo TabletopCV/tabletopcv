@@ -308,7 +308,7 @@ def groups_identities(path: str | Path) -> dict[str, str]:
     return out
 
 
-def open_configuration(spec: Spec) -> Configuration:
+def open_configuration(spec: Spec, *, intra_op_threads: int = 2) -> Configuration:
     """Load a spec's models, bank and catalog, and hash its files.
 
     Raises ``FileNotFoundError`` naming the first file that is missing and ``ValueError`` for
@@ -350,10 +350,12 @@ def open_configuration(spec: Spec) -> Configuration:
             "file": spatial_stage.config.index_path.name,
             "sha256": spatial_stage.config.index_sha256 or file_sha256(spatial_stage.config.index_path),
         }
-    detector = Detector.open(spec.detector, threshold=spec.threshold, hand_threshold=spec.hand_threshold,
-                             nms_iou=spec.nms_iou, max_detections=spec.max_detections, pad=spec.pad)
+    detector = Detector.open(spec.detector, intra_op_threads=intra_op_threads, threshold=spec.threshold,
+                             hand_threshold=spec.hand_threshold, nms_iou=spec.nms_iou,
+                             max_detections=spec.max_detections, pad=spec.pad)
     recognizer = Recognizer.open(spec.recognizer, spec.bank, catalog, spec.rule, contract=spec.contract,
-                                 geometric=stage, spatial=spatial_stage, identities=identities, tilted=spec.tilted)
+                                 intra_op_threads=intra_op_threads, geometric=stage, spatial=spatial_stage,
+                                 identities=identities, tilted=spec.tilted)
     pipeline = Pipeline(detector, recognizer, min_width=spec.min_width, max_width=spec.max_width,
                         min_crop_px=spec.min_crop_px)
     return Configuration(spec=spec, pipeline=pipeline, catalog=catalog, files=files)

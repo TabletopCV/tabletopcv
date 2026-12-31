@@ -475,6 +475,27 @@ class TrackSnapshot:
 
 
 @dataclass(frozen=True)
+class TrackGateView:
+    """Read-only snapshot of one live track used by pre-recognition track gating."""
+
+    num_id: int
+    track_id: str
+    cls: int
+    state: BoardTrackState
+    box: tuple[float, float, float, float]
+    quad: Quad | None
+    settled_box: tuple[float, float, float, float]
+    settled_quad: Quad | None
+    confirmed: bool
+    locked_identity: str | None
+    locked_card_id: str | None
+    lock_confidence: float
+    challenger_streak: int
+    settled_obs_count: int
+    settled_streak: int = 0
+
+
+@dataclass(frozen=True)
 class RemovedTrackRecord:
     """Departure record for a track removed or hidden during ``BoardGraph.step``."""
 
@@ -681,6 +702,30 @@ class BoardGraph:
     def decklist_prior(self) -> tuple[frozenset[str], float, float]:
         """Return a snapshot of ``(identities, boost, offlist_penalty)``."""
         return (self._decklist_identities, self._decklist_boost, self._decklist_offlist_penalty)
+
+    def live_track_views(self) -> tuple[TrackGateView, ...]:
+        """Return deterministic read-only views of all live (non-removed) tracks."""
+        return tuple(
+            TrackGateView(
+                num_id=tr.num_id,
+                track_id=tr.track_id,
+                cls=tr.cls,
+                state=tr.state,
+                box=tr.box,
+                quad=tr.quad,
+                settled_box=tr.settled_box,
+                settled_quad=tr.settled_quad,
+                confirmed=tr.locked_identity is not None,
+                locked_identity=tr.locked_identity,
+                locked_card_id=tr.locked_card_id,
+                lock_confidence=tr.lock_confidence,
+                challenger_streak=tr.challenger_streak,
+                settled_obs_count=tr.settled_obs_count,
+                settled_streak=tr.settled_streak,
+            )
+            for _, tr in sorted(self._tracks.items())
+            if tr.state != "REMOVED"
+        )
 
     def advance_clock(self, t_sec: float) -> None:
         """Advance the internal continuity clock on static-skipped frames."""

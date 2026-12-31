@@ -314,12 +314,19 @@ to `--out FILE` (or stdout when omitted).
 
 - `--layout`: `2p_lr`, `2p_tb`, `solo`, or `unset` (default `unset`).
 - `--table-roi X,Y,W,H`: optional normalized coordinates in `[0, 1]` excluding cards outside the
-  playmat (same `X,Y,W,H` convention as `infer --exclude-rect` and `bridge`).
+  playmat (same `X,Y,W,H` convention as `infer --exclude-rect` and `bridge`). With default
+  track-gating enabled, faces strictly outside the ROI are skipped before recognition;
+  `--no-track-gate` still recognizes them (which can seed match-memory priors for ambiguous
+  in-ROI cards).
 - `--exclude-rect X,Y,W,H`: repeatable normalized exclusion box (e.g. facecam or HUD).
 - `--decklist FILE` and `--allowlist-boost FLOAT`: optional soft decklist prior (`0.0..0.5`).
 - `--include-backs`: track face-down backs in `BoardGraph` so face-to-back flips close instances.
+- `--no-track-gate`: disable track-gated CPU skipping and run unconditional all-4-look recognition
+  on every detected face on every frame (reference mode).
+- `--threads N`: ONNX Runtime CPU intra-op thread count (`1..64`, default `min(4, cpu_count)`).
 - `--summary FILE` (or `-` for stderr): JSON summary containing `video`, `frames`, `events`,
-  `uniqueCards`, `layout`, `tableRoi`, `excludeRects`, `layoutSuggestion`, and `suspectOverlays`.
+  `uniqueCards`, `layout`, `tableRoi`, `excludeRects`, `layoutSuggestion`, `suspectOverlays`, and
+  deterministic `trackGate` skip counters.
 - `--max-frames N`: optional positive cap on sampled frames.
 
 ## `cardvision convert-release`
