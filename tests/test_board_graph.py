@@ -1587,3 +1587,366 @@ def test_board_graph_stacked_spawn_order_independence() -> None:
         assert rev.by_det_index[det_idx].locked_card_id == "CARD-SAME"
         assert fwd.by_det_index[det_idx].lock_confidence == pytest.approx(0.64, abs=1e-6)
         assert rev.by_det_index[det_idx].lock_confidence == pytest.approx(0.64, abs=1e-6)
+
+
+def test_board_graph_high_motion_z_stack_separation_and_rapid_lock_parity() -> None:
+    """High inter-frame pixel diff when Card B lands on Card A must not disable Z-Stack separation."""
+    slot_a = (100.0, 100.0, 100.0, 140.0)
+    slot_b = (102.0, 96.0, 100.0, 140.0)
+    slot_c = (106.0, 92.0, 100.0, 140.0)
+    # 22% corner hand cover on slot_c (within [0.15, 0.40) light-hand window)
+    light_hand = (106.0, 92.0, 50.0, 62.0)
+
+    def _obs(
+        idx: int,
+        box: tuple[float, float, float, float],
+        *,
+        card_id: str,
+        name: str,
+        sim: float,
+        margin: float,
+        axis: int,
+        motion: float = 0.0,
+        glare: float = 0.01,
+        sharp: float = 0.95,
+        haze: float = 0.45,
+        accepted: bool = True,
+    ) -> BoardObservation:
+        emb = np.zeros(8, dtype=np.float32)
+        emb[axis % 8] = 1.0
+        return BoardObservation(
+            det_index=idx,
+            box=box,
+            det_score=0.92,
+            cls=0,
+            top_candidates=(
+                BoardCandidate(identity=name, card_id=card_id, name=name, similarity=sim),
+                BoardCandidate(identity="OTHER", card_id="OTHER", name="Other", similarity=max(0.0, sim - margin)),
+            ),
+            top1_sim=sim,
+            margin=margin,
+            raw_accepted=accepted,
+            embedding=emb,
+            glare_frac=glare,
+            sharpness=sharp,
+            haze_contrast=haze,
+            motion_score=motion,
+        )
+
+    frames: list[tuple[float, list[BoardObservation]]] = [
+        # Frame 0: Card A settles and locks at slot_a.
+        (0.0, [_obs(0, slot_a, card_id="CARD-A", name="Alpha", sim=0.72, margin=0.22, axis=0, motion=0.0)]),
+        # Frame 1: Card B lands directly on Card A with high luma motion (45.0 -> quality_score=0.0).
+        # Z-Stack gate must separate T1 (OCCLUDED_BY T2, box untouched) and lock T2 in MOVING state.
+        (0.5, [_obs(0, slot_b, card_id="CARD-B", name="Beta", sim=0.66, margin=0.14, axis=1, motion=45.0)]),
+        # Frame 2: Card C lands on top of Card B while a corner hand covers ~22% of slot_c.
+        # Light-hand Z-Stack gate must block T1/T2 from absorbing Card C; T2 stays OCCLUDED_BY.
+        (
+            1.0,
+            [
+                _obs(0, slot_c, card_id="CARD-C", name="Gamma", sim=0.78, margin=0.24, axis=2, motion=48.0),
+                BoardObservation(det_index=1, box=light_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS),
+            ],
+        ),
+        # Frame 3: Hand clears and Card C stops moving (first clean stationary frame, streak=1 < 2).
+        # Unlocked T3 locks promptly while staying non-VISIBLE until settle_frames_needed completes.
+        (1.5, [_obs(0, slot_c, card_id="CARD-C", name="Gamma", sim=0.78, margin=0.24, axis=2, motion=4.0)]),
+        # Frame 4: Second clean stationary frame -> T3 settles to VISIBLE.
+        (2.0, [_obs(0, slot_c, card_id="CARD-C", name="Gamma", sim=0.79, margin=0.25, axis=2, motion=3.0)]),
+    ]
+
+    cfg = BoardGraphConfig(tau_single=0.56, delta_single=0.05, tau_consensus=0.50, delta_consensus=0.05)
+    g = BoardGraph(cfg)
+    py_steps = []
+    for t, obs_list in frames:
+        res = g.step(t, obs_list)
+        py_steps.append(
+            {
+                "frameIndex": res.frame_index,
+                "tSec": round(res.t_sec, 4),
+                "discontinuity": res.discontinuity,
+                "tracks": [tr.to_json() for tr in res.tracks],
+            }
+        )
+
+    # Frame 1: T1 stays buried at slot_a; T2 spawns locked to CARD-B in MOVING state (pose still frozen).
+    f1 = {t["trackId"]: t for t in py_steps[1]["tracks"]}
+    assert f1["T1"]["state"] == "OCCLUDED_BY"
+    assert f1["T1"]["occludedBy"] == ["T2"]
+    assert f1["T1"]["box"] == pytest.approx(list(slot_a), abs=1e-3)
+    assert f1["T2"]["lockedCardId"] == "CARD-B"
+    assert f1["T2"]["state"] == "MOVING"
+
+    # Frame 2: T3 spawns for CARD-C under 22% corner hand cover; T1 and T2 stay buried without stealing.
+    f2 = {t["trackId"]: t for t in py_steps[2]["tracks"]}
+    assert f2["T1"]["state"] == "OCCLUDED_BY"
+    assert f2["T2"]["state"] == "OCCLUDED_BY"
+    assert f2["T3"]["state"] == "OCCLUDED_BY"
+    assert f2["T3"]["lockedCardId"] is None  # hand cover never single-frame fast-locks
+
+    # Frame 3: First clean stationary frame locks T3 while holding state non-VISIBLE until streak=2.
+    f3 = {t["trackId"]: t for t in py_steps[3]["tracks"]}
+    assert f3["T3"]["lockedCardId"] == "CARD-C"
+    assert f3["T3"]["state"] == "OCCLUDED_BY"
+
+    # Frame 4: Second clean stationary frame promotes T3 to VISIBLE.
+    f4 = {t["trackId"]: t for t in py_steps[4]["tracks"]}
+    assert f4["T3"]["lockedCardId"] == "CARD-C"
+    assert f4["T3"]["state"] == "VISIBLE"
+
+    # Verify exact Python <-> TypeScript parity when browser bundle is built.
+    bundle = Path(__file__).resolve().parents[1] / "browser" / "dist" / "cardvision.js"
+    if not bundle.exists() or shutil.which("node") is None:
+        return
+    js_frames = [
+        {
+            "t": t,
+            "obs": [
+                {
+                    "detIndex": o.det_index,
+                    "box": list(o.box),
+                    "detScore": o.det_score,
+                    "cls": o.cls,
+                    "topCandidates": [
+                        {"identity": c.identity, "cardId": c.card_id, "name": c.name, "similarity": c.similarity}
+                        for c in o.top_candidates
+                    ],
+                    "top1Sim": o.top1_sim,
+                    "margin": o.margin,
+                    "rawAccepted": o.raw_accepted,
+                    "glareFrac": o.glare_frac,
+                    "sharpness": o.sharpness,
+                    "hazeContrast": o.haze_contrast,
+                    "motionScore": o.motion_score,
+                    "embedding": o.embedding.tolist() if o.embedding is not None else None,
+                }
+                for o in obs_list
+            ],
+        }
+        for t, obs_list in frames
+    ]
+    script = f"""
+import {{ BoardGraph, trackSnapshotToJson }} from {json.dumps(bundle.as_uri())};
+const frames = {json.dumps(js_frames)};
+const g = new BoardGraph({{ tauSingle: 0.56, deltaSingle: 0.05, tauConsensus: 0.5, deltaConsensus: 0.05 }});
+const steps = frames.map((f) => {{
+  const res = g.step(f.t, f.obs);
+  return {{
+    frameIndex: res.frameIndex,
+    tSec: Math.round(res.tSec * 10000) / 10000,
+    discontinuity: res.discontinuity,
+    tracks: res.tracks.map(trackSnapshotToJson),
+  }};
+}});
+console.log(JSON.stringify(steps));
+"""
+    proc = subprocess.run(["node", "--input-type=module"], input=script, capture_output=True, text=True, check=True)
+    ts_steps = json.loads(proc.stdout)
+    assert len(ts_steps) == len(py_steps)
+    for ts_step, py_step in zip(ts_steps, py_steps, strict=True):
+        assert len(ts_step["tracks"]) == len(py_step["tracks"])
+        for ts_t, py_t in zip(ts_step["tracks"], py_step["tracks"], strict=True):
+            for key in ts_t:
+                if key in ("box", "tSec", "lockConfidence", "qualityScore", "overlapFrac", "motionScore"):
+                    assert ts_t[key] == pytest.approx(py_t[key], abs=1.01e-3)
+                else:
+                    assert ts_t[key] == py_t[key], f"mismatch on {key}: {ts_t[key]!r} vs {py_t[key]!r}"
+
+
+def test_board_graph_light_corner_hand_consensus_and_negative_guards() -> None:
+    """Light corner hand cover (<40%) locks via consensus on slam-dunk reads, never on noisy/heavy cover."""
+    slot = (100.0, 100.0, 100.0, 140.0)
+    light_hand = (100.0, 100.0, 50.0, 70.0)  # covers 25% of slot
+    heavy_hand = (100.0, 100.0, 80.0, 90.0)  # covers 51.4% of slot (>= 40%)
+
+    def _obs(sim: float, margin: float, *, motion: float = 45.0, glare: float = 0.12) -> BoardObservation:
+        emb = np.zeros(8, dtype=np.float32)
+        emb[4] = 1.0
+        return BoardObservation(
+            det_index=0,
+            box=slot,
+            det_score=0.91,
+            cls=0,
+            top_candidates=(
+                BoardCandidate(identity="Clairvoyance", card_id="OGN-097", name="Clairvoyance", similarity=sim),
+                BoardCandidate(identity="Other", card_id="OGN-001", name="Other", similarity=max(0.0, sim - margin)),
+            ),
+            top1_sim=sim,
+            margin=margin,
+            raw_accepted=True,
+            embedding=emb,
+            glare_frac=glare,
+            sharpness=0.95,
+            haze_contrast=0.65,
+            motion_score=motion,
+        )
+
+    cfg = BoardGraphConfig(tau_single=0.56, delta_single=0.05, tau_consensus=0.50, delta_consensus=0.05, min_consensus_obs=3)
+
+    # 1. Three consecutive slam-dunk reads under 25% corner hand cover lock on frame 3 (never frame 1 or 2).
+    g_ok = BoardGraph(cfg)
+    s0 = g_ok.step(0.0, [_obs(0.80, 0.27), BoardObservation(det_index=1, box=light_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    s1 = g_ok.step(0.5, [_obs(0.86, 0.34), BoardObservation(det_index=1, box=light_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    s2 = g_ok.step(1.0, [_obs(0.82, 0.32), BoardObservation(det_index=1, box=light_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert s0.tracks[0].locked_card_id is None
+    assert s1.tracks[0].locked_card_id is None
+    assert s2.tracks[0].locked_card_id == "OGN-097"
+    assert s2.tracks[0].state == "MOVING"  # pose/seat stay frozen until hand releases and card settles
+
+    # 2. Moderate confidence below tau_single + 0.14 (0.66 < 0.70) must NOT lock under hand cover.
+    g_mod = BoardGraph(cfg)
+    for k in range(5):
+        sm = g_mod.step(k * 0.5, [_obs(0.66, 0.20), BoardObservation(det_index=1, box=light_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert sm.tracks[0].locked_card_id is None
+
+    # 3. Heavy hand cover (>= 40%) must NEVER lock without spatial escalation even at 0.88 similarity.
+    g_heavy = BoardGraph(cfg)
+    for k in range(5):
+        sh = g_heavy.step(k * 0.5, [_obs(0.88, 0.35), BoardObservation(det_index=1, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert sh.tracks[0].locked_card_id is None
+
+    # 4. Z-Stack negative guards:
+    #    (a) heavy hand cover (>= 40%) blocks Z-Stack separation so locked track stays intact;
+    #    (b) light hand cover with glare > 0.12 blocks Z-Stack separation;
+    #    (c) high-glare landing card blocks single-frame fast-lock even when unobstructed.
+    g_guard = BoardGraph(cfg)
+    g_guard.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    other_emb = np.zeros(8, dtype=np.float32)
+    other_emb[7] = 1.0
+    other_obs = BoardObservation(
+        det_index=0,
+        box=slot,
+        det_score=0.92,
+        cls=0,
+        top_candidates=(
+            BoardCandidate(identity="Different", card_id="DIFF-1", name="Different", similarity=0.86),
+            BoardCandidate(identity="Other", card_id="OGN-001", name="Other", similarity=0.50),
+        ),
+        top1_sim=0.86,
+        margin=0.36,
+        raw_accepted=True,
+        embedding=other_emb,
+        glare_frac=0.01,
+        sharpness=0.95,
+        haze_contrast=0.55,
+        motion_score=45.0,
+    )
+    s_heavy_split = g_guard.step(0.5, [other_obs, BoardObservation(det_index=1, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert len(s_heavy_split.tracks) == 1
+    assert s_heavy_split.tracks[0].locked_card_id == "OGN-097"
+
+    g_glare_lh = BoardGraph(cfg)
+    g_glare_lh.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    glare_other = BoardObservation(
+        det_index=0,
+        box=slot,
+        det_score=0.92,
+        cls=0,
+        top_candidates=other_obs.top_candidates,
+        top1_sim=0.86,
+        margin=0.36,
+        raw_accepted=True,
+        embedding=other_emb,
+        glare_frac=0.18,
+        sharpness=0.95,
+        haze_contrast=0.55,
+        motion_score=45.0,
+    )
+    s_glare_lh = g_glare_lh.step(0.5, [glare_other, BoardObservation(det_index=1, box=light_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert len(s_glare_lh.tracks) == 1
+    assert s_glare_lh.tracks[0].locked_card_id == "OGN-097"
+
+    g_glare_land = BoardGraph(cfg)
+    g_glare_land.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    s_glare_land = g_glare_land.step(0.5, [glare_other])
+    t2_glare = next(t for t in s_glare_land.tracks if t.track_id == "T2")
+    assert t2_glare.locked_card_id is None
+
+    # 5. Clean 15% corner hand cover (glare=0, det=1.0 -> 0.65 * static_qual > 0.50) must STILL cap
+    #    pooled quality at 0.49 so single-frame fast-lock never fires under hand cover.
+    tiny_corner_hand = (100.0, 100.0, 30.0, 70.0)  # covers exactly 15% of slot
+    g_cap = BoardGraph(cfg)
+    clean_corner_obs = BoardObservation(
+        det_index=0,
+        box=slot,
+        det_score=1.0,
+        cls=0,
+        top_candidates=(
+            BoardCandidate(identity="Clairvoyance", card_id="OGN-097", name="Clairvoyance", similarity=0.88),
+            BoardCandidate(identity="Other", card_id="OGN-001", name="Other", similarity=0.50),
+        ),
+        top1_sim=0.88,
+        margin=0.38,
+        raw_accepted=True,
+        embedding=np.array([0, 0, 0, 0, 1, 0, 0, 0], dtype=np.float32),
+        glare_frac=0.0,
+        sharpness=1.0,
+        haze_contrast=0.65,
+        motion_score=45.0,
+    )
+    c0 = g_cap.step(0.0, [clean_corner_obs, BoardObservation(det_index=1, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    c1 = g_cap.step(0.5, [clean_corner_obs, BoardObservation(det_index=1, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    c2 = g_cap.step(1.0, [clean_corner_obs, BoardObservation(det_index=1, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert c0.tracks[0].locked_card_id is None
+    assert c1.tracks[0].locked_card_id is None
+    assert c2.tracks[0].locked_card_id == "OGN-097"
+
+    # 6. Light corner hand cover with >= 15% card overlap must NOT accumulate light-hand belief.
+    overlap_neighbor = (180.0, 100.0, 100.0, 140.0)  # covers 20% of slot
+    g_ov = BoardGraph(cfg)
+    for k in range(5):
+        s_ov = g_ov.step(
+            k * 0.5,
+            [
+                clean_corner_obs,
+                BoardObservation(det_index=1, box=overlap_neighbor, det_score=0.92, cls=0, motion_score=0.0),
+                BoardObservation(det_index=2, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS),
+            ],
+        )
+    assert s_ov.by_det_index[0].locked_card_id is None
+
+    # 7. Adjacent 0%-overlap high-motion card next to a locked track must NOT bypass motion gating
+    #    via z_stack_blocked_oids (both beside a VISIBLE track and an OCCLUDED_BY track).
+    g_adj = BoardGraph(cfg)
+    g_adj.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    adj_slot = (205.0, 100.0, 100.0, 140.0)  # 0% overlap with slot, dist_norm = 1.05 <= 1.15
+    adj_obs = BoardObservation(
+        det_index=1,
+        box=adj_slot,
+        det_score=0.92,
+        cls=0,
+        top_candidates=other_obs.top_candidates,
+        top1_sim=0.86,
+        margin=0.36,
+        raw_accepted=True,
+        embedding=other_emb,
+        glare_frac=0.01,
+        sharpness=0.95,
+        haze_contrast=0.55,
+        motion_score=45.0,
+    )
+    s_adj = g_adj.step(0.5, [_obs(0.84, 0.30, motion=0.0, glare=0.01), adj_obs])
+    assert s_adj.by_det_index[1].state == "TENTATIVE"
+    assert s_adj.by_det_index[1].locked_card_id is None
+
+    g_adj_occ = BoardGraph(cfg)
+    g_adj_occ.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    g_adj_occ.step(0.2, [BoardObservation(det_index=0, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    far_adj_obs = BoardObservation(
+        det_index=1,
+        box=(250.0, 100.0, 100.0, 140.0),  # 0% overlap, dist_norm = 1.50 <= 1.60
+        det_score=0.92,
+        cls=0,
+        top_candidates=other_obs.top_candidates,
+        top1_sim=0.86,
+        margin=0.36,
+        raw_accepted=True,
+        embedding=other_emb,
+        glare_frac=0.01,
+        sharpness=0.95,
+        haze_contrast=0.55,
+        motion_score=45.0,
+    )
+    s_adj_occ = g_adj_occ.step(0.5, [BoardObservation(det_index=0, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS), far_adj_obs])
+    assert s_adj_occ.by_det_index[1].state == "TENTATIVE"
+    assert s_adj_occ.by_det_index[1].locked_card_id is None

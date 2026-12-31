@@ -22,6 +22,7 @@ const LUMA_MAX_W = 160;
 const LUMA_MAX_H = 90;
 const QUAL_GRID = 32;
 const REF_STEP_DT_SEC = 0.2;
+const LIGHT_HAND_MAX_COVER = 0.4;
 
 /** Pixel-space `[x, y, width, height]` bounding box. */
 export type PixelBox = readonly [number, number, number, number];
@@ -550,6 +551,7 @@ interface ResolvedObs {
   handCoverFrac: number;
   motionScore: number;
   qualityScore: number;
+  staticQualityScore: number;
   unoverlappedQualityScore: number;
 }
 
@@ -1278,9 +1280,11 @@ export class BoardGraph {
       const hazeContrast = obs.hazeContrast ?? autoH;
       const motionScore = obs.motionScore !== undefined ? obs.motionScore : boxMotionLuma(obs.box, prevLuma, curLuma);
       let qualityScore: number;
+      let staticQualityScore: number;
       let unoverlappedQualityScore: number;
       if (obs.qualityScore !== undefined) {
         qualityScore = obs.qualityScore;
+        staticQualityScore = qualityScore;
         unoverlappedQualityScore = qualityScore;
       } else {
         const visFactor = Math.max(0, 1 - 1.2 * Math.max(ovFrac, handCov));
@@ -1290,7 +1294,8 @@ export class BoardGraph {
         const sharpFactor = 0.2 + 0.8 * sharpness;
         const hazeFactor = 0.4 + 0.6 * Math.min(1, hazeContrast / 0.55);
         const detFactor = Math.min(1, Math.max(0.2, obs.detScore));
-        qualityScore = visFactor * motionFactor * glareFactor * sharpFactor * hazeFactor * detFactor;
+        staticQualityScore = visFactor * glareFactor * sharpFactor * hazeFactor * detFactor;
+        qualityScore = staticQualityScore * motionFactor;
         unoverlappedQualityScore = 0.65 * visNoCard * motionFactor * glareFactor * sharpFactor * hazeFactor * detFactor;
       }
       return {
@@ -1309,6 +1314,7 @@ export class BoardGraph {
         handCoverFrac: handCov,
         motionScore,
         qualityScore,
+        staticQualityScore,
         unoverlappedQualityScore,
       };
     });
@@ -1361,6 +1367,63 @@ export class BoardGraph {
   private stackedPoolRo(ro: ResolvedObs, isCleanTop: boolean): ResolvedObs {
     if (!isCleanTop) return ro;
     const effQual = Math.max(ro.qualityScore, ro.unoverlappedQualityScore);
+    if (effQual === ro.qualityScore) return ro;
+    return { ...ro, qualityScore: effQual };
+  }
+
+  private shouldZStackSeparate(tr: InternalTrack, ro: ResolvedObs): boolean {
+    const obsTopIdent = ro.topCandidates[0]?.identity ?? null;
+    if (tr.lockedIdentity === null || !ro.rawAccepted || obsTopIdent === null || obsTopIdent === tr.lockedIdentity) {
+      return false;
+    }
+    if (ro.handCoverFrac < this.config.handCoverThresh) {
+      if (ro.obs.embedding && tr.appearanceEma) {
+        const cSim = dotVec(tr.appearanceEma, ro.obs.embedding);
+        return ro.staticQualityScore >= 0.2 && cSim < 0.56;
+      }
+      return ro.staticQualityScore >= 0.35 && ro.top1Sim >= this.config.tauSingle && ro.margin >= this.config.deltaSingle;
+    }
+    if (ro.handCoverFrac < LIGHT_HAND_MAX_COVER) {
+      if (ro.staticQualityScore < 0.2 || ro.glareFrac > 0.12 || ro.sharpness < 0.4 || ro.hazeContrast < 0.25) {
+        return false;
+      }
+      const [, rawSim, rawMargin] = unboostedTop1(ro.obs);
+      if (ro.obs.embedding && tr.appearanceEma) {
+        const cSim = dotVec(tr.appearanceEma, ro.obs.embedding);
+        return (
+          cSim < 0.45 &&
+          rawSim >= this.config.tauSingle + 0.06 &&
+          rawMargin >= this.config.deltaSingle + 0.05
+        );
+      }
+      return rawSim >= this.config.tauSingle + 0.1 && rawMargin >= this.config.deltaSingle + 0.1;
+    }
+    return false;
+  }
+
+  private isCleanLightHandRead(ro: ResolvedObs): boolean {
+    if (
+      ro.cls !== 0 ||
+      ro.topCandidates.length === 0 ||
+      !ro.rawAccepted ||
+      ro.handCoverFrac < this.config.handCoverThresh ||
+      ro.handCoverFrac >= LIGHT_HAND_MAX_COVER ||
+      ro.overlapFrac >= 0.15
+    ) {
+      return false;
+    }
+    const [, rawSim, rawMargin] = unboostedTop1(ro.obs);
+    return (
+      rawSim >= this.config.tauSingle + 0.14 &&
+      rawMargin >= this.config.deltaSingle + 0.1 &&
+      ro.glareFrac <= 0.2 &&
+      ro.sharpness >= 0.45 &&
+      ro.hazeContrast >= 0.3
+    );
+  }
+
+  private lightHandPoolRo(ro: ResolvedObs): ResolvedObs {
+    const effQual = Math.min(0.49, Math.max(ro.qualityScore, 0.65 * ro.staticQualityScore));
     if (effQual === ro.qualityScore) return ro;
     return { ...ro, qualityScore: effQual };
   }
@@ -1436,6 +1499,7 @@ export class BoardGraph {
       .sort((a, b) => a - b);
 
     const matchedOids = new Set<number>();
+    const zStackBlockedOids = new Set<number>();
     const detToTid = new Map<number, number>();
     const frameNewlySeen = new Set<string>();
 
@@ -1457,19 +1521,11 @@ export class BoardGraph {
           if (bestIou < 0.08 && distNorm > maxDist) continue;
 
           const obsTopIdent = ro.topCandidates[0]?.identity ?? null;
-          if (
-            ro.handCoverFrac < this.config.handCoverThresh &&
-            tr.lockedIdentity !== null &&
-            ro.rawAccepted &&
-            obsTopIdent !== null &&
-            obsTopIdent !== tr.lockedIdentity
-          ) {
-            if (obs.embedding && tr.appearanceEma) {
-              const cSim = dotVec(tr.appearanceEma, obs.embedding);
-              if (ro.qualityScore >= 0.2 && cSim < 0.56) continue;
-            } else if (ro.qualityScore >= 0.35 && ro.top1Sim >= this.config.tauSingle && ro.margin >= this.config.deltaSingle) {
-              continue;
+          if (this.shouldZStackSeparate(tr, ro)) {
+            if (bestIou >= 0.08 || coverFrac(tr.settledBox, obs.box, tr.settledQuad, obs.quad) >= this.config.buriedCoverThresh) {
+              zStackBlockedOids.add(oi);
             }
+            continue;
           }
 
           let appBonus = 0;
@@ -1494,7 +1550,7 @@ export class BoardGraph {
     //    classify heavy-overlap bleed against resolvedByDet and pre-existing locked tracks
     //    so spawn order cannot affect belief updates).
     const preSpawnDetToTid = new Map<number, number>(detToTid);
-    const spawned: Array<[InternalTrack, ResolvedObs]> = [];
+    const spawned: Array<[number, InternalTrack, ResolvedObs]> = [];
     for (let oi = 0; oi < resolved.length; oi++) {
       if (matchedOids.has(oi)) continue;
       const ro = resolved[oi]!;
@@ -1545,10 +1601,10 @@ export class BoardGraph {
       };
       this.tracks.set(numId, tr);
       detToTid.set(obs.detIndex, numId);
-      spawned.push([tr, ro]);
+      spawned.push([oi, tr, ro]);
     }
 
-    for (const [tr, ro] of spawned) {
+    for (const [oi, tr, ro] of spawned) {
       const obs = ro.obs;
       if (
         ro.motionScore < this.config.motionHandThresh &&
@@ -1564,6 +1620,9 @@ export class BoardGraph {
         tr.occludedBy = ["HAND"];
         tr.occludedByTrackIds = [];
         tr.occlusionReasons = ["HAND"];
+        if (this.isCleanLightHandRead(ro)) {
+          this.updateBelief(tr, this.lightHandPoolRo(ro), tSec, frameSize, frameNewlySeen);
+        }
       } else if (
         ro.motionScore < this.config.motionHandThresh &&
         ro.overlapFrac >= this.config.partialOccThresh &&
@@ -1580,6 +1639,19 @@ export class BoardGraph {
               tr.settledThumb = boxThumb8x8(obs.box, curLuma);
             }
           }
+        }
+      } else if (
+        zStackBlockedOids.has(oi) &&
+        ro.overlapFrac < 0.15 &&
+        ro.handCoverFrac < this.config.handCoverThresh
+      ) {
+        const zRo: ResolvedObs = { ...ro, qualityScore: Math.max(ro.qualityScore, ro.staticQualityScore) };
+        this.updateBelief(tr, zRo, tSec, frameSize, frameNewlySeen);
+        if (tr.lockedIdentity !== null) {
+          tr.state = "MOVING";
+          tr.occludedBy = ["HAND/MOTION"];
+          tr.occludedByTrackIds = [];
+          tr.occlusionReasons = ["MOTION"];
         }
       }
     }
@@ -1705,6 +1777,9 @@ export class BoardGraph {
         if (isHandCovered) {
           tr.occludedBy = ["HAND"];
           tr.occlusionReasons = ["HAND"];
+          if (tr.lockedIdentity === null && this.isCleanLightHandRead(ro)) {
+            this.updateBelief(tr, this.lightHandPoolRo(ro), tSec, frameSize, frameNewlySeen);
+          }
         } else if (ro.motionScore >= this.config.motionHandThresh) {
           tr.occludedBy = ["HAND/MOTION"];
           tr.occlusionReasons = ["MOTION"];
@@ -1718,7 +1793,11 @@ export class BoardGraph {
         tr.occludedByTrackIds = [];
         tr.occlusionReasons = ["HAND"];
         tr.settledStreak = 0;
-        if (tr.lockedIdentity === null && ro.usedSpatialEscalation) this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
+        if (tr.lockedIdentity === null && ro.usedSpatialEscalation) {
+          this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
+        } else if (tr.lockedIdentity === null && this.isCleanLightHandRead(ro)) {
+          this.updateBelief(tr, this.lightHandPoolRo(ro), tSec, frameSize, frameNewlySeen);
+        }
       } else if (isHeavyOverlap) {
         const [canUpd, isCleanTop] = this.classifyHeavyOverlap(ro, resolvedByDet, detToTid);
         if (tr.lockedIdentity === null && canUpd) {
@@ -1755,6 +1834,8 @@ export class BoardGraph {
         } else if (tr.state === "TENTATIVE") {
           this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
           if (tr.lockedIdentity !== null || tr.cls !== 0) tr.state = "VISIBLE";
+        } else if (tr.lockedIdentity === null) {
+          this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
         }
       }
     }
