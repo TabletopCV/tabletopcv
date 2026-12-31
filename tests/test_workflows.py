@@ -334,10 +334,13 @@ def test_the_pages_workflow_tests_first_and_deploys_with_the_least_permissions()
     assert "secrets." not in text
     # A push to main and a run by hand; never a pull request.
     assert "on:\n  push:\n    branches: [main]\n  workflow_dispatch:\n\n" in text and "pull_request" not in text
-    assert [line.strip() for line in text.splitlines() if line.strip().startswith("uses: ") or line.startswith("      - uses: ")] == [
-        f"- uses: {CHECKOUT}", f"- uses: {SETUP_NODE}", f"- uses: {SETUP_PYTHON}",
-        f"- uses: {UPLOAD_PAGES}",
-        f"uses: {DEPLOY_PAGES}"]
+    assert pinned_actions(text) == [
+        "- uses: actions/checkout",
+        "- uses: actions/setup-node",
+        "- uses: actions/setup-python",
+        "- uses: actions/upload-pages-artifact",
+        "uses: actions/deploy-pages",
+    ]
     # Read-only at the top; Pages read for the check; Pages write and the OIDC token for the deploy job only.
     lines = text.splitlines()
     granted = []
@@ -411,23 +414,41 @@ QUICKSTART_WSL = ("Let the user run sudo, as the user Ubuntu asks for on its fir
                   "Prepare Ubuntu with the quickstart's blocks for Windows", "Clone the repository into the Linux home",
                   "Run the beginner path as the documents write it, and open the demo from Windows")
 QUICKSTART_GATE = "Every selected check passed"
-SETUP_WSL = "Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4"
-CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
-SETUP_NODE = "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0"
-SETUP_PYTHON = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0"
-UPLOAD_PAGES = "actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0"
-DEPLOY_PAGES = "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1"
+PINNED_USES_RE = re.compile(r"^(?P<prefix>- )?uses: (?P<action>[\w.-]+/[\w./-]+)@[0-9a-f]{40} # v\d+(?:\.\d+){1,2}$")
+
+
+def pinned_actions(text: str) -> list[str]:
+    """Ordered ``(- )?uses: org/action`` lines from a workflow, asserting every entry is pinned
+    to a full 40-hex commit SHA with a ``# vX.Y(.Z)`` version comment."""
+    found: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if "uses: " not in line or line.startswith("#"):
+            continue
+        match = PINNED_USES_RE.fullmatch(line)
+        assert match, f"action is not pinned to a 40-hex commit with version comment: {line}"
+        found.append(f"{match.group('prefix') or ''}uses: {match.group('action')}")
+    return found
 
 
 def test_every_workflow_step_is_pinned_to_a_full_commit_with_its_version_beside_it():
     """A tag or a branch can be moved to other code after review; a full commit cannot. Dependabot
     keeps the pins current and the comment says which release each is."""
+    pins_by_action: dict[str, set[str]] = {}
     for path in sorted(WORKFLOWS.glob("*.yml")):
         for line in path.read_text(encoding="utf-8").splitlines():
             if "uses: " not in line or line.lstrip().startswith("#"):
                 continue
             target = line.split("uses: ", 1)[1]
             assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+){1,2}", target), f"{path.name}: {target}"
+            action, pin = target.split("@", 1)
+            pins_by_action.setdefault(action, set()).add(pin)
+    inconsistent = {action: sorted(pins) for action, pins in pins_by_action.items() if len(pins) > 1}
+    assert inconsistent == {}, f"workflows disagree on pinned commit for action(s): {inconsistent}"
+    with pytest.raises(AssertionError):
+        pinned_actions("      - uses: actions/checkout@v7\n")
+    with pytest.raises(AssertionError):
+        pinned_actions("      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n")
 
 
 def test_the_quickstart_workflow_runs_the_documents_beginner_path_on_linux_and_in_wsl():
@@ -454,9 +475,13 @@ def test_the_quickstart_workflow_runs_the_documents_beginner_path_on_linux_and_i
     assert "runs-on: ubuntu-24.04" in text and "runs-on: ubuntu-latest" not in text and "runs-on: windows-latest" in text
     assert "          distribution: Ubuntu-24.04\n          wsl-version: 2\n" in text
     assert "    defaults:\n      run:\n        shell: wsl-bash {0}\n" in text
-    used = [line.strip() for line in text.splitlines() if "uses: " in line]
-    assert used == [f"- uses: {CHECKOUT}", f"- uses: {CHECKOUT}", f"- uses: {SETUP_NODE}",
-                    f"- uses: {CHECKOUT}", f"- uses: {SETUP_WSL} # v7.2.0"]
+    assert pinned_actions(text) == [
+        "- uses: actions/checkout",
+        "- uses: actions/checkout",
+        "- uses: actions/setup-node",
+        "- uses: actions/checkout",
+        "- uses: Vampire/setup-wsl",
+    ]
 
 
 def test_the_wsl_job_has_no_second_try_and_fails_fast():
@@ -464,11 +489,16 @@ def test_the_wsl_job_has_no_second_try_and_fails_fast():
     hour: WSL is set up once, with a limit of 5 minutes, and the job stops after 15."""
     text = (WORKFLOWS / "quickstart.yml").read_text(encoding="utf-8")
     job = text.split("\n  windows-wsl:\n", 1)[1].split("\n  gate:\n", 1)[0]
-    assert "continue-on-error" not in text and "outcome" not in text and text.count(SETUP_WSL) == 1
+    assert "continue-on-error" not in text and "outcome" not in text and text.count("Vampire/setup-wsl@") == 1
     assert job.startswith("    name: Beginner path on Windows, in Ubuntu under WSL 2\n    needs: scope\n"
                           "    if: needs.scope.outputs.run == 'true'\n    runs-on: windows-latest\n"
                           "    timeout-minutes: 15\n")
-    assert f"      - uses: {SETUP_WSL} # v7.2.0\n        timeout-minutes: 5\n        with:\n" in job
+    assert re.search(
+        r"^      - uses: Vampire/setup-wsl@[0-9a-f]{40} # v\d+(?:\.\d+){1,2}\n"
+        r"        timeout-minutes: 5\n        with:\n",
+        job,
+        re.MULTILINE,
+    )
 
 
 def test_the_wsl_job_checks_dns_before_the_quickstart_downloads_anything():
@@ -536,9 +566,14 @@ def test_the_release_workflow_decides_before_it_creates_or_dispatches_and_holds_
             granted.append(sorted(block))
     assert granted == [["contents: read"], ["actions: write", "contents: write"]]
     assert "id-token" not in text and "environment:" not in text and "pip install" not in text and "secrets." not in text
-    # The only action is the checkout, pinned to the commit the other workflows pin.
-    assert [line.strip() for line in lines if "uses: " in line] == [f"- uses: {CHECKOUT}"]
-    assert f"      - uses: {CHECKOUT}\n        with:\n          persist-credentials: false\n" in text
+    # The only action is checkout, pinned to a full commit SHA with credentials disabled.
+    assert pinned_actions(text) == ["- uses: actions/checkout"]
+    assert re.search(
+        r"^      - uses: actions/checkout@[0-9a-f]{40} # v\d+(?:\.\d+){1,2}\n"
+        r"        with:\n          persist-credentials: false\n",
+        text,
+        re.MULTILINE,
+    )
     # The decision comes first; every create and dispatch follows it and runs only on its outputs.
     steps = steps_of("release.yml")
     names = list(steps)
