@@ -4,8 +4,11 @@
 Supports 3 classes (``face``, ``back``, ``hand``) with:
   - an 8-channel scale-invariant corner branch (``head.quad_preds``) decoded in-graph to
     letterbox canvas pixels (``13 + C`` columns: ``cx, cy, w, h, x0..y3, obj, cls_*``);
-  - 180-degree permutation-invariant Smooth-L1 corner loss (4-way for near-square or hand quads)
-    plus enclosing-AABB GIoU auxiliary loss;
+  - permutation-invariant Smooth-L1 corner loss (2-way 0/180 deg for rectangular cards, 4-way
+    for hands and near-square cards gated by ``square_aspect_thresh``), per-FPN-level balanced
+    quad normalization across strides (8, 16, 32), convexity hinge loss, and optional
+    enclosing-AABB GIoU auxiliary loss (disabled by default at 0.0 to prevent argmin/argmax
+    corner pinning and parallelogram/keystone shear on rotation-ambiguous strata);
   - ignore-region objectness masking (unlabeled real cards on hand-bootstrap frames are never
     penalized while positive hands receive full supervision) and per-image ``hand_supervised``
     class-loss masking;
@@ -27,7 +30,7 @@ import os
 import random
 import time
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -104,8 +107,11 @@ class QuadAugment:
     blur_prob: float = 0.18
     jpeg_prob: float = 0.25
     no_augment_share: float = 0.10
-    final_aug_intensity: float = 0.65
+    final_aug_intensity: float = 0.0
     max_targets: int = 120
+
+    def __post_init__(self) -> None:
+        _require_float(self.final_aug_intensity, "augment.final_aug_intensity", lo=0.0, hi=1.0)
 
 
 @dataclass(frozen=True)
@@ -136,9 +142,16 @@ class QuadTrainConfig:
     workers: int = 4
     init: str | None = None
     quad_loss_weight: float = 8.0
-    quad_giou_weight: float = 2.0
+    # Disabled by default: min/max enclosing-AABB GIoU routes outward gradients solely
+    # through two argmin/argmax corners on rotation-ambiguous strata, producing
+    # parallelogram/keystone shear. Keep configurable for explicit ablations.
+    quad_giou_weight: float = 0.0
     quad_convex_weight: float = 4.0
+    per_level_quad_loss: bool = True
+    stride_quad_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)
     four_way_corners: bool = True
+    square_aspect_thresh: float = 0.88
+    head_lr_mult: float = 3.0
     ignore_overlap: float = 0.5
     checkpoint_every: int = 500
     val_jsonl: str | None = None
@@ -146,6 +159,28 @@ class QuadTrainConfig:
     streams: tuple[QuadStreamSpec, ...] = ()
     augment: QuadAugment = field(default_factory=QuadAugment)
     optimizer: QuadOptimizer = field(default_factory=QuadOptimizer)
+
+    def __post_init__(self) -> None:
+        _require_float(self.quad_loss_weight, "quad_loss_weight", lo=0.0)
+        _require_float(self.quad_giou_weight, "quad_giou_weight", lo=0.0)
+        _require_float(self.quad_convex_weight, "quad_convex_weight", lo=0.0)
+        _require_bool(self.per_level_quad_loss, "per_level_quad_loss")
+        object.__setattr__(
+            self,
+            "stride_quad_weights",
+            _require_stride_weights(self.stride_quad_weights, "stride_quad_weights"),
+        )
+        _require_bool(self.four_way_corners, "four_way_corners")
+        _require_float(
+            self.square_aspect_thresh,
+            "square_aspect_thresh",
+            lo=0.0,
+            hi=1.0,
+            lo_inclusive=False,
+            hi_inclusive=True,
+        )
+        _require_float(self.head_lr_mult, "head_lr_mult", lo=0.0, lo_inclusive=False)
+        _require_float(self.ignore_overlap, "ignore_overlap", lo=0.0, hi=1.0)
 
     @property
     def no_augment_from(self) -> int:
@@ -159,6 +194,44 @@ def _require_bool(val: Any, name: str) -> bool:
     if isinstance(val, bool):
         return val
     raise ValueError(f"{name} must be a boolean, got {val!r}")
+
+
+def _require_float(
+    val: Any,
+    name: str,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+    lo_inclusive: bool = True,
+    hi_inclusive: bool = True,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    too_low = lo is not None and (out < lo if lo_inclusive else out <= lo)
+    too_high = hi is not None and (out > hi if hi_inclusive else out >= hi)
+    if too_low or too_high:
+        if lo is not None and hi is not None:
+            lb = "[" if lo_inclusive else "("
+            rb = "]" if hi_inclusive else ")"
+            raise ValueError(f"{name} must be in {lb}{lo}, {hi}{rb}, got {out!r}")
+        if lo is not None:
+            op = ">=" if lo_inclusive else ">"
+            raise ValueError(f"{name} must be {op} {lo}, got {out!r}")
+        op = "<=" if hi_inclusive else "<"
+        raise ValueError(f"{name} must be {op} {hi}, got {out!r}")
+    return out
+
+
+def _require_stride_weights(val: Any, name: str = "stride_quad_weights") -> tuple[float, float, float]:
+    if not isinstance(val, (list, tuple)) or len(val) != 3:
+        raise ValueError(f"{name} must be a sequence of 3 finite non-negative numbers, got {val!r}")
+    weights = tuple(_require_float(v, f"{name}[{i}]", lo=0.0, lo_inclusive=True) for i, v in enumerate(val))
+    if sum(weights) <= 0.0:
+        raise ValueError(f"{name} must have positive sum, got {weights!r}")
+    return (weights[0], weights[1], weights[2])
 
 
 def _read_toml_or_json(path: Path) -> dict[str, Any]:
@@ -268,7 +341,9 @@ def parse_quad_config(raw: Mapping[str, Any], *, base_dir: Path | None = None) -
         blur_prob=float(aug_raw.get("blur_prob", 0.18)),
         jpeg_prob=float(aug_raw.get("jpeg_prob", 0.25)),
         no_augment_share=float(aug_raw.get("no_augment_share", 0.10)),
-        final_aug_intensity=float(aug_raw.get("final_aug_intensity", 0.65)),
+        final_aug_intensity=_require_float(
+            aug_raw.get("final_aug_intensity", 0.0), "augment.final_aug_intensity", lo=0.0, hi=1.0
+        ),
         max_targets=int(aug_raw.get("max_targets", 120)),
     )
     if aug.scale_range[0] <= 0.0 or aug.scale_range[0] > aug.scale_range[1]:
@@ -312,11 +387,24 @@ def parse_quad_config(raw: Mapping[str, Any], *, base_dir: Path | None = None) -
         batch_size=batch_size,
         workers=int(raw.get("workers", 4)),
         init=init_val,
-        quad_loss_weight=float(raw.get("quad_loss_weight", 8.0)),
-        quad_giou_weight=float(raw.get("quad_giou_weight", 2.0)),
-        quad_convex_weight=float(raw.get("quad_convex_weight", 4.0)),
+        quad_loss_weight=_require_float(raw.get("quad_loss_weight", 8.0), "quad_loss_weight", lo=0.0),
+        quad_giou_weight=_require_float(raw.get("quad_giou_weight", 0.0), "quad_giou_weight", lo=0.0),
+        quad_convex_weight=_require_float(raw.get("quad_convex_weight", 4.0), "quad_convex_weight", lo=0.0),
+        per_level_quad_loss=_require_bool(raw.get("per_level_quad_loss", True), "per_level_quad_loss"),
+        stride_quad_weights=_require_stride_weights(
+            raw.get("stride_quad_weights", (1.0, 1.0, 1.0)), "stride_quad_weights"
+        ),
         four_way_corners=_require_bool(raw.get("four_way_corners", True), "four_way_corners"),
-        ignore_overlap=float(raw.get("ignore_overlap", 0.5)),
+        square_aspect_thresh=_require_float(
+            raw.get("square_aspect_thresh", 0.88),
+            "square_aspect_thresh",
+            lo=0.0,
+            hi=1.0,
+            lo_inclusive=False,
+            hi_inclusive=True,
+        ),
+        head_lr_mult=_require_float(raw.get("head_lr_mult", 3.0), "head_lr_mult", lo=0.0, lo_inclusive=False),
+        ignore_overlap=_require_float(raw.get("ignore_overlap", 0.5), "ignore_overlap", lo=0.0, hi=1.0),
         checkpoint_every=max(0, int(raw.get("checkpoint_every", 500))),
         val_jsonl=_resolve(str(val_jsonl_raw)) if val_jsonl_raw else None,
         val_root=_resolve(str(val_root_raw)) if val_root_raw else None,
@@ -352,6 +440,151 @@ def canonicalize_quad_np(pts: np.ndarray, *, is_card: bool = True) -> tuple[np.n
     else:
         s_len, l_len = min(m02, m13), max(m02, m13)
     return pts, s_len / max(1e-6, l_len)
+
+
+def quad_aspect_ratio_np(pts: np.ndarray) -> float:
+    """Return ``short_side / long_side`` in ``[0, 1]`` from opposite-edge mean lengths."""
+    p = np.asarray(pts, dtype=np.float64).reshape(4, 2)
+    edge01 = float(np.hypot(*(p[1] - p[0])))
+    edge12 = float(np.hypot(*(p[2] - p[1])))
+    edge23 = float(np.hypot(*(p[3] - p[2])))
+    edge30 = float(np.hypot(*(p[0] - p[3])))
+    m02 = 0.5 * (edge01 + edge23)
+    m13 = 0.5 * (edge12 + edge30)
+    return min(m02, m13) / max(1e-6, max(m02, m13))
+
+
+def uses_four_way_symmetry(
+    ratio_sl: float,
+    *,
+    is_card: bool = True,
+    four_way_corners: bool = True,
+    square_aspect_thresh: float = 0.88,
+) -> bool:
+    """Return True iff 4-way (0/90/180/270 deg) corner symmetry applies to a target quad.
+
+    Hands have no canonical short/long edge and always use 4-way symmetry. Cards use 4-way
+    symmetry only when ``four_way_corners`` is enabled and the projected quad is near-square
+    (``short_side / long_side >= square_aspect_thresh``); rectangular cards use 2-way (0/180)
+    symmetry so the rotation-mode gradient is not halved.
+    """
+    thresh = _require_float(
+        square_aspect_thresh, "square_aspect_thresh", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=True
+    )
+    if not is_card:
+        return True
+    if not four_way_corners:
+        return False
+    return float(ratio_sl) >= thresh
+
+
+def fpn_level_ranges(
+    input_w: int,
+    input_h: int,
+    strides: tuple[int, ...] = (8, 16, 32),
+) -> tuple[tuple[int, int], ...]:
+    """Return exact ``(start, end)`` flattened anchor index ranges for each FPN stride level."""
+    if input_w < 1 or input_h < 1 or not strides:
+        raise ValueError(f"invalid input size ({input_w}x{input_h}) or empty strides {strides!r}")
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    for stride in strides:
+        s = int(stride)
+        if s < 1 or input_w % s != 0 or input_h % s != 0:
+            raise ValueError(f"input size ({input_w}x{input_h}) must be divisible by positive stride {stride!r}")
+        count = (input_w // s) * (input_h // s)
+        ranges.append((offset, offset + count))
+        offset += count
+    return tuple(ranges)
+
+
+def reduce_quad_loss_np(
+    per_anchor_losses: np.ndarray,
+    anchor_level_ids: np.ndarray,
+    *,
+    num_levels: int = 3,
+    per_level: bool = True,
+    stride_weights: tuple[float, ...] = (1.0, 1.0, 1.0),
+) -> float:
+    """Reduce per-anchor quad losses with optional per-FPN-level balancing (pure NumPy mirror).
+
+    When ``per_level`` is True, each FPN level with at least one positive anchor and positive
+    weight contributes ``stride_weights[level] * mean_level_loss``, divided by the sum of active
+    level weights. Levels with zero positives are skipped cleanly with no NaN or division by zero.
+    """
+    losses = np.asarray(per_anchor_losses, dtype=np.float64).reshape(-1)
+    levels = np.asarray(anchor_level_ids, dtype=np.int64).reshape(-1)
+    if losses.shape != levels.shape:
+        raise ValueError(f"per_anchor_losses shape {losses.shape} does not match anchor_level_ids shape {levels.shape}")
+    if num_levels < 1:
+        raise ValueError(f"num_levels must be >= 1, got {num_levels}")
+    if len(stride_weights) < num_levels:
+        raise ValueError(f"stride_weights length {len(stride_weights)} is smaller than num_levels {num_levels}")
+    if losses.size == 0:
+        return 0.0
+    if int(levels.min()) < 0 or int(levels.max()) >= num_levels:
+        raise ValueError(f"anchor_level_ids out of range [0, {num_levels})")
+    weights = tuple(_require_float(w, f"stride_weights[{i}]", lo=0.0) for i, w in enumerate(stride_weights[:num_levels]))
+    if per_level:
+        weighted_sum = 0.0
+        weight_total = 0.0
+        for lvl in range(num_levels):
+            w_lvl = weights[lvl]
+            if w_lvl <= 0.0:
+                continue
+            mask = levels == lvl
+            if np.any(mask):
+                weighted_sum += w_lvl * float(losses[mask].mean())
+                weight_total += w_lvl
+        return (weighted_sum / weight_total) if weight_total > 0.0 else 0.0
+    w_vec = np.asarray(weights, dtype=np.float64)[levels]
+    return float((losses * w_vec).sum()) / float(max(losses.size, 1))
+
+
+def split_quad_param_groups(
+    named_params: Iterable[tuple[str, Any]],
+    *,
+    head_lr_mult: float = 3.0,
+    base_lr: float | None = None,
+    head_prefix: str = "head.",
+) -> list[dict[str, Any]]:
+    """Split named parameters into backbone (1x LR) and detector head (``head_lr_mult``x LR) groups.
+
+    Only trainable parameters (``requires_grad`` truthy when present) are included, and empty
+    groups are omitted. Each returned dict carries ``name`` and ``lr_mult`` so the scheduler
+    preserves multiplier ratios across every step.
+    """
+    mult = _require_float(head_lr_mult, "head_lr_mult", lo=0.0, lo_inclusive=False)
+    lr_val = None if base_lr is None else _require_float(base_lr, "base_lr", lo=0.0)
+    backbone_params: list[Any] = []
+    head_params: list[Any] = []
+    for name, param in named_params:
+        if not getattr(param, "requires_grad", True):
+            continue
+        if name.startswith(head_prefix):
+            head_params.append(param)
+        else:
+            backbone_params.append(param)
+    groups: list[dict[str, Any]] = []
+    for gname, params, g_mult in (("backbone", backbone_params, 1.0), ("head", head_params, mult)):
+        if not params:
+            continue
+        entry: dict[str, Any] = {"name": gname, "params": params, "lr_mult": g_mult}
+        if lr_val is not None:
+            entry["lr"] = lr_val * g_mult
+        groups.append(entry)
+    return groups
+
+
+def apply_param_group_lrs(param_groups: Iterable[dict[str, Any]], base_lr: float) -> list[float]:
+    """Update every optimizer param group's ``lr`` while preserving its ``lr_mult`` ratio."""
+    lr_val = _require_float(base_lr, "base_lr", lo=0.0)
+    applied: list[float] = []
+    for pg in param_groups:
+        new_lr = lr_val * float(pg.get("lr_mult", 1.0))
+        pg["lr"] = new_lr
+        applied.append(new_lr)
+    return applied
 
 
 def _is_convex_quad_np(pts: np.ndarray, *, min_area: float = 16.0) -> bool:
@@ -634,10 +867,11 @@ def compute_quad_corner_loss(
 ) -> Any:
     """Permutation-invariant Smooth-L1 corner loss normalized by GT box diagonal.
 
-    When ``four_way_all`` is True (default in training), every object uses 4-way cyclic invariance
-    so steep camera pitches (>44.3 deg, where foreshortening swaps projected short/long edges)
-    never introduce a discontinuous 90-degree target jump; inference re-canonicalizes quads via
-    ``canonicalize_quad``. Otherwise cards use 2-way (0/180 deg) and hands/near-squares use 4-way.
+    By default, training uses aspect-gated symmetry (``four_way_all=False``): rectangular cards
+    use 2-way (0/180 deg) invariance so the rotation-mode gradient is not halved, while hands and
+    near-square cards (``short_side / long_side >= square_aspect_thresh``) use 4-way
+    (0/90/180/270 deg) invariance. Pass ``four_way_all=True`` to apply 4-way cyclic invariance
+    to every anchor unconditionally. Inference re-canonicalizes quads via ``canonicalize_quad``.
     Returns per-anchor loss vector of shape ``(N,)``.
     """
     import torch
@@ -684,15 +918,28 @@ def build_yolox_quad(
     *,
     pretrained_path: Path | None = None,
     quad_loss_weight: float = 8.0,
-    quad_giou_weight: float = 2.0,
+    quad_giou_weight: float = 0.0,
     quad_convex_weight: float = 4.0,
+    per_level_quad_loss: bool = True,
+    stride_quad_weights: tuple[float, float, float] = (1.0, 1.0, 1.0),
     four_way_corners: bool = True,
+    square_aspect_thresh: float = 0.88,
     ignore_overlap: float = 0.5,
     trust_checkpoint: bool = False,
 ) -> Any:
     """Construct YOLOX-S or YOLOX-Nano with a 4-corner ``QuadIgnoreHead``."""
     if arch not in QUAD_ARCHS:
         raise ValueError(f"unsupported quad arch {arch!r}; expected one of {sorted(QUAD_ARCHS)}")
+    quad_loss_weight = _require_float(quad_loss_weight, "quad_loss_weight", lo=0.0)
+    quad_giou_weight = _require_float(quad_giou_weight, "quad_giou_weight", lo=0.0)
+    quad_convex_weight = _require_float(quad_convex_weight, "quad_convex_weight", lo=0.0)
+    per_level_quad_loss = _require_bool(per_level_quad_loss, "per_level_quad_loss")
+    stride_quad_weights = _require_stride_weights(stride_quad_weights, "stride_quad_weights")
+    four_way_corners = _require_bool(four_way_corners, "four_way_corners")
+    square_aspect_thresh = _require_float(
+        square_aspect_thresh, "square_aspect_thresh", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=True
+    )
+    ignore_overlap = _require_float(ignore_overlap, "ignore_overlap", lo=0.0, hi=1.0)
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -729,9 +976,41 @@ def build_yolox_quad(
             self.quad_loss_weight: float = quad_loss_weight
             self.quad_giou_weight: float = quad_giou_weight
             self.quad_convex_weight: float = quad_convex_weight
+            self.per_level_quad_loss: bool = per_level_quad_loss
+            self.stride_quad_weights: tuple[float, float, float] = stride_quad_weights
             self.four_way_corners: bool = four_way_corners
+            self.square_aspect_thresh: float = square_aspect_thresh
             self.ignore_overlap: float = ignore_overlap
             self.last_loss_components: dict[str, float] = {}
+
+        def _reduce_quad_loss(
+            self,
+            per_anchor: torch.Tensor,
+            fg_level_ids: torch.Tensor,
+            num_fg_denom: float,
+        ) -> torch.Tensor:
+            if per_anchor.numel() == 0:
+                return per_anchor.new_tensor(0.0)
+            num_levels = len(self.strides)
+            weights = self.stride_quad_weights
+            if self.per_level_quad_loss:
+                weighted_sum = per_anchor.new_tensor(0.0)
+                weight_total = 0.0
+                for lvl in range(num_levels):
+                    w_lvl = float(weights[lvl]) if lvl < len(weights) else 1.0
+                    if w_lvl <= 0.0:
+                        continue
+                    mask = fg_level_ids == lvl
+                    if bool(mask.any()):
+                        weighted_sum = weighted_sum + w_lvl * per_anchor[mask].mean()
+                        weight_total += w_lvl
+                if weight_total <= 0.0:
+                    return per_anchor.new_tensor(0.0)
+                return weighted_sum / weight_total
+            if num_levels == len(weights) and any(float(w) != 1.0 for w in weights):
+                w_vec = per_anchor.new_tensor([float(w) for w in weights])[fg_level_ids]
+                return (per_anchor * w_vec).sum() / num_fg_denom
+            return per_anchor.sum() / num_fg_denom
 
         @staticmethod
         def _decode_level_fp32(
@@ -822,16 +1101,21 @@ def build_yolox_quad(
             nlabel = (labels[:, :, 1:5].sum(dim=2) > 0).sum(dim=1)
             has_per_target_hsup = labels.shape[2] >= 15
             total_num_anchors = outputs.shape[1]
+            level_ids_list = [
+                torch.full((s.shape[1],), lvl, device=outputs.device, dtype=torch.int64)
+                for lvl, s in enumerate(expanded_strides)
+            ]
             x_shifts = torch.cat(x_shifts, 1)
             y_shifts = torch.cat(y_shifts, 1)
             expanded_strides = torch.cat(expanded_strides, 1)
+            level_ids = torch.cat(level_ids_list, 0)
             if self.use_l1:
                 origin_preds = torch.cat(origin_preds, 1)
             anchor_cx = (x_shifts[0] + 0.5) * expanded_strides[0]
             anchor_cy = (y_shifts[0] + 0.5) * expanded_strides[0]
 
             cls_targets, reg_targets, l1_targets, obj_targets, fg_masks, obj_weights = [], [], [], [], [], []
-            cls_hand_masks, quad_targets_list, quad_square_list, quad_diag_list = [], [], [], []
+            cls_hand_masks, quad_targets_list, quad_is_hand_list, quad_diag_list = [], [], [], []
             num_fg = 0.0
 
             for batch_idx in range(outputs.shape[0]):
@@ -844,14 +1128,13 @@ def build_yolox_quad(
                     obj_target = outputs.new_zeros((total_num_anchors, 1))
                     fg_mask = outputs.new_zeros(total_num_anchors).bool()
                     quad_target = outputs.new_zeros((0, 8))
-                    quad_sq = outputs.new_zeros((0,), dtype=torch.bool)
+                    quad_is_hand = outputs.new_zeros((0,), dtype=torch.bool)
                     quad_diag = outputs.new_ones((0, 1))
                     cls_hm = outputs.new_ones((0, self.num_classes))
                 else:
                     gt_bboxes = labels[batch_idx, :num_gt, 1:5]
                     gt_classes = labels[batch_idx, :num_gt, 0]
                     gt_quads = labels[batch_idx, :num_gt, 5:13]
-                    gt_sq = labels[batch_idx, :num_gt, 13] > 0.5
                     gt_hsup = (
                         labels[batch_idx, :num_gt, 14] > 0.5
                         if has_per_target_hsup
@@ -875,14 +1158,18 @@ def build_yolox_quad(
                     obj_target = fg_mask.unsqueeze(-1)
                     reg_target = gt_bboxes[matched_gt_inds]
                     quad_target = gt_quads[matched_gt_inds]
-                    quad_sq = gt_sq[matched_gt_inds]
+                    quad_is_hand = (
+                        gt_matched_classes.to(torch.int64) == 2
+                        if self.num_classes > 2
+                        else outputs.new_zeros((int(fg_mask.sum()),), dtype=torch.bool)
+                    )
                     quad_diag = torch.sqrt(reg_target[:, 2:3] ** 2 + reg_target[:, 3:4] ** 2).clamp(min=16.0)
                     cls_hm = outputs.new_ones((int(fg_mask.sum()), self.num_classes))
                     if self.num_classes > 2:
                         matched_hsup = gt_hsup[matched_gt_inds]
                         # Mask hand channel ONLY on non-hand targets from hand_supervised=False tiles;
                         # positive cls==2 hand targets ALWAYS keep full cls_hand supervision.
-                        mask_h = (~matched_hsup) & (gt_matched_classes.to(torch.int64) != 2)
+                        mask_h = (~matched_hsup) & (~quad_is_hand)
                         cls_hm[mask_h, 2] = 0.0
                     if self.use_l1:
                         l1_target = self.get_l1_target(
@@ -909,7 +1196,7 @@ def build_yolox_quad(
                 obj_weights.append(obj_w.to(dtype))
                 fg_masks.append(fg_mask)
                 quad_targets_list.append(quad_target)
-                quad_square_list.append(quad_sq)
+                quad_is_hand_list.append(quad_is_hand)
                 quad_diag_list.append(quad_diag)
                 if self.use_l1:
                     l1_targets.append(l1_target)
@@ -920,8 +1207,9 @@ def build_yolox_quad(
             obj_targets_t = torch.cat(obj_targets, 0)
             obj_weights_t = torch.cat(obj_weights, 0)
             fg_masks_t = torch.cat(fg_masks, 0)
+            fg_level_ids = level_ids.repeat(outputs.shape[0])[fg_masks_t]
             quad_targets_t = torch.cat(quad_targets_list, 0)
-            quad_sq_t = torch.cat(quad_square_list, 0)
+            quad_is_hand_t = torch.cat(quad_is_hand_list, 0)
             quad_diag_t = torch.cat(quad_diag_list, 0)
             if self.use_l1:
                 l1_targets_t = torch.cat(l1_targets, 0)
@@ -939,27 +1227,45 @@ def build_yolox_quad(
             )
 
             pred_q = quad_preds_px.view(-1, 8)[fg_masks_t]
+            quad_loss_vec = None
             if pred_q.numel() > 0:
-                loss_quad = (
-                    compute_quad_corner_loss(
-                        pred_q, quad_targets_t, quad_diag_t, quad_sq_t, four_way_all=self.four_way_corners
-                    ).sum()
-                    / num_fg_denom
-                )
-                loss_convex = compute_quad_convexity_loss(pred_q, quad_diag_t).sum() / num_fg_denom
-                pq4 = pred_q.view(-1, 4, 2)
                 gq4 = quad_targets_t.view(-1, 4, 2)
-                pred_xyxy = torch.stack(
-                    [pq4[:, :, 0].min(1).values, pq4[:, :, 1].min(1).values,
-                     pq4[:, :, 0].max(1).values, pq4[:, :, 1].max(1).values],
-                    dim=1,
+                edge01 = torch.linalg.vector_norm(gq4[:, 1] - gq4[:, 0], dim=1)
+                edge12 = torch.linalg.vector_norm(gq4[:, 2] - gq4[:, 1], dim=1)
+                edge23 = torch.linalg.vector_norm(gq4[:, 3] - gq4[:, 2], dim=1)
+                edge30 = torch.linalg.vector_norm(gq4[:, 0] - gq4[:, 3], dim=1)
+                m02 = 0.5 * (edge01 + edge23)
+                m13 = 0.5 * (edge12 + edge30)
+                card_ratio_sl = torch.minimum(m02, m13) / torch.maximum(m02, m13).clamp(min=1e-6)
+                # Recompute effective_sq directly from gt_classes and gt_quads so aspect gating
+                # always honors four_way_corners and square_aspect_thresh regardless of column 13.
+                effective_sq = (
+                    quad_is_hand_t | (card_ratio_sl >= self.square_aspect_thresh)
+                    if self.four_way_corners
+                    else quad_is_hand_t
                 )
-                gt_xyxy = torch.stack(
-                    [gq4[:, :, 0].min(1).values, gq4[:, :, 1].min(1).values,
-                     gq4[:, :, 0].max(1).values, gq4[:, :, 1].max(1).values],
-                    dim=1,
+                quad_loss_vec = compute_quad_corner_loss(
+                    pred_q, quad_targets_t, quad_diag_t, effective_sq, four_way_all=False
                 )
-                loss_qgiou = _giou_loss_xyxy(pred_xyxy, gt_xyxy).sum() / num_fg_denom
+                loss_quad = self._reduce_quad_loss(quad_loss_vec, fg_level_ids, num_fg_denom)
+                convex_loss_vec = compute_quad_convexity_loss(pred_q, quad_diag_t)
+                loss_convex = self._reduce_quad_loss(convex_loss_vec, fg_level_ids, num_fg_denom)
+                if self.quad_giou_weight > 0.0:
+                    pq4 = pred_q.view(-1, 4, 2)
+                    pred_xyxy = torch.stack(
+                        [pq4[:, :, 0].min(1).values, pq4[:, :, 1].min(1).values,
+                         pq4[:, :, 0].max(1).values, pq4[:, :, 1].max(1).values],
+                        dim=1,
+                    )
+                    gt_xyxy = torch.stack(
+                        [gq4[:, :, 0].min(1).values, gq4[:, :, 1].min(1).values,
+                         gq4[:, :, 0].max(1).values, gq4[:, :, 1].max(1).values],
+                        dim=1,
+                    )
+                    qgiou_loss_vec = _giou_loss_xyxy(pred_xyxy, gt_xyxy)
+                    loss_qgiou = self._reduce_quad_loss(qgiou_loss_vec, fg_level_ids, num_fg_denom)
+                else:
+                    loss_qgiou = outputs.new_tensor(0.0)
             else:
                 loss_quad = outputs.new_tensor(0.0)
                 loss_qgiou = outputs.new_tensor(0.0)
@@ -972,10 +1278,11 @@ def build_yolox_quad(
                 + loss_cls
                 + loss_l1
                 + self.quad_loss_weight * loss_quad
-                + self.quad_giou_weight * loss_qgiou
                 + self.quad_convex_weight * loss_convex
             )
-            self.last_loss_components = {
+            if self.quad_giou_weight > 0.0:
+                total = total + self.quad_giou_weight * loss_qgiou
+            comps = {
                 "total_loss": float(total.detach()),
                 "loss_iou": float(loss_iou.detach()),
                 "loss_obj": float(loss_obj.detach()),
@@ -985,6 +1292,19 @@ def build_yolox_quad(
                 "loss_convex": float(loss_convex.detach()),
                 "num_fg": float(num_fg),
             }
+            for lvl, s in enumerate(self.strides):
+                s_int = int(s)
+                if quad_loss_vec is not None:
+                    lvl_mask = fg_level_ids == lvl
+                    lvl_cnt = int(lvl_mask.sum().item())
+                    comps[f"fg_s{s_int}"] = float(lvl_cnt)
+                    comps[f"loss_quad_s{s_int}"] = (
+                        float(quad_loss_vec[lvl_mask].detach().mean()) if lvl_cnt > 0 else 0.0
+                    )
+                else:
+                    comps[f"fg_s{s_int}"] = 0.0
+                    comps[f"loss_quad_s{s_int}"] = 0.0
+            self.last_loss_components = comps
             # YOLOX.forward unpacks exactly 6 values from self.head(...)
             return total, loss_iou, loss_obj, loss_cls, loss_quad, loss_qgiou
 
@@ -1159,7 +1479,10 @@ def train_quad(
         quad_loss_weight=config.quad_loss_weight,
         quad_giou_weight=config.quad_giou_weight,
         quad_convex_weight=config.quad_convex_weight,
+        per_level_quad_loss=config.per_level_quad_loss,
+        stride_quad_weights=config.stride_quad_weights,
         four_way_corners=config.four_way_corners,
+        square_aspect_thresh=config.square_aspect_thresh,
         ignore_overlap=config.ignore_overlap,
         trust_checkpoint=trust_checkpoint,
     ).to(dev)
@@ -1168,13 +1491,18 @@ def train_quad(
         p.requires_grad_(False)
 
     opt_cfg = config.optimizer
+    param_groups = split_quad_param_groups(
+        model.named_parameters(),
+        head_lr_mult=config.head_lr_mult,
+        base_lr=opt_cfg.lr,
+    )
     if opt_cfg.name == "sgd":
         optimizer: torch.optim.Optimizer = torch.optim.SGD(
-            model.parameters(), lr=opt_cfg.lr, momentum=opt_cfg.momentum,
+            param_groups, lr=opt_cfg.lr, momentum=opt_cfg.momentum,
             weight_decay=opt_cfg.weight_decay, nesterov=True,
         )
     else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=opt_cfg.lr, weight_decay=opt_cfg.weight_decay)
+        optimizer = torch.optim.AdamW(param_groups, lr=opt_cfg.lr, weight_decay=opt_cfg.weight_decay)
 
     class _QuadDataset(Dataset):
         def __init__(self) -> None:
@@ -1255,7 +1583,12 @@ def train_quad(
                     continue
                 is_card = cls != 2
                 q_canon, ratio_sl = canonicalize_quad_np(q_dst, is_card=is_card)
-                is_sq = (not is_card) or (ratio_sl >= 0.88)
+                is_sq = uses_four_way_symmetry(
+                    ratio_sl,
+                    is_card=is_card,
+                    four_way_corners=config.four_way_corners,
+                    square_aspect_thresh=config.square_aspect_thresh,
+                )
                 targets.append((cls, q_canon, is_sq, h_sup, (cx0, cy0, cx1, cy1)))
 
             for ig in raw_ignores:
@@ -1332,8 +1665,8 @@ def train_quad(
                 s_idx = rng.choices(range(len(stream_rows)), weights=probs, k=1)[0]
                 _, rows = stream_rows[s_idx]
                 rec = rows[rng.randrange(len(rows))]
-                # In the final phase, disable Mosaic only while keeping 3D pitch/tilt/photometric active
-                # at final_aug_intensity so steep-angle & glare robustness is never forgotten.
+                # In the final phase, disable Mosaic and default to clean upright frames
+                # (final_aug_intensity=0.0); positive values retain scaled augmentation.
                 intensity = self.aug.final_aug_intensity if in_final_phase else 1.0
                 canvas, targets, ign = self._project_sample(rec, rng, use_aug=intensity > 0.0, intensity=intensity)
                 hand_sup = bool(rec["_hand_supervised"])
@@ -1435,8 +1768,8 @@ def train_quad(
     with open(out_dir / LOG_NAME, "w", encoding="utf-8") as log_file:
         for step, (imgs, targets, ignores, hand_sups) in enumerate(loader):
             lr = learning_rate(step, opt_cfg.lr, opt_cfg.warmup_steps, config.no_augment_from, opt_cfg.final_lr_ratio)
-            for pg in optimizer.param_groups:
-                pg["lr"] = lr
+            apply_param_group_lrs(optimizer.param_groups, lr)
+            head_lr = next((pg["lr"] for pg in optimizer.param_groups if pg.get("name") == "head"), lr)
             model.head.use_l1 = step >= config.no_augment_from
             model.head.ignore_boxes = [ig.to(dev) for ig in ignores]
             model.head.hand_supervised = hand_sups
@@ -1475,7 +1808,7 @@ def train_quad(
 
             loss_val = comps["total_loss"]
             losses.append(loss_val)
-            log_row: dict[str, Any] = {"step": step + 1, "lr": lr, **comps}
+            log_row: dict[str, Any] = {"step": step + 1, "lr": lr, "head_lr": head_lr, **comps}
             if config.checkpoint_every > 0 and (step + 1) % config.checkpoint_every == 0 and (step + 1) < config.steps:
                 v_loss = _eval_val_loss()
                 if v_loss is not None:
