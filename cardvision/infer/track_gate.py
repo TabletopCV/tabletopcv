@@ -15,7 +15,7 @@ import inspect
 import math
 import time
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -969,7 +969,9 @@ class TrackGate:
                         else fold_angle_deg(None, snap.observed_look)
                     )
                     existing_anc = self._anchors.get(snap.track_id)
-                    # Do not downgrade a clean VISIBLE anchor to an occluded anchor on the same identity.
+                    # Do not downgrade a clean VISIBLE anchor to an occluded anchor on the same identity,
+                    # but still refresh its observation fields and timestamp so stale pre-demotion
+                    # scores cannot falsely re-promote the track or trigger heartbeat storms.
                     if is_vis or existing_anc is None or existing_anc.locked_identity != snap.locked_identity:
                         self._anchors[snap.track_id] = _TrackAnchor(
                             track_id=snap.track_id,
@@ -987,6 +989,16 @@ class TrackGate:
                             embedding=obs.embedding,
                             used_spatial_escalation=bool(obs.used_spatial_escalation),
                             from_visible=is_vis,
+                        )
+                    else:
+                        self._anchors[snap.track_id] = replace(
+                            existing_anc,
+                            last_embed_t=t_sec,
+                            top_candidates=obs.top_candidates,
+                            top1_sim=float(obs.top1_sim),
+                            margin=float(obs.margin),
+                            raw_accepted=bool(obs.raw_accepted),
+                            used_spatial_escalation=bool(obs.used_spatial_escalation),
                         )
                     self._unlocked.pop(snap.track_id, None)
                 elif not snap.observed_matches_lock:

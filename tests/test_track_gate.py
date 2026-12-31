@@ -1224,17 +1224,18 @@ def test_track_gate_from_visible_false_refused_on_visible_overlap_and_hand_cover
     q_nbr = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)  # covers ~36% of q0 (>= partial_occ_thresh)
     q_hand = _rotated_quad(200.0, 180.0, 110.0, 120.0, 0.0)
 
-    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, min_consensus_obs=1, min_pool_weight=0.001)
+    # Use spatial consensus below tau_single so clean stacked-top promotion does not fire:
+    # frames 0 & 1 lock track 1 via spatial consensus while staying OCCLUDED_BY, storing
+    # an anchor with from_visible=False.
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, tau_consensus=0.56, min_consensus_obs=1, min_pool_weight=0.001)
     board = BoardGraph(bcfg)
     gate = TrackGate(TrackGateConfig(enabled=True))
     pipe = _SplitScriptedPipeline(has_spatial=True)
 
-    rec_spatial = _make_rec("C-1", "Amber Kite")
+    rec_spatial = _make_rec(None, None, top_id="C-1", top_name="Amber Kite", sim=0.58, margin=0.12, accepted=False)
     object.__setattr__(rec_spatial, "geometric", object())
     rec_nbr = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
 
-    # Frame 0 & 1: both cards heavily overlapped -> track 1 locks via spatial consensus WHILE OCCLUDED_BY
-    # so TrackGate stores an anchor with from_visible=False.
     for _ in range(2):
         pipe.push_frame(
             (
@@ -1509,7 +1510,12 @@ def test_track_gate_occluded_unlocked_spatial_keeps_embedding_until_lock() -> No
     b_buried = _aabb(q_buried)
     b_top = _aabb(q_top)
 
-    def _run_spatial_case(buried_rec: Recognition, *, steps: int = 6) -> tuple[list[tuple[int, ...]], BoardGraph]:
+    def _run_spatial_case(
+        buried_rec: Recognition,
+        *,
+        img: np.ndarray = rgb,
+        steps: int = 6,
+    ) -> tuple[list[tuple[int, ...]], BoardGraph, TrackGate]:
         bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, tau_consensus=0.56, min_consensus_obs=4, min_pool_weight=0.001)
         board = BoardGraph(bcfg)
         gate = TrackGate(
@@ -1531,30 +1537,44 @@ def test_track_gate_occluded_unlocked_spatial_keeps_embedding_until_lock() -> No
             )
         for idx in range(steps):
             t_sec = idx * 0.5
-            tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
-            bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
-            gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
-        return pipe.recognized_history, board
+            tracked = analyze_tracked_frame(pipe, img, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+            bs = board.step(t_sec, tracked.observations, frame_rgb=img, frame_size=(640, 360))
+            gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=img, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+        return pipe.recognized_history, board, gate
 
     # 1. Spatial-escalated result at or above tau_consensus keeps embedding until consensus lock.
     rec_sp_ok = _make_rec(None, None, top_id="C-1", top_name="Amber Kite", sim=0.58, margin=0.12, accepted=False)
     object.__setattr__(rec_sp_ok, "geometric", object())
-    hist_ok, board_ok = _run_spatial_case(rec_sp_ok, steps=6)
+    hist_ok, board_ok, _ = _run_spatial_case(rec_sp_ok, steps=6)
     assert all(0 in h for h in hist_ok[:5])
     assert any(v.confirmed and v.locked_identity == "C-1" for v in board_ok.live_track_views())
 
-    # 2. Spatial-escalated raw accept on OCCLUDED_BY advances settled_obs_count and locks cleanly.
+    # 2a. Glare blocks clean stacked-top promotion, so spatial-escalated raw accept locks while
+    #     staying OCCLUDED_BY (from_visible=False) and keeps embedding past lock.
+    rgb_glare = rgb.copy()
+    bx, by, bw, _bh = (int(v) for v in b_buried)
+    rgb_glare[by + 4 : by + 20, bx + 4 : bx + bw - 4] = 240
     rec_raw_ok = _make_rec("C-1", "Amber Kite", sim=0.72, margin=0.18, accepted=True)
     object.__setattr__(rec_raw_ok, "geometric", object())
-    hist_raw, board_raw = _run_spatial_case(rec_raw_ok, steps=6)
-    assert all(0 in h for h in hist_raw[:5])
-    assert any(v.confirmed and v.locked_identity == "C-1" for v in board_raw.live_track_views())
+    hist_raw_occ, board_raw_occ, gate_raw_occ = _run_spatial_case(rec_raw_ok, img=rgb_glare, steps=6)
+    assert all(0 in h for h in hist_raw_occ[:5])
+    occ_view = next(v for v in board_raw_occ.live_track_views() if v.locked_identity == "C-1")
+    assert occ_view.confirmed and occ_view.state == "OCCLUDED_BY"
+    assert gate_raw_occ._anchors[occ_view.track_id].from_visible is False
+
+    # 2b. Clean stacked-top raw accept updates belief from spawn, locks in min_consensus_obs frames,
+    #     promotes to VISIBLE (from_visible=True), and skips subsequent unchanged frames.
+    hist_raw_clean, board_raw_clean, gate_raw_clean = _run_spatial_case(rec_raw_ok, img=rgb, steps=6)
+    assert [0 in h for h in hist_raw_clean] == [True, True, True, True, False, False]
+    clean_view = next(v for v in board_raw_clean.live_track_views() if v.locked_identity == "C-1")
+    assert clean_view.confirmed and clean_view.state == "VISIBLE"
+    assert gate_raw_clean._anchors[clean_view.track_id].from_visible is True
 
     # 3. Genuinely unreadable buried track (below tau_consensus) still cools down after max(3, min_consensus_obs).
     #    Frame 0 spawns TENTATIVE (was_occluded=False); frames 1..4 are OCCLUDED_BY (count=1..4); frame 5 skips.
     rec_sp_low = _make_rec(None, None, top_id="UNK-1", top_name="Unknown", sim=0.42, margin=0.01, accepted=False)
     object.__setattr__(rec_sp_low, "geometric", object())
-    hist_low, _ = _run_spatial_case(rec_sp_low, steps=6)
+    hist_low, _, _ = _run_spatial_case(rec_sp_low, steps=6)
     assert [0 in h for h in hist_low] == [True, True, True, True, True, False]
 
 
@@ -1672,18 +1692,20 @@ def test_track_gate_no_spatial_heavy_overlap_probes_and_visible_overlap_heartbea
     dec_hand = gate.select_for_recognition(det_hand, t_sec=2.5, rgb=rgb, live_tracks=views_hand, board_config=bcfg, has_spatial=False)
     assert 0 not in dec_hand.recognize_indices
 
-    # 2. On no-spatial pipeline, raw_accepted on OCCLUDED_BY unlocked track still cools down (does not loop forever).
+    # 2. On no-spatial pipeline, raw_accepted rejected by the neighbor-bleed guard on an OCCLUDED_BY
+    #    unlocked track still cools down (does not loop forever or falsely lock).
     board_ns = BoardGraph(bcfg)
     gate_ns = TrackGate(TrackGateConfig(enabled=True, skip_occluded_without_spatial=True, min_embeds_before_occluded_cooldown=3))
     pipe_ns = _SplitScriptedPipeline(has_spatial=False)
     raw_ok = _make_rec("C-1", "Amber Kite", sim=0.75, margin=0.20, accepted=True)
+    top_bleed = _make_rec("C-1", "Amber Kite", sim=0.92, margin=0.25, accepted=True)
     for _ in range(5):
         pipe_ns.push_frame(
             (
                 DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
                 DetectedCard(index=1, box=b_nbr, score=0.95, cls=0, quad=q_nbr),
             ),
-            {0: raw_ok, 1: top_rec},
+            {0: raw_ok, 1: top_bleed},
         )
     for idx in range(5):
         t_sec = idx * 0.5
@@ -1691,6 +1713,8 @@ def test_track_gate_no_spatial_heavy_overlap_probes_and_visible_overlap_heartbea
         bs = board_ns.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
         gate_ns.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
     assert [0 in h for h in pipe_ns.recognized_history] == [True, True, True, True, False]
+    bleed_view = next(v for v in board_ns.live_track_views() if v.box == b0)
+    assert not bleed_view.confirmed and bleed_view.state == "OCCLUDED_BY" and bleed_view.settled_obs_count == 0
 
     # 3. Locked VISIBLE card under heavy overlap still schedules periodic heartbeats;
     #    locked OCCLUDED_BY card under heavy overlap does not.
@@ -1745,14 +1769,19 @@ def test_track_gate_stagnant_occluded_raw_accepted_cools_down() -> None:
     q_buried = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
     q_top = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)
     b_buried, b_top = _aabb(q_buried), _aabb(q_top)
+    # Glare (>12% of card box) blocks clean stacked-top promotion so BoardGraph ignores non-spatial
+    # OCCLUDED_BY belief updates and settled_obs_count never advances.
+    rgb_glare = rgb.copy()
+    bx, by, bw, _bh = (int(v) for v in b_buried)
+    rgb_glare[by + 4 : by + 20, bx + 4 : bx + bw - 4] = 240
 
     bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, tau_consensus=0.56, min_consensus_obs=3, min_pool_weight=0.001)
     board = BoardGraph(bcfg)
     gate = TrackGate(TrackGateConfig(enabled=True, min_embeds_before_occluded_cooldown=3, unlocked_retry_sec=10.0))
     pipe = _SplitScriptedPipeline(has_spatial=True)
 
-    # raw_accepted=True without spatial escalation: BoardGraph ignores OCCLUDED_BY belief updates,
-    # so settled_obs_count never advances. TrackGate must cool down after min_tries instead of spinning.
+    # raw_accepted=True without spatial escalation: with glare blocking stacked-top pooling,
+    # TrackGate must cool down after min_tries instead of spinning.
     raw_ok = _make_rec("C-1", "Amber Kite", sim=0.75, margin=0.20, accepted=True)
     top_rec = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
     steps = 10
@@ -1766,13 +1795,15 @@ def test_track_gate_stagnant_occluded_raw_accepted_cools_down() -> None:
         )
     for idx in range(steps):
         t_sec = idx * 0.5
-        tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
-        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
-        gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+        tracked = analyze_tracked_frame(pipe, rgb_glare, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb_glare, frame_size=(640, 360))
+        gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb_glare, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
 
     # Frame 0 spawns TENTATIVE (was_occluded=False); frames 1..3 are OCCLUDED_BY (count=1..3); frames 4..9 skip.
     buried_embedded = [0 in h for h in pipe.recognized_history]
     assert buried_embedded == [True, True, True, True, False, False, False, False, False, False]
+    buried_view = next(v for v in board.live_track_views() if v.box == b_buried)
+    assert not buried_view.confirmed and buried_view.state == "OCCLUDED_BY" and buried_view.settled_obs_count == 0
 
 
 def test_track_gate_progressing_occluded_spatial_caps_retries() -> None:
@@ -1810,3 +1841,173 @@ def test_track_gate_progressing_occluded_spatial_caps_retries() -> None:
     # frames 7..9 enter cooldown instead of spinning forever.
     buried_embedded = [0 in h for h in pipe.recognized_history]
     assert buried_embedded == [True, True, True, True, True, True, True, False, False, False]
+
+
+def test_track_gate_stacked_top_promotion_upgrades_anchor_and_heartbeats() -> None:
+    rgb = _textured_frame()
+    q0 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    q_nbr = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)
+    b0, b_nbr = _aabb(q0), _aabb(q_nbr)
+
+    bcfg = BoardGraphConfig(
+        tau_single=0.62,
+        delta_single=0.05,
+        tau_consensus=0.56,
+        min_consensus_obs=1,
+        min_pool_weight=0.001,
+        discontinuity_forward_sec=20.0,
+    )
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True, heartbeat_sec=8.0, hard_heartbeat_sec=20.0, max_heartbeats_per_frame=1))
+    pipe = _SplitScriptedPipeline(has_spatial=True)
+
+    # Frames 0 & 1: spatial-consensus-only recognition locks C-1 while OCCLUDED_BY (from_visible=False).
+    rec_sp_cons = _make_rec(None, None, top_id="C-1", top_name="Amber Kite", sim=0.58, margin=0.12, accepted=False)
+    object.__setattr__(rec_sp_cons, "geometric", object())
+    # Frames 2..5: clean raw accept promotes the heavily overlapped stacked top card to VISIBLE.
+    rec_clean = _make_rec("C-1", "Amber Kite", sim=0.92, margin=0.25, accepted=True)
+    rec_nbr = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
+
+    frames = [
+        (0.0, rec_sp_cons),
+        (0.5, rec_sp_cons),
+        (1.0, rec_clean),
+        (1.5, rec_clean),
+        (10.0, rec_clean),
+        (10.5, rec_clean),
+    ]
+    for _t, r0 in frames:
+        pipe.push_frame(
+            (
+                DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+                DetectedCard(index=1, box=b_nbr, score=0.95, cls=0, quad=q_nbr),
+            ),
+            {0: r0, 1: rec_nbr},
+        )
+
+    hb_runs: list[int] = []
+    for idx, (t_sec, _r0) in enumerate(frames):
+        tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+        hb_runs.append(tracked.stats.heartbeats_run)
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+        v0 = next(v for v in board.live_track_views() if v.locked_identity == "C-1")
+        if idx == 1:
+            assert v0.state == "OCCLUDED_BY"
+            assert gate._anchors[v0.track_id].from_visible is False
+        elif idx == 2:
+            assert v0.state == "VISIBLE"
+            assert gate._anchors[v0.track_id].from_visible is True
+
+    # Frame 1 re-embeds because anchor is absent (TENTATIVE); frame 2 re-embeds because
+    # from_visible=False and promotes to VISIBLE (from_visible=True); frame 3 skips both
+    # stationary overlapped top cards; frame 4 (t=10.0) runs heartbeat for index 1 (embedded at
+    # t=0.0); frame 5 (t=10.5, age=9.5 >= 8.0) runs staggered heartbeat for promoted index 0.
+    assert pipe.recognized_history == [(0, 1), (0,), (0,), (), (1,), (0,)]
+    assert hb_runs == [0, 0, 0, 0, 1, 1]
+
+
+def test_track_gate_stacked_top_demotion_refreshes_anchor_without_oscillation() -> None:
+    rgb = _textured_frame()
+    q0 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    q_nbr = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)
+    b0, b_nbr = _aabb(q0), _aabb(q_nbr)
+    bcfg = BoardGraphConfig(
+        tau_single=0.62,
+        delta_single=0.05,
+        min_consensus_obs=1,
+        min_pool_weight=0.001,
+        discontinuity_forward_sec=20.0,
+    )
+
+    # Variant A: heartbeat on a clean stacked-top VISIBLE track returns raw_accepted=False for the
+    # same identity, demoting it to OCCLUDED_BY. TrackGate must refresh observation fields +
+    # last_embed_t (while preserving the clean VISIBLE geometry/patch/from_visible) so subsequent
+    # skips do not replay stale raw_accepted=True, oscillate VISIBLE <-> OCCLUDED_BY, or storm heartbeats.
+    board_a = BoardGraph(bcfg)
+    gate_a = TrackGate(TrackGateConfig(enabled=True, heartbeat_sec=8.0, hard_heartbeat_sec=20.0, max_heartbeats_per_frame=1))
+    pipe_a = _SplitScriptedPipeline(has_spatial=False)
+    rec_c1_hi = _make_rec("C-1", "Amber Kite", sim=0.92, margin=0.25, accepted=True)
+    rec_c1_weak = _make_rec(None, None, top_id="C-1", top_name="Amber Kite", sim=0.65, margin=0.02, accepted=False)
+    rec_c2 = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
+    times_a = [0.0, 0.5, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5]
+    for t_sec in times_a:
+        pipe_a.push_frame(
+            (
+                DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+                DetectedCard(index=1, box=b_nbr, score=0.95, cls=0, quad=q_nbr),
+            ),
+            {0: rec_c1_hi if t_sec < 9.0 else rec_c1_weak, 1: rec_c2},
+        )
+    states_a: list[str] = []
+    hb_a: list[int] = []
+    orig_patch_a: np.ndarray | None = None
+    orig_box_a: tuple[float, float, float, float] | None = None
+    for idx, t_sec in enumerate(times_a):
+        tracked = analyze_tracked_frame(pipe_a, rgb, t_sec=t_sec, live_tracks=board_a.live_track_views(), board_config=bcfg, gate=gate_a)
+        hb_a.append(tracked.stats.heartbeats_run)
+        bs = board_a.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate_a.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+        v0 = next(v for v in board_a.live_track_views() if v.locked_identity == "C-1")
+        states_a.append(v0.state)
+        if idx == 0:
+            anc0 = gate_a._anchors[v0.track_id]
+            orig_patch_a = anc0.patch.copy() if anc0.patch is not None else None
+            orig_box_a = anc0.box
+    t1_a = next(v for v in board_a.live_track_views() if v.locked_identity == "C-1")
+    anc_a = gate_a._anchors[t1_a.track_id]
+    assert states_a == ["VISIBLE", "VISIBLE", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY"]
+    assert hb_a == [0, 0, 1, 1, 0, 0, 0, 0]
+    assert pipe_a.recognized_history == [(0, 1), (), (0,), (1,), (), (), (), ()]
+    assert anc_a.from_visible is True
+    assert anc_a.last_embed_t == pytest.approx(9.0)
+    assert anc_a.raw_accepted is False
+    assert anc_a.top1_sim == pytest.approx(0.65)
+    assert anc_a.box == orig_box_a
+    assert orig_patch_a is not None and anc_a.patch is not None and np.array_equal(anc_a.patch, orig_patch_a)
+
+    # Variant B: both tracks locked to C-1 (neighbor at 0.85, primary at 0.92). At heartbeat primary drops to 0.72,
+    # triggering neighbor bleed against neighbor's lock confidence (0.85) and demoting primary to OCCLUDED_BY.
+    # Refreshed anchor prevents replaying stale 0.92 > 0.85 to re-promote and storm heartbeats.
+    board_b = BoardGraph(bcfg)
+    gate_b = TrackGate(TrackGateConfig(enabled=True, heartbeat_sec=8.0, hard_heartbeat_sec=20.0, max_heartbeats_per_frame=1))
+    pipe_b = _SplitScriptedPipeline(has_spatial=False)
+    rec_c1_85 = _make_rec("C-1", "Amber Kite", sim=0.85, margin=0.25, accepted=True)
+    rec_c1_72 = _make_rec("C-1", "Amber Kite", sim=0.72, margin=0.20, accepted=True)
+    # Frame 0 (t=0.0): neighbor spawns alone at q_nbr and locks C-1 (0.85).
+    pipe_b.push_frame((DetectedCard(index=0, box=b_nbr, score=0.95, cls=0, quad=q_nbr),), {0: rec_c1_85})
+    # Frame 1 (t=0.5): primary spawns at q0 with 0.92 > 0.85 (locks C-1 VISIBLE); neighbor carries
+    # 0.85 (IoU ~0.22 < unmatched_overlap_iou 0.30) and demotes to OCCLUDED_BY via neighbor bleed.
+    times_b_pair = [0.5, 1.0, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5]
+    for t_sec in times_b_pair:
+        pipe_b.push_frame(
+            (
+                DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+                DetectedCard(index=1, box=b_nbr, score=0.95, cls=0, quad=q_nbr),
+            ),
+            {0: rec_c1_hi if t_sec < 9.0 else rec_c1_72, 1: rec_c1_85},
+        )
+    all_times_b = [0.0, *times_b_pair]
+    t1_id: str | None = None
+    states_b: list[str] = []
+    hb_b: list[int] = []
+    for idx, t_sec in enumerate(all_times_b):
+        tracked = analyze_tracked_frame(pipe_b, rgb, t_sec=t_sec, live_tracks=board_b.live_track_views(), board_config=bcfg, gate=gate_b)
+        hb_b.append(tracked.stats.heartbeats_run)
+        bs = board_b.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate_b.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+        if idx == 1:
+            t1_view = next(v for v in board_b.live_track_views() if v.box == b0)
+            t1_id = t1_view.track_id
+            assert t1_view.confirmed and t1_view.locked_identity == "C-1" and t1_view.state == "VISIBLE"
+        if t1_id is not None:
+            v1 = next(v for v in board_b.live_track_views() if v.track_id == t1_id)
+            states_b.append(v1.state)
+    assert t1_id is not None
+    anc_b = gate_b._anchors[t1_id]
+    assert states_b == ["VISIBLE", "VISIBLE", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY", "OCCLUDED_BY"]
+    assert hb_b == [0, 0, 0, 1, 0, 0, 0, 0, 0]
+    assert pipe_b.recognized_history == [(0,), (0,), (), (0,), (), (), (), (), ()]
+    assert anc_b.from_visible is True
+    assert anc_b.last_embed_t == pytest.approx(9.0)
+    assert anc_b.top1_sim == pytest.approx(0.72)
