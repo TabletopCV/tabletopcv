@@ -71,7 +71,7 @@ npm run fetch-weights
 ```
 
 2. Build the unpacked Chrome extension (`extension/dist/`) and optional Chrome Web Store ZIP
-   (`extension/dist-cache/tabletopcv-mode-a-0.1.0-store.zip`):
+   (`extension/dist-cache/tabletopcv-mode-a-0.2.0-store.zip`):
 
 ```bash
 cd extension
