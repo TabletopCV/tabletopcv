@@ -363,6 +363,9 @@ class _UnlockedTracker:
     patch: np.ndarray | None
     last_embed_t: float
     was_occluded: bool
+    last_settled_obs_count: int = 0
+    had_progress_signal: bool = False
+    progress_streak: int = 0
 
 
 @dataclass(frozen=True)
@@ -393,6 +396,7 @@ class TrackGate:
         self.config = config or TrackGateConfig()
         self._anchors: dict[str, _TrackAnchor] = {}
         self._unlocked: dict[str, _UnlockedTracker] = {}
+        self._pre_step_settled_obs: dict[str, int] = {}
         self._prev_luma: _LumaImage | None = None
         self._last_t: float | None = None
         self._last_has_spatial: bool = False
@@ -410,12 +414,14 @@ class TrackGate:
         """Clear cached anchors, unlocked trackers, and luma history while keeping cumulative stats."""
         self._anchors.clear()
         self._unlocked.clear()
+        self._pre_step_settled_obs.clear()
         self._prev_luma = None
         self._last_t = None
 
     def invalidate_unlocked(self) -> None:
         """Drop unlocked-cooldown entries (e.g. after decklist prior or boost config updates)."""
         self._unlocked.clear()
+        self._pre_step_settled_obs.clear()
 
     def stats(self) -> TrackGateStats:
         """Return cumulative deterministic skip statistics."""
@@ -521,6 +527,7 @@ class TrackGate:
         if discontinuity:
             self._anchors.clear()
             self._unlocked.clear()
+            self._pre_step_settled_obs.clear()
             self._prev_luma = None
             rec_ids = tuple(c.index for c in face_cards)
             gate_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -560,6 +567,7 @@ class TrackGate:
 
         # 2. Evaluate each face detection for skip eligibility and collect overdue heartbeats.
         # Map det_index -> (category, carried_obs)
+        self._pre_step_settled_obs.clear()
         skip_map: dict[int, tuple[str, BoardObservation]] = {}
         overdue_heartbeats: list[tuple[float, int, int]] = []  # (last_embed_t, num_id, det_index)
         hard_heartbeats: list[tuple[float, int, int]] = []     # (last_embed_t, num_id, det_index)
@@ -815,6 +823,7 @@ class TrackGate:
 
             # Case B: Unlocked track.
             if not tr.confirmed:
+                self._pre_step_settled_obs[tr.track_id] = int(tr.settled_obs_count)
                 if is_high_motion or first_moving_resettle:
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
                     continue
@@ -829,9 +838,17 @@ class TrackGate:
                     else self.config.min_embeds_before_unlocked_cooldown,
                     board_config.min_consensus_obs,
                 )
+                progress_cap = min_tries + (3 if is_occ else 6)
+                made_belief_progress = (
+                    ue is not None
+                    and ue.had_progress_signal
+                    and tr.settled_obs_count > ue.last_settled_obs_count
+                    and ue.count < progress_cap
+                )
                 if (
                     ue is not None
                     and rgb is not None
+                    and not made_belief_progress
                     and ue.count >= min_tries
                     and ue.was_occluded == is_occ
                     and (t_sec - ue.last_embed_t) < self.config.unlocked_retry_sec
@@ -916,6 +933,7 @@ class TrackGate:
         if board_step.discontinuity:
             self._anchors.clear()
             self._unlocked.clear()
+            self._pre_step_settled_obs.clear()
 
         rec_set = set(recognized_indices)
         obs_by_idx = {o.det_index: o for o in observations}
@@ -977,17 +995,12 @@ class TrackGate:
             else:
                 self._anchors.pop(snap.track_id, None)
                 is_occ = snap.state == "OCCLUDED_BY"
-                if is_occ:
-                    effective_has_spatial = self._last_has_spatial or bool(obs.used_spatial_escalation)
-                    keep_trying = effective_has_spatial and (
-                        obs.raw_accepted
-                        or (obs.used_spatial_escalation and obs.top1_sim >= self._last_tau_consensus)
-                    )
-                else:
-                    keep_trying = bool(obs.raw_accepted)
-                if keep_trying:
-                    self._unlocked.pop(snap.track_id, None)
-                    continue
+                effective_has_spatial = self._last_has_spatial or bool(obs.used_spatial_escalation)
+                had_progress_signal = bool(
+                    (obs.raw_accepted and (not is_occ or effective_has_spatial))
+                    or (is_occ and effective_has_spatial and obs.used_spatial_escalation and obs.top1_sim >= self._last_tau_consensus)
+                )
+                last_settled_obs_count = self._pre_step_settled_obs.get(snap.track_id, 0)
                 cur_patch = _extract_patch_8x8(rgb, snap.box) if rgb is not None else None
                 prev_ue = self._unlocked.get(snap.track_id)
                 same_spot = (
@@ -1013,6 +1026,9 @@ class TrackGate:
                         patch=prev_ue.patch,
                         last_embed_t=t_sec,
                         was_occluded=is_occ,
+                        last_settled_obs_count=last_settled_obs_count,
+                        had_progress_signal=had_progress_signal,
+                        progress_streak=(prev_ue.progress_streak + 1) if had_progress_signal else 0,
                     )
                 else:
                     self._unlocked[snap.track_id] = _UnlockedTracker(
@@ -1022,6 +1038,9 @@ class TrackGate:
                         patch=cur_patch,
                         last_embed_t=t_sec,
                         was_occluded=is_occ,
+                        last_settled_obs_count=last_settled_obs_count,
+                        had_progress_signal=had_progress_signal,
+                        progress_streak=1 if had_progress_signal else 0,
                     )
 
         for tid in list(self._anchors):
@@ -1030,6 +1049,9 @@ class TrackGate:
         for tid in list(self._unlocked):
             if tid not in live_ids:
                 self._unlocked.pop(tid, None)
+        for tid in list(self._pre_step_settled_obs):
+            if tid not in live_ids:
+                self._pre_step_settled_obs.pop(tid, None)
 
         self._prev_luma = _rgb_to_luma(rgb) if rgb is not None else None
         self._last_t = t_sec

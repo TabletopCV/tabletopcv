@@ -1543,10 +1543,12 @@ def test_track_gate_occluded_unlocked_spatial_keeps_embedding_until_lock() -> No
     assert all(0 in h for h in hist_ok[:5])
     assert any(v.confirmed and v.locked_identity == "C-1" for v in board_ok.live_track_views())
 
-    # 2. Raw-accepted result on a spatial pipeline also stays out of cooldown.
+    # 2. Spatial-escalated raw accept on OCCLUDED_BY advances settled_obs_count and locks cleanly.
     rec_raw_ok = _make_rec("C-1", "Amber Kite", sim=0.72, margin=0.18, accepted=True)
-    hist_raw, _ = _run_spatial_case(rec_raw_ok, steps=6)
-    assert all(0 in h for h in hist_raw)
+    object.__setattr__(rec_raw_ok, "geometric", object())
+    hist_raw, board_raw = _run_spatial_case(rec_raw_ok, steps=6)
+    assert all(0 in h for h in hist_raw[:5])
+    assert any(v.confirmed and v.locked_identity == "C-1" for v in board_raw.live_track_views())
 
     # 3. Genuinely unreadable buried track (below tau_consensus) still cools down after max(3, min_consensus_obs).
     #    Frame 0 spawns TENTATIVE (was_occluded=False); frames 1..4 are OCCLUDED_BY (count=1..4); frame 5 skips.
@@ -1736,3 +1738,75 @@ def test_track_gate_no_spatial_heavy_overlap_probes_and_visible_overlap_heartbea
     dec_occ_ov = gate_hb.select_for_recognition(det_ov, t_sec=9.0, rgb=rgb, live_tracks=(primary_occ, nbr_view), board_config=bcfg_hb)
     assert 0 not in dec_occ_ov.recognize_indices
     assert dec_occ_ov.stats.heartbeats_run == 0
+
+
+def test_track_gate_stagnant_occluded_raw_accepted_cools_down() -> None:
+    rgb = _textured_frame()
+    q_buried = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    q_top = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)
+    b_buried, b_top = _aabb(q_buried), _aabb(q_top)
+
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, tau_consensus=0.56, min_consensus_obs=3, min_pool_weight=0.001)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True, min_embeds_before_occluded_cooldown=3, unlocked_retry_sec=10.0))
+    pipe = _SplitScriptedPipeline(has_spatial=True)
+
+    # raw_accepted=True without spatial escalation: BoardGraph ignores OCCLUDED_BY belief updates,
+    # so settled_obs_count never advances. TrackGate must cool down after min_tries instead of spinning.
+    raw_ok = _make_rec("C-1", "Amber Kite", sim=0.75, margin=0.20, accepted=True)
+    top_rec = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
+    steps = 10
+    for _ in range(steps):
+        pipe.push_frame(
+            (
+                DetectedCard(index=0, box=b_buried, score=0.95, cls=0, quad=q_buried),
+                DetectedCard(index=1, box=b_top, score=0.95, cls=0, quad=q_top),
+            ),
+            {0: raw_ok, 1: top_rec},
+        )
+    for idx in range(steps):
+        t_sec = idx * 0.5
+        tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+
+    # Frame 0 spawns TENTATIVE (was_occluded=False); frames 1..3 are OCCLUDED_BY (count=1..3); frames 4..9 skip.
+    buried_embedded = [0 in h for h in pipe.recognized_history]
+    assert buried_embedded == [True, True, True, True, False, False, False, False, False, False]
+
+
+def test_track_gate_progressing_occluded_spatial_caps_retries() -> None:
+    rgb = _textured_frame()
+    q_buried = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    q_top = _rotated_quad(240.0, 180.0, 63.0, 88.0, 0.0)
+    b_buried, b_top = _aabb(q_buried), _aabb(q_top)
+
+    # Unreachable min_pool_weight simulates low-weight buried spatial stacks whose settled_obs_count
+    # advances each frame without ever locking.
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, tau_consensus=0.56, min_consensus_obs=3, min_pool_weight=100.0)
+    board = BoardGraph(bcfg)
+    gate = TrackGate(TrackGateConfig(enabled=True, min_embeds_before_occluded_cooldown=3, unlocked_retry_sec=10.0))
+    pipe = _SplitScriptedPipeline(has_spatial=True)
+
+    sp_ok = _make_rec(None, None, top_id="C-1", top_name="Amber Kite", sim=0.58, margin=0.12, accepted=False)
+    object.__setattr__(sp_ok, "geometric", object())
+    top_rec = _make_rec("C-2", "Cobalt Ridge", emb_axis=2)
+    steps = 10
+    for _ in range(steps):
+        pipe.push_frame(
+            (
+                DetectedCard(index=0, box=b_buried, score=0.95, cls=0, quad=q_buried),
+                DetectedCard(index=1, box=b_top, score=0.95, cls=0, quad=q_top),
+            ),
+            {0: sp_ok, 1: top_rec},
+        )
+    for idx in range(steps):
+        t_sec = idx * 0.5
+        tracked = analyze_tracked_frame(pipe, rgb, t_sec=t_sec, live_tracks=board.live_track_views(), board_config=bcfg, gate=gate)
+        bs = board.step(t_sec, tracked.observations, frame_rgb=rgb, frame_size=(640, 360))
+        gate.observe_step(bs, tracked.observations, t_sec=t_sec, rgb=rgb, recognized_indices=tracked.recognized_indices, frame_stats=tracked.stats)
+
+    # Frame 0 spawns TENTATIVE (was_occluded=False); frames 1..6 are OCCLUDED_BY (count=1..6, cap=min_tries+3=6);
+    # frames 7..9 enter cooldown instead of spinning forever.
+    buried_embedded = [0 in h for h in pipe.recognized_history]
+    assert buried_embedded == [True, True, True, True, True, True, True, False, False, False]
