@@ -165,7 +165,11 @@ class QuadTrainConfig:
         _require_float(self.quad_giou_weight, "quad_giou_weight", lo=0.0)
         _require_float(self.quad_convex_weight, "quad_convex_weight", lo=0.0)
         _require_bool(self.per_level_quad_loss, "per_level_quad_loss")
-        _require_stride_weights(self.stride_quad_weights, "stride_quad_weights")
+        object.__setattr__(
+            self,
+            "stride_quad_weights",
+            _require_stride_weights(self.stride_quad_weights, "stride_quad_weights"),
+        )
         _require_bool(self.four_way_corners, "four_way_corners")
         _require_float(
             self.square_aspect_thresh,
@@ -441,12 +445,12 @@ def canonicalize_quad_np(pts: np.ndarray, *, is_card: bool = True) -> tuple[np.n
 def quad_aspect_ratio_np(pts: np.ndarray) -> float:
     """Return ``short_side / long_side`` in ``[0, 1]`` from opposite-edge mean lengths."""
     p = np.asarray(pts, dtype=np.float64).reshape(4, 2)
-    e01 = float(np.hypot(*(p[1] - p[0])))
-    e12 = float(np.hypot(*(p[2] - p[1])))
-    e23 = float(np.hypot(*(p[3] - p[2])))
-    e30 = float(np.hypot(*(p[0] - p[3])))
-    m02 = 0.5 * (e01 + e23)
-    m13 = 0.5 * (e12 + e30)
+    edge01 = float(np.hypot(*(p[1] - p[0])))
+    edge12 = float(np.hypot(*(p[2] - p[1])))
+    edge23 = float(np.hypot(*(p[3] - p[2])))
+    edge30 = float(np.hypot(*(p[0] - p[3])))
+    m02 = 0.5 * (edge01 + edge23)
+    m13 = 0.5 * (edge12 + edge30)
     return min(m02, m13) / max(1e-6, max(m02, m13))
 
 
@@ -863,10 +867,11 @@ def compute_quad_corner_loss(
 ) -> Any:
     """Permutation-invariant Smooth-L1 corner loss normalized by GT box diagonal.
 
-    When ``four_way_all`` is True (default in training), every object uses 4-way cyclic invariance
-    so steep camera pitches (>44.3 deg, where foreshortening swaps projected short/long edges)
-    never introduce a discontinuous 90-degree target jump; inference re-canonicalizes quads via
-    ``canonicalize_quad``. Otherwise cards use 2-way (0/180 deg) and hands/near-squares use 4-way.
+    By default, training uses aspect-gated symmetry (``four_way_all=False``): rectangular cards
+    use 2-way (0/180 deg) invariance so the rotation-mode gradient is not halved, while hands and
+    near-square cards (``short_side / long_side >= square_aspect_thresh``) use 4-way
+    (0/90/180/270 deg) invariance. Pass ``four_way_all=True`` to apply 4-way cyclic invariance
+    to every anchor unconditionally. Inference re-canonicalizes quads via ``canonicalize_quad``.
     Returns per-anchor loss vector of shape ``(N,)``.
     """
     import torch
@@ -1225,15 +1230,15 @@ def build_yolox_quad(
             quad_loss_vec = None
             if pred_q.numel() > 0:
                 gq4 = quad_targets_t.view(-1, 4, 2)
-                e01 = torch.linalg.vector_norm(gq4[:, 1] - gq4[:, 0], dim=1)
-                e12 = torch.linalg.vector_norm(gq4[:, 2] - gq4[:, 1], dim=1)
-                e23 = torch.linalg.vector_norm(gq4[:, 3] - gq4[:, 2], dim=1)
-                e30 = torch.linalg.vector_norm(gq4[:, 0] - gq4[:, 3], dim=1)
-                m02 = 0.5 * (e01 + e23)
-                m13 = 0.5 * (e12 + e30)
+                edge01 = torch.linalg.vector_norm(gq4[:, 1] - gq4[:, 0], dim=1)
+                edge12 = torch.linalg.vector_norm(gq4[:, 2] - gq4[:, 1], dim=1)
+                edge23 = torch.linalg.vector_norm(gq4[:, 3] - gq4[:, 2], dim=1)
+                edge30 = torch.linalg.vector_norm(gq4[:, 0] - gq4[:, 3], dim=1)
+                m02 = 0.5 * (edge01 + edge23)
+                m13 = 0.5 * (edge12 + edge30)
                 card_ratio_sl = torch.minimum(m02, m13) / torch.maximum(m02, m13).clamp(min=1e-6)
-                # Aspect-gate 4-way corner symmetry so rectangular cards keep full 2-way (0/180)
-                # rotation drive while hands and near-square cards remain 4-way invariant.
+                # Recompute effective_sq directly from gt_classes and gt_quads so aspect gating
+                # always honors four_way_corners and square_aspect_thresh regardless of column 13.
                 effective_sq = (
                     quad_is_hand_t | (card_ratio_sl >= self.square_aspect_thresh)
                     if self.four_way_corners

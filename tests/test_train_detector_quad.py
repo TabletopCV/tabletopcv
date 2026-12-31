@@ -364,6 +364,20 @@ def test_quad_config_validation_and_param_group_lr_scaling() -> None:
         with pytest.raises(ValueError):
             parse_quad_config({"streams": [{"jsonl": "a.jsonl"}], **bad_cfg})
 
+    # Direct dataclass defaults and list-to-tuple normalization match parsed defaults.
+    direct_cfg = QuadTrainConfig(
+        streams=(QuadStreamSpec(name="s", jsonl="a.jsonl"),),
+        stride_quad_weights=[1.0, 2.0, 3.0],  # type: ignore[arg-type]
+    )
+    direct_aug = QuadAugment()
+    assert direct_cfg.quad_giou_weight == 0.0
+    assert direct_cfg.per_level_quad_loss is True
+    assert direct_cfg.stride_quad_weights == (1.0, 2.0, 3.0)
+    assert isinstance(direct_cfg.stride_quad_weights, tuple)
+    assert direct_cfg.head_lr_mult == pytest.approx(3.0)
+    assert direct_cfg.square_aspect_thresh == pytest.approx(0.88)
+    assert direct_aug.final_aug_intensity == 0.0
+
     with pytest.raises(ValueError, match="head_lr_mult"):
         QuadTrainConfig(head_lr_mult=0.0, streams=(QuadStreamSpec(name="s", jsonl="a.jsonl"),))
     with pytest.raises(ValueError, match="final_aug_intensity"):
@@ -395,6 +409,55 @@ def test_quad_config_validation_and_param_group_lr_scaling() -> None:
     assert uniform[1]["lr"] == pytest.approx(4e-4)
     head_only = split_quad_param_groups(named[2:], head_lr_mult=3.0, base_lr=4e-4)
     assert [g["name"] for g in head_only] == ["head"]
+
+
+def test_quad_cli_override_forwarding_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cardvision.train_detector import cli as train_cli
+    from cardvision.train_detector import quad as quad_mod
+
+    cfg_file = tmp_path / "quad.json"
+    cfg_file.write_text(
+        json.dumps({
+            "quad_giou_weight": 2.0,
+            "head_lr_mult": 1.0,
+            "augment": {"final_aug_intensity": 0.5},
+            "streams": [{"jsonl": "a.jsonl"}],
+        }),
+        encoding="utf-8",
+    )
+    captured: list[QuadTrainConfig] = []
+    monkeypatch.setattr(train_cli, "_require_train_extra", lambda: None)
+    monkeypatch.setattr(quad_mod, "train_quad", lambda cfg, *_args, **_kw: (captured.append(cfg) or {}))
+
+    # Explicit 0.0 overrides must not be dropped as falsy.
+    rc_zero = cli.main([
+        "train-detector", "--quad", "--config", str(cfg_file), "--out", str(tmp_path / "out"),
+        "--init", "random", "--quad-giou-weight", "0.0", "--head-lr-mult", "2.5", "--final-aug-intensity", "0.0",
+    ])
+    assert rc_zero == 0
+    assert captured[-1].quad_giou_weight == 0.0
+    assert captured[-1].head_lr_mult == pytest.approx(2.5)
+    assert captured[-1].augment.final_aug_intensity == 0.0
+
+    rc_pos = cli.main([
+        "train-detector", "--quad", "--config", str(cfg_file), "--out", str(tmp_path / "out"),
+        "--init", "random", "--quad-giou-weight", "1.5", "--head-lr-mult", "4.0", "--final-aug-intensity", "0.35",
+    ])
+    assert rc_pos == 0
+    assert captured[-1].quad_giou_weight == pytest.approx(1.5)
+    assert captured[-1].head_lr_mult == pytest.approx(4.0)
+    assert captured[-1].augment.final_aug_intensity == pytest.approx(0.35)
+
+    for bad_flag, bad_val in (
+        ("--quad-giou-weight", "-1.0"),
+        ("--head-lr-mult", "0.0"),
+        ("--final-aug-intensity", "1.5"),
+    ):
+        rc_bad = cli.main([
+            "train-detector", "--quad", "--config", str(cfg_file), "--out", str(tmp_path / "out"),
+            "--init", "random", bad_flag, bad_val,
+        ])
+        assert rc_bad == 2
 
 
 @pytest.mark.skipif(not _HAS_TORCH, reason="PyTorch is not installed")
@@ -460,7 +523,7 @@ def test_build_yolox_quad_train_and_eval_forward_contract() -> None:
 
 
 @pytest.mark.skipif(not (_HAS_TORCH and _HAS_YOLOX), reason="PyTorch and YOLOX are not installed")
-def test_per_level_quad_loss_stride32_gradient_parity_torch() -> None:
+def test_per_level_quad_loss_stride32_gradient_parity_torch(monkeypatch: pytest.MonkeyPatch) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("yolox")
     from cardvision.train_detector.quad import build_yolox_quad
@@ -484,3 +547,75 @@ def test_per_level_quad_loss_stride32_gradient_parity_torch() -> None:
     assert float(grad_bal[:10].sum()) == pytest.approx(float(grad_bal[10]))
     assert float(grad_bal[:10].sum()) == pytest.approx(0.5)
     assert float(grad_bal[10]) == pytest.approx(0.5)
+
+    # All 3 FPN levels with non-unit stride weights (both per_level=True and False).
+    all3_lvls = torch.tensor([0, 0, 1, 2], dtype=torch.int64)
+    all3_errs = torch.tensor([1.0, 1.0, 2.0, 3.0], dtype=torch.float32)
+    m.head.stride_quad_weights = (1.0, 2.0, 3.0)
+    m.head.per_level_quad_loss = True
+    assert float(m.head._reduce_quad_loss(all3_errs, all3_lvls, 4.0)) == pytest.approx(
+        (1.0 * 1.0 + 2.0 * 2.0 + 3.0 * 3.0) / 6.0
+    )
+    m.head.per_level_quad_loss = False
+    assert float(m.head._reduce_quad_loss(all3_errs, all3_lvls, 4.0)) == pytest.approx(
+        (1.0 + 1.0 + 4.0 + 9.0) / 4.0
+    )
+
+    # Empty anchor tensor returns 0.0 cleanly.
+    assert float(m.head._reduce_quad_loss(torch.zeros(0), torch.zeros(0, dtype=torch.int64), 1.0)) == 0.0
+
+    # Controlled get_quad_losses check: all 3 levels active, all-empty batch, and four_way_corners=False vs True.
+    m.head.use_l1 = False
+    m.head.ignore_boxes = None
+    m.head.hand_supervised = None
+    m.head.stride_quad_weights = (1.0, 1.0, 1.0)
+    m.head.per_level_quad_loss = True
+    x_shifts = [torch.zeros(1, 3840), torch.zeros(1, 960), torch.zeros(1, 240)]
+    y_shifts = [torch.zeros(1, 3840), torch.zeros(1, 960), torch.zeros(1, 240)]
+    exp_strides = [torch.full((1, 3840), 8.0), torch.full((1, 960), 16.0), torch.full((1, 240), 32.0)]
+    outputs = torch.zeros(1, 5040, 8, dtype=torch.float32)
+    fg_indices = [0, 3840, 4800]
+    outputs[0, fg_indices, :] = torch.tensor([200.0, 200.0, 95.0, 100.0, 0.0, 0.0, 0.0, 0.0])
+    half_diag = 0.5 * math.sqrt(95.0**2 + 100.0**2 + 1e-4)
+    gt_quad = torch.tensor([152.5, 150.0, 247.5, 150.0, 247.5, 250.0, 152.5, 250.0], dtype=torch.float32)
+    pred_90 = torch.cat([gt_quad[2:8], gt_quad[0:2]], dim=0)
+    center_rep = torch.tensor([200.0, 200.0] * 4, dtype=torch.float32)
+    quad_raw_all = torch.zeros(1, 5040, 8, dtype=torch.float32)
+    quad_raw_all[0, fg_indices, :] = (pred_90 - center_rep) / half_diag
+
+    fg_mask = torch.zeros(5040, dtype=torch.bool)
+    fg_mask[fg_indices] = True
+    monkeypatch.setattr(
+        m.head,
+        "get_assignments",
+        lambda *_args: (
+            torch.zeros(3, dtype=torch.float32),
+            fg_mask,
+            torch.ones(3, dtype=torch.float32),
+            torch.zeros(3, dtype=torch.int64),
+            3,
+        ),
+    )
+
+    labels = torch.zeros(1, 1, 15, dtype=torch.float32)
+    labels[0, 0, 1:5] = torch.tensor([200.0, 200.0, 95.0, 100.0])
+    labels[0, 0, 5:13] = gt_quad
+    labels[0, 0, 13] = 1.0
+
+    m.head.four_way_corners = True
+    m.head.get_quad_losses(None, x_shifts, y_shifts, exp_strides, labels, outputs, [], quad_raw_all, torch.float32)
+    assert m.head.last_loss_components["fg_s8"] == 1.0
+    assert m.head.last_loss_components["fg_s16"] == 1.0
+    assert m.head.last_loss_components["fg_s32"] == 1.0
+    assert m.head.last_loss_components["loss_quad"] == pytest.approx(0.0, abs=1e-4)
+
+    m.head.four_way_corners = False
+    m.head.get_quad_losses(None, x_shifts, y_shifts, exp_strides, labels, outputs, [], quad_raw_all, torch.float32)
+    assert m.head.last_loss_components["loss_quad"] > 0.2
+
+    empty_labels = torch.zeros(1, 1, 15, dtype=torch.float32)
+    m.head.get_quad_losses(None, x_shifts, y_shifts, exp_strides, empty_labels, outputs, [], quad_raw_all, torch.float32)
+    assert m.head.last_loss_components["loss_quad"] == 0.0
+    assert m.head.last_loss_components["fg_s8"] == 0.0
+    assert m.head.last_loss_components["fg_s16"] == 0.0
+    assert m.head.last_loss_components["fg_s32"] == 0.0
