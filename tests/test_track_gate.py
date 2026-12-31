@@ -36,7 +36,7 @@ from cardvision.infer import (
     events_cli,
     events_to_jsonl,
 )
-from cardvision.infer.board_graph import BoardGraph, BoardGraphConfig, _box_motion_luma, _rgb_to_luma
+from cardvision.infer.board_graph import BoardGraph, BoardGraphConfig, TrackGateView, _box_motion_luma, _rgb_to_luma
 from cardvision.infer.frames import Frame
 from cardvision.infer.pipeline import Card as DetectedCard
 from cardvision.recognize import AcceptRule, Look, Recognizer, choose_among, choose_look, load_accept
@@ -2011,3 +2011,123 @@ def test_track_gate_stacked_top_demotion_refreshes_anchor_without_oscillation() 
     assert anc_b.from_visible is True
     assert anc_b.last_embed_t == pytest.approx(9.0)
     assert anc_b.top1_sim == pytest.approx(0.72)
+
+
+def test_track_gate_light_corner_hand_patch_reembed_and_first_resettle() -> None:
+    """Light corner hand cover (<40%) re-embeds on RGB divergence, embeds unmatched corner holds,
+    and embeds unlocked tracks on their first clean stationary resettle frame."""
+    rgb = _textured_frame()
+    q0 = _rotated_quad(200.0, 180.0, 63.0, 88.0, 0.0)
+    b0 = _aabb(q0)
+    bx, by, bw, bh = b0
+    # Light hand covers ~25% of top-left corner of b0; heavy hand covers ~75% of b0.
+    q_light_hand = _rotated_quad(bx + bw * 0.25, by + bh * 0.25, bw * 0.5, bh * 0.5, 0.0)
+    q_heavy_hand = _rotated_quad(200.0, 180.0, 100.0, 110.0, 0.0)
+
+    bcfg = BoardGraphConfig(tau_single=0.62, delta_single=0.05, min_consensus_obs=3)
+
+    # 1. Unmatched face under light corner hand cover (25%) embeds even with high motion;
+    #    heavy hand cover (>= 40%) still skips.
+    gate_u = TrackGate(TrackGateConfig(enabled=True))
+    rgb_hi = rgb.copy()
+    rgb_hi[int(by) : int(by + bh), int(bx) : int(bx + bw)] = 250
+    det_light = DetectedFrame(
+        name="u-light",
+        source="mem",
+        t=0.5,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(
+            DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+            DetectedCard(index=1, box=_aabb(q_light_hand), score=0.92, cls=DETECTOR_HAND_CLASS, quad=q_light_hand),
+        ),
+        detect_ms=1.0,
+    )
+    det_heavy = DetectedFrame(
+        name="u-heavy",
+        source="mem",
+        t=0.5,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(
+            DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+            DetectedCard(index=1, box=_aabb(q_heavy_hand), score=0.92, cls=DETECTOR_HAND_CLASS, quad=q_heavy_hand),
+        ),
+        detect_ms=1.0,
+    )
+    dec_u_light = gate_u.select_for_recognition(det_light, t_sec=0.5, rgb=rgb_hi, live_tracks=(), board_config=bcfg)
+    dec_u_heavy = gate_u.select_for_recognition(det_heavy, t_sec=0.5, rgb=rgb_hi, live_tracks=(), board_config=bcfg)
+    assert 0 in dec_u_light.recognize_indices
+    assert 0 not in dec_u_heavy.recognize_indices
+
+    # 2. Locked track under 25% corner hand cover skips when RGB patch still matches anchor,
+    #    and re-embeds when RGB patch diverges (card swapped underneath fingers).
+    board_l = BoardGraph(bcfg)
+    gate_l = TrackGate(TrackGateConfig(enabled=True))
+    pipe_l = _SplitScriptedPipeline(has_spatial=False)
+    pipe_l.push_frame((DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),), {0: _make_rec("C-1", "Amber Kite")})
+    tr0 = analyze_tracked_frame(pipe_l, rgb, t_sec=0.0, live_tracks=(), board_config=bcfg, gate=gate_l)
+    bs0 = board_l.step(0.0, tr0.observations, frame_rgb=rgb, frame_size=(640, 360))
+    gate_l.observe_step(bs0, tr0.observations, t_sec=0.0, rgb=rgb, recognized_indices=tr0.recognized_indices, frame_stats=tr0.stats)
+    views_l = board_l.live_track_views()
+    assert views_l[0].confirmed
+
+    # Unchanged RGB under light corner hand -> skips and carries locked anchor.
+    dec_same = gate_l.select_for_recognition(det_light, t_sec=0.5, rgb=rgb, live_tracks=views_l, board_config=bcfg)
+    assert 0 not in dec_same.recognize_indices
+    assert dec_same.carried_observations[0].top_candidates[0].card_id == "C-1"
+
+    # Diverged RGB (different card landed under 25% corner fingers) -> MUST re-embed for Z-Stack Gate.
+    rgb_swapped = rgb.copy()
+    rgb_swapped[int(by) : int(by + bh), int(bx) : int(bx + bw)] = 255 - rgb_swapped[int(by) : int(by + bh), int(bx) : int(bx + bw)]
+    dec_div = gate_l.select_for_recognition(det_light, t_sec=0.5, rgb=rgb_swapped, live_tracks=views_l, board_config=bcfg)
+    assert 0 in dec_div.recognize_indices
+
+    # Diverged RGB under heavy hand cover (>= 40%) still skips cleanly.
+    dec_heavy_l = gate_l.select_for_recognition(det_heavy, t_sec=0.5, rgb=rgb_swapped, live_tracks=views_l, board_config=bcfg)
+    assert 0 not in dec_heavy_l.recognize_indices
+
+    # 3. Unlocked MOVING track on its first still resettle frame (not high motion) embeds immediately,
+    #    and an unlocked track under 25% corner hand cover embeds even without a spatial stage.
+    moving_view = TrackGateView(
+        track_id=f"T{9}",
+        num_id=9,
+        cls=0,
+        state="MOVING",
+        confirmed=False,
+        locked_identity=None,
+        locked_card_id=None,
+        lock_confidence=0.0,
+        box=b0,
+        settled_box=b0,
+        quad=q0,
+        settled_quad=q0,
+        settled_streak=0,
+        settled_obs_count=0,
+        challenger_streak=0,
+    )
+    gate_m = TrackGate(TrackGateConfig(enabled=True, skip_occluded_without_spatial=True))
+    gate_m._prev_luma = _rgb_to_luma(rgb)
+    det_still = DetectedFrame(
+        name="still",
+        source="mem",
+        t=0.5,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),),
+        detect_ms=1.0,
+    )
+    dec_still = gate_m.select_for_recognition(det_still, t_sec=0.5, rgb=rgb, live_tracks=(moving_view,), board_config=bcfg, has_spatial=False)
+    assert 0 in dec_still.recognize_indices
+
+    dec_lh_unlk = gate_m.select_for_recognition(det_light, t_sec=0.5, rgb=rgb_hi, live_tracks=(moving_view,), board_config=bcfg, has_spatial=False)
+    assert 0 in dec_lh_unlk.recognize_indices
+
+    dec_hh_unlk = gate_m.select_for_recognition(det_heavy, t_sec=0.5, rgb=rgb, live_tracks=(moving_view,), board_config=bcfg, has_spatial=False)
+    assert 0 not in dec_hh_unlk.recognize_indices

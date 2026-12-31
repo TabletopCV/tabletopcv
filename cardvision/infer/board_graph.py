@@ -38,6 +38,7 @@ _LUMA_MAX_W = 160
 _LUMA_MAX_H = 90
 _QUAL_GRID = 32
 _REF_STEP_DT_SEC = 0.2
+LIGHT_HAND_MAX_COVER = 0.40
 
 
 def box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -545,6 +546,7 @@ class _ResolvedObs:
     haze_contrast: float
     motion_score: float
     quality_score: float
+    static_quality_score: float
     unoverlapped_quality_score: float
 
 
@@ -1215,6 +1217,7 @@ class BoardGraph:
 
             if obs.quality_score is not None:
                 qual = float(obs.quality_score)
+                static_qual = qual
                 unoverlapped_qual = qual
             else:
                 vis_factor = max(0.0, 1.0 - 1.2 * max(ov_frac, hand_cov))
@@ -1224,7 +1227,8 @@ class BoardGraph:
                 sharp_factor = 0.20 + 0.80 * sharpness
                 haze_factor = 0.40 + 0.60 * min(1.0, haze_contrast / 0.55)
                 det_factor = min(1.0, max(0.2, obs.det_score))
-                qual = float(vis_factor * motion_factor * glare_factor * sharp_factor * haze_factor * det_factor)
+                static_qual = float(vis_factor * glare_factor * sharp_factor * haze_factor * det_factor)
+                qual = float(static_qual * motion_factor)
                 unoverlapped_qual = float(
                     0.65 * vis_no_card * motion_factor * glare_factor * sharp_factor * haze_factor * det_factor
                 )
@@ -1239,6 +1243,7 @@ class BoardGraph:
                     haze_contrast=haze_contrast,
                     motion_score=motion,
                     quality_score=qual,
+                    static_quality_score=static_qual,
                     unoverlapped_quality_score=unoverlapped_qual,
                 )
             )
@@ -1308,6 +1313,76 @@ class BoardGraph:
             return ro
         return replace(ro, quality_score=eff_qual)
 
+    def _should_z_stack_separate(self, tr: _BoardTrack, ro: _ResolvedObs) -> bool:
+        """Return True iff ``ro`` proves a different card landed on top of locked track ``tr``."""
+        obs = ro.obs
+        obs_top_ident = obs.top_candidates[0].identity if obs.top_candidates else None
+        if (
+            tr.locked_identity is None
+            or not obs.raw_accepted
+            or obs_top_ident is None
+            or obs_top_ident == tr.locked_identity
+        ):
+            return False
+        if ro.hand_cover_frac < self.config.hand_cover_thresh:
+            if obs.embedding is not None and tr.appearance_ema is not None:
+                c_sim = float(np.dot(tr.appearance_ema, obs.embedding))
+                return ro.static_quality_score >= 0.20 and c_sim < 0.56
+            return (
+                ro.static_quality_score >= 0.35
+                and obs.top1_sim >= self.config.tau_single
+                and obs.margin >= self.config.delta_single
+            )
+        if ro.hand_cover_frac < LIGHT_HAND_MAX_COVER:
+            if (
+                ro.static_quality_score < 0.20
+                or ro.glare_frac > 0.12
+                or ro.sharpness < 0.40
+                or ro.haze_contrast < 0.25
+            ):
+                return False
+            _, raw_sim, raw_margin = _unboosted_top1(obs)
+            if obs.embedding is not None and tr.appearance_ema is not None:
+                c_sim = float(np.dot(tr.appearance_ema, obs.embedding))
+                return (
+                    c_sim < 0.45
+                    and raw_sim >= self.config.tau_single + 0.06
+                    and raw_margin >= self.config.delta_single + 0.05
+                )
+            return (
+                raw_sim >= self.config.tau_single + 0.10
+                and raw_margin >= self.config.delta_single + 0.10
+            )
+        return False
+
+    def _is_clean_light_hand_read(self, ro: _ResolvedObs) -> bool:
+        """Return True iff an unlocked card under light corner hand cover has a high-confidence read."""
+        obs = ro.obs
+        if (
+            obs.cls != 0
+            or not obs.top_candidates
+            or not obs.raw_accepted
+            or ro.hand_cover_frac < self.config.hand_cover_thresh
+            or ro.hand_cover_frac >= LIGHT_HAND_MAX_COVER
+            or ro.overlap_frac >= 0.15
+        ):
+            return False
+        _, raw_sim, raw_margin = _unboosted_top1(obs)
+        return bool(
+            raw_sim >= self.config.tau_single + 0.14
+            and raw_margin >= self.config.delta_single + 0.10
+            and ro.glare_frac <= 0.20
+            and ro.sharpness >= 0.45
+            and ro.haze_contrast >= 0.30
+        )
+
+    def _light_hand_pool_ro(self, ro: _ResolvedObs) -> _ResolvedObs:
+        """Use motion-free quality capped below single-frame fast-lock so hand reads need consensus."""
+        eff_qual = min(0.49, max(ro.quality_score, 0.65 * ro.static_quality_score))
+        if eff_qual == ro.quality_score:
+            return ro
+        return replace(ro, quality_score=eff_qual)
+
     def step(
         self,
         t_sec: float,
@@ -1353,6 +1428,7 @@ class BoardGraph:
         active_ids = sorted(tid for tid, tr in self._tracks.items() if tr.state != "REMOVED")
 
         matched_oids: set[int] = set()
+        z_stack_blocked_oids: set[int] = set()
         det_to_tid: dict[int, int] = {}
         frame_newly_seen: set[str] = set()
 
@@ -1377,22 +1453,12 @@ class BoardGraph:
                         continue
 
                     obs_top_ident = obs.top_candidates[0].identity if obs.top_candidates else None
-                    # Z-Stack Appearance Gate: a cleanly accepted DIFFERENT card landing on top
-                    # of a locked track must NOT overwrite it — keep buried track OCCLUDED_BY and
-                    # spawn a new track on top. Never trigger when the crop is hand-occluded.
-                    if (
-                        ro.hand_cover_frac < self.config.hand_cover_thresh
-                        and tr.locked_identity is not None
-                        and obs.raw_accepted
-                        and obs_top_ident is not None
-                        and obs_top_ident != tr.locked_identity
-                    ):
-                        if obs.embedding is not None and tr.appearance_ema is not None:
-                            c_sim = float(np.dot(tr.appearance_ema, obs.embedding))
-                            if ro.quality_score >= 0.20 and c_sim < 0.56:
-                                continue
-                        elif ro.quality_score >= 0.35 and obs.top1_sim >= self.config.tau_single and obs.margin >= self.config.delta_single:
-                            continue
+                    # Z-Stack Appearance Gate: a cleanly accepted different card landing on top
+                    # of a locked track must not overwrite it; keep buried track OCCLUDED_BY and
+                    # spawn a new track on top.
+                    if self._should_z_stack_separate(tr, ro):
+                        z_stack_blocked_oids.add(oi)
+                        continue
 
                     app_bonus = 0.0
                     if tr.appearance_ema is not None and obs.embedding is not None:
@@ -1417,7 +1483,7 @@ class BoardGraph:
         #    classify heavy-overlap bleed against resolved_by_det and pre-existing locked tracks
         #    so spawn order cannot affect belief updates).
         pre_spawn_det_to_tid = dict(det_to_tid)
-        spawned: list[tuple[_BoardTrack, _ResolvedObs]] = []
+        spawned: list[tuple[int, _BoardTrack, _ResolvedObs]] = []
         for oi, ro in enumerate(resolved):
             if oi in matched_oids:
                 continue
@@ -1441,9 +1507,9 @@ class BoardGraph:
             )
             self._tracks[num_id] = tr
             det_to_tid[obs.det_index] = num_id
-            spawned.append((tr, ro))
+            spawned.append((oi, tr, ro))
 
-        for tr, ro in spawned:
+        for oi, tr, ro in spawned:
             obs = ro.obs
             if (
                 ro.motion_score < self.config.motion_hand_thresh
@@ -1460,6 +1526,14 @@ class BoardGraph:
                 tr.occluded_by = ["HAND"]
                 tr.occluded_by_track_ids = []
                 tr.occlusion_reasons = ["HAND"]
+                if self._is_clean_light_hand_read(ro):
+                    self._update_belief(
+                        tr,
+                        self._light_hand_pool_ro(ro),
+                        t_sec,
+                        resolved_frame_size,
+                        frame_newly_seen,
+                    )
             elif (
                 ro.motion_score < self.config.motion_hand_thresh
                 and ro.overlap_frac >= self.config.partial_occ_thresh
@@ -1480,6 +1554,20 @@ class BoardGraph:
                             tr.state = "VISIBLE"
                             tr.settled_streak = 1
                             tr.settled_thumb = _box_thumb_8x8(obs.box, cur_luma)
+            elif (
+                oi in z_stack_blocked_oids
+                and ro.overlap_frac < 0.15
+                and ro.hand_cover_frac < self.config.hand_cover_thresh
+            ):
+                # Brand-new unobstructed card cleanly separated via Z-Stack Gate on landing;
+                # high motion_score reflects pixel replacement against the buried card, not blur.
+                z_ro = replace(ro, quality_score=max(ro.quality_score, ro.static_quality_score))
+                self._update_belief(tr, z_ro, t_sec, resolved_frame_size, frame_newly_seen)
+                if tr.locked_identity is not None:
+                    tr.state = "MOVING"
+                    tr.occluded_by = ["HAND/MOTION"]
+                    tr.occluded_by_track_ids = []
+                    tr.occlusion_reasons = ["MOTION"]
 
         tid_to_ro: dict[int, _ResolvedObs] = {}
         for ro in resolved:
@@ -1621,6 +1709,14 @@ class BoardGraph:
                 if is_hand_covered:
                     tr.occluded_by = ["HAND"]
                     tr.occlusion_reasons = ["HAND"]
+                    if tr.locked_identity is None and self._is_clean_light_hand_read(ro):
+                        self._update_belief(
+                            tr,
+                            self._light_hand_pool_ro(ro),
+                            t_sec,
+                            resolved_frame_size,
+                            frame_newly_seen,
+                        )
                 elif ro.motion_score >= self.config.motion_hand_thresh:
                     tr.occluded_by = ["HAND/MOTION"]
                     tr.occlusion_reasons = ["MOTION"]
@@ -1635,6 +1731,14 @@ class BoardGraph:
                 tr.settled_streak = 0
                 if tr.locked_identity is None and obs.used_spatial_escalation:
                     self._update_belief(tr, ro, t_sec, resolved_frame_size, frame_newly_seen)
+                elif tr.locked_identity is None and self._is_clean_light_hand_read(ro):
+                    self._update_belief(
+                        tr,
+                        self._light_hand_pool_ro(ro),
+                        t_sec,
+                        resolved_frame_size,
+                        frame_newly_seen,
+                    )
             elif is_heavy_overlap:
                 can_upd, is_clean_top = self._classify_heavy_overlap(ro, resolved_by_det, det_to_tid)
                 if tr.locked_identity is None and can_upd:
@@ -1679,6 +1783,10 @@ class BoardGraph:
                         tr.settled_box = obs.box
                         tr.settled_quad = obs.quad
                         tr.settled_thumb = _box_thumb_8x8(obs.box, cur_luma)
+                elif tr.locked_identity is None:
+                    # First clean stationary frame after MOVING/OCCLUDED_BY: let identity lock
+                    # promptly while keeping state non-VISIBLE until settle_frames_needed completes.
+                    self._update_belief(tr, ro, t_sec, resolved_frame_size, frame_newly_seen)
 
         # 4. Handle unmatched active tracks: OCCLUDED_BY(card/hand) vs MISSING(motion/blink/pending) vs REMOVED
         for tid in active_ids:

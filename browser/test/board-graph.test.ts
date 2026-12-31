@@ -790,4 +790,100 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
       expect(sRev.byDetIndex.get(detIdx)!.lockConfidence).toBeCloseTo(0.64, 6);
     }
   });
+
+  it("separates high-motion Z-stack landings, supports light corner hand consensus, and locks on first resettle", () => {
+    const slotA: [number, number, number, number] = [100, 100, 100, 140];
+    const slotB: [number, number, number, number] = [102, 96, 100, 140];
+    const slotC: [number, number, number, number] = [106, 92, 100, 140];
+    const lightHand: [number, number, number, number] = [106, 92, 50, 62];
+    const heavyHand: [number, number, number, number] = [100, 100, 80, 90];
+
+    const cfg = { tauSingle: 0.56, deltaSingle: 0.05, tauConsensus: 0.5, deltaConsensus: 0.05, minConsensusObs: 3 };
+    const mk = (
+      detIndex: number,
+      box: [number, number, number, number],
+      cardId: string,
+      name: string,
+      sim: number,
+      margin: number,
+      axis: number,
+      motion = 0,
+      glare = 0.01,
+    ): BoardObservation => {
+      const emb = new Float32Array(8);
+      emb[axis % 8] = 1;
+      return {
+        detIndex,
+        box,
+        detScore: 0.92,
+        cls: 0,
+        topCandidates: [
+          { identity: name, cardId, name, similarity: sim },
+          { identity: "OTHER", cardId: "OTHER", name: "Other", similarity: Math.max(0, sim - margin) },
+        ],
+        top1Sim: sim,
+        margin,
+        rawAccepted: true,
+        embedding: emb,
+        glareFrac: glare,
+        sharpness: 0.95,
+        hazeContrast: 0.55,
+        motionScore: motion,
+      };
+    };
+
+    const g = new BoardGraph(cfg);
+    g.step(0.0, [mk(0, slotA, "CARD-A", "Alpha", 0.72, 0.22, 0, 0)]);
+    const s1 = g.step(0.5, [mk(0, slotB, "CARD-B", "Beta", 0.66, 0.14, 1, 45)]);
+    const t1f1 = s1.tracks.find((t) => t.trackId === "T1")!;
+    const t2f1 = s1.tracks.find((t) => t.trackId === "T2")!;
+    expect(t1f1.state).toBe("OCCLUDED_BY");
+    expect(t1f1.occludedBy).toEqual(["T2"]);
+    expect(t1f1.box).toEqual(slotA);
+    expect(t2f1.lockedCardId).toBe("CARD-B");
+    expect(t2f1.state).toBe("MOVING");
+
+    const s2 = g.step(1.0, [
+      mk(0, slotC, "CARD-C", "Gamma", 0.78, 0.24, 2, 48),
+      { detIndex: 1, box: lightHand, detScore: 0.92, cls: DETECTOR_HAND_CLASS },
+    ]);
+    const t3f2 = s2.tracks.find((t) => t.trackId === "T3")!;
+    expect(t3f2.lockedCardId).toBeNull();
+    expect(s2.tracks.find((t) => t.trackId === "T2")!.state).toBe("OCCLUDED_BY");
+
+    const s3 = g.step(1.5, [mk(0, slotC, "CARD-C", "Gamma", 0.78, 0.24, 2, 4)]);
+    expect(s3.tracks.find((t) => t.trackId === "T3")!.lockedCardId).toBe("CARD-C");
+    expect(s3.tracks.find((t) => t.trackId === "T3")!.state).toBe("OCCLUDED_BY");
+
+    const s4 = g.step(2.0, [mk(0, slotC, "CARD-C", "Gamma", 0.79, 0.25, 2, 3)]);
+    expect(s4.tracks.find((t) => t.trackId === "T3")!.state).toBe("VISIBLE");
+
+    // Light corner hand cover (<40%) locks after 3 slam-dunk reads; heavy hand (>=40%) never locks.
+    const gLight = new BoardGraph(cfg);
+    const l0 = gLight.step(0.0, [
+      mk(0, slotA, "OGN-097", "Clairvoyance", 0.8, 0.27, 4, 45, 0.12),
+      { detIndex: 1, box: [100, 100, 50, 70], detScore: 0.92, cls: DETECTOR_HAND_CLASS },
+    ]);
+    const l1 = gLight.step(0.5, [
+      mk(0, slotA, "OGN-097", "Clairvoyance", 0.86, 0.34, 4, 45, 0.12),
+      { detIndex: 1, box: [100, 100, 50, 70], detScore: 0.92, cls: DETECTOR_HAND_CLASS },
+    ]);
+    const l2 = gLight.step(1.0, [
+      mk(0, slotA, "OGN-097", "Clairvoyance", 0.82, 0.32, 4, 45, 0.12),
+      { detIndex: 1, box: [100, 100, 50, 70], detScore: 0.92, cls: DETECTOR_HAND_CLASS },
+    ]);
+    expect(l0.tracks[0]!.lockedCardId).toBeNull();
+    expect(l1.tracks[0]!.lockedCardId).toBeNull();
+    expect(l2.tracks[0]!.lockedCardId).toBe("OGN-097");
+
+    const gHeavy = new BoardGraph(cfg);
+    let lh!: ReturnType<BoardGraph["step"]>;
+    for (let k = 0; k < 5; k++) {
+      lh = gHeavy.step(k * 0.5, [
+        mk(0, slotA, "OGN-097", "Clairvoyance", 0.88, 0.35, 4, 45, 0.05),
+        { detIndex: 1, box: heavyHand, detScore: 0.92, cls: DETECTOR_HAND_CLASS },
+      ]);
+    }
+    expect(lh.tracks[0]!.lockedCardId).toBeNull();
+  });
 });

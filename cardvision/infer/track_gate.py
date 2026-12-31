@@ -31,6 +31,7 @@ from cardvision.detect.quad import (
     quad_tilt_deg,
 )
 from cardvision.infer.board_graph import (
+    LIGHT_HAND_MAX_COVER,
     BoardCandidate,
     BoardGraph,
     BoardGraphConfig,
@@ -592,18 +593,20 @@ class TrackGate:
                     ccov = cov
 
             is_hand_covered = hcov >= board_config.hand_cover_thresh
+            is_heavy_hand = hcov >= LIGHT_HAND_MAX_COVER
             is_heavy_overlap = ccov >= board_config.partial_occ_thresh
+            is_light_hand = is_hand_covered and not is_heavy_hand and not is_heavy_overlap
             motion = _box_motion_luma(card.box, self._prev_luma, cur_luma)
             is_high_motion = motion >= board_config.motion_hand_thresh
 
             match = det_to_track.get(didx)
             if match is None:
-                # BoardGraph never updates belief or triggers Z-Stack gate on hand-covered new detections
-                # (even when a spatial stage is loaded). Keep embeddings for high-motion detections
-                # within a confirmed track's association radius so BoardGraph can re-associate moved cards.
-                if is_hand_covered:
+                # Heavy hand cover (or hand + heavy card overlap) never updates belief or fires
+                # Z-Stack separation. Keep embeddings for light corner hand holds and for
+                # high-motion detections within a confirmed track's association radius.
+                if is_heavy_hand or (is_hand_covered and is_heavy_overlap):
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
-                elif is_high_motion and not any(
+                elif is_high_motion and not is_light_hand and not any(
                     tr.confirmed and _within_board_assoc_radius(tr, card)
                     for tr in face_tracks
                 ):
@@ -634,13 +637,36 @@ class TrackGate:
                     anchor = None
 
                 if is_hand_covered:
-                    if anchor is not None and anchor.from_visible:
-                        resolved_look = self._resolve_carried_look(anchor, card.quad, max_err_deg=90.0)
-                        if resolved_look is None:
-                            resolved_look = anchor.look_fallback
-                        skip_map[didx] = ("occluded", self._carried_locked_obs(card, anchor, resolved_look))
-                    else:
-                        skip_map[didx] = ("occluded", _unrecognized_obs(card))
+                    if is_heavy_hand:
+                        if anchor is not None and anchor.from_visible:
+                            resolved_look = self._resolve_carried_look(anchor, card.quad, max_err_deg=90.0)
+                            if resolved_look is None:
+                                resolved_look = anchor.look_fallback
+                            skip_map[didx] = ("occluded", self._carried_locked_obs(card, anchor, resolved_look))
+                        else:
+                            skip_map[didx] = ("occluded", _unrecognized_obs(card))
+                    elif (
+                        anchor is not None
+                        and anchor.from_visible
+                        and rgb is not None
+                        and self._geometry_matches(
+                            anchor.box,
+                            anchor.quad,
+                            card.box,
+                            card.quad,
+                            min_iou=self.config.min_quad_iou,
+                            max_axis_deg=self.config.max_axis_diff_deg,
+                        )
+                    ):
+                        # Under light corner hand cover (< 40%), only carry forward when live RGB
+                        # still matches the anchor; if pixels diverged (e.g. a new card landed on
+                        # top while fingers still brush a corner), re-embed for Z-Stack Gate.
+                        mad, ncc = _patch_metrics(cur_patch, anchor.patch)
+                        if mad <= self.config.max_patch_mad and ncc >= self.config.min_patch_ncc:
+                            resolved_look = self._resolve_carried_look(anchor, card.quad, max_err_deg=90.0)
+                            if resolved_look is None:
+                                resolved_look = anchor.look_fallback
+                            skip_map[didx] = ("occluded", self._carried_locked_obs(card, anchor, resolved_look))
                     continue
 
                 if anchor is None:
@@ -824,11 +850,16 @@ class TrackGate:
             # Case B: Unlocked track.
             if not tr.confirmed:
                 self._pre_step_settled_obs[tr.track_id] = int(tr.settled_obs_count)
-                if is_high_motion or first_moving_resettle:
+                if is_high_motion and not is_light_hand:
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
                     continue
                 is_occ = is_hand_covered or is_heavy_overlap
-                if is_hand_covered and not has_spatial and self.config.skip_occluded_without_spatial:
+                if (
+                    is_hand_covered
+                    and not is_light_hand
+                    and not has_spatial
+                    and self.config.skip_occluded_without_spatial
+                ):
                     skip_map[didx] = ("occluded", _unrecognized_obs(card))
                     continue
                 ue = self._unlocked.get(tr.track_id)
