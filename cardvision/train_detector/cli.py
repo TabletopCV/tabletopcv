@@ -34,6 +34,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="train a 3-class 4-corner quad YOLOX detector (YOLOX-S 960x544 or YOLOX-Nano 640x384)")
     parser.add_argument("--arch", choices=("yolox-s", "yolox-nano"), default=None,
                         help="with --quad: override the config's detector backbone (yolox-s or yolox-nano)")
+    parser.add_argument("--quad-giou-weight", type=float, default=None, metavar="W",
+                        help="with --quad: override enclosing-AABB GIoU auxiliary loss weight (default: 0.0)")
+    parser.add_argument("--head-lr-mult", type=float, default=None, metavar="M",
+                        help="with --quad: override head LR multiplier relative to backbone (default: 3.0; 1.0 = uniform)")
+    parser.add_argument("--final-aug-intensity", type=float, default=None, metavar="X",
+                        help="with --quad: override augmentation intensity in the final closing phase (default: 0.0)")
     parser.add_argument("--out", required=True, type=Path, metavar="DIR",
                         help="the folder to write the run into: run.json, train-log.jsonl, last.pth, metrics.json")
     parser.add_argument("--init", metavar="CKPT",
@@ -96,6 +102,12 @@ def _run(args: argparse.Namespace) -> int:
             q_changes["seed"] = args.seed
         if args.workers is not None:
             q_changes["workers"] = args.workers
+        if args.quad_giou_weight is not None:
+            q_changes["quad_giou_weight"] = args.quad_giou_weight
+        if args.head_lr_mult is not None:
+            q_changes["head_lr_mult"] = args.head_lr_mult
+        if args.final_aug_intensity is not None:
+            q_changes["augment"] = replace(qcfg.augment, final_aug_intensity=args.final_aug_intensity)
         if q_changes:
             qcfg = replace(qcfg, **q_changes)
         if args.download_pretrained and args.init is None and qcfg.init is None:
