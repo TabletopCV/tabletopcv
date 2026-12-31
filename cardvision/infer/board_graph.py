@@ -1457,7 +1457,12 @@ class BoardGraph:
                     # of a locked track must not overwrite it; keep buried track OCCLUDED_BY and
                     # spawn a new track on top.
                     if self._should_z_stack_separate(tr, ro):
-                        z_stack_blocked_oids.add(oi)
+                        if (
+                            best_iou >= 0.08
+                            or _cover_frac(tr.settled_box, obs.box, tr.settled_quad, obs.quad)
+                            >= self.config.buried_cover_thresh
+                        ):
+                            z_stack_blocked_oids.add(oi)
                         continue
 
                     app_bonus = 0.0

@@ -1805,8 +1805,10 @@ def test_board_graph_light_corner_hand_consensus_and_negative_guards() -> None:
         sh = g_heavy.step(k * 0.5, [_obs(0.88, 0.35), BoardObservation(det_index=1, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
     assert sh.tracks[0].locked_card_id is None
 
-    # 4. Z-Stack negative guard: high glare on landing card blocks single-frame fast-lock, and
-    #    heavy hand cover (>= 40%) blocks Z-Stack separation so locked track stays intact.
+    # 4. Z-Stack negative guards:
+    #    (a) heavy hand cover (>= 40%) blocks Z-Stack separation so locked track stays intact;
+    #    (b) light hand cover with glare > 0.12 blocks Z-Stack separation;
+    #    (c) high-glare landing card blocks single-frame fast-lock even when unobstructed.
     g_guard = BoardGraph(cfg)
     g_guard.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
     other_emb = np.zeros(8, dtype=np.float32)
@@ -1832,3 +1834,119 @@ def test_board_graph_light_corner_hand_consensus_and_negative_guards() -> None:
     s_heavy_split = g_guard.step(0.5, [other_obs, BoardObservation(det_index=1, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
     assert len(s_heavy_split.tracks) == 1
     assert s_heavy_split.tracks[0].locked_card_id == "OGN-097"
+
+    g_glare_lh = BoardGraph(cfg)
+    g_glare_lh.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    glare_other = BoardObservation(
+        det_index=0,
+        box=slot,
+        det_score=0.92,
+        cls=0,
+        top_candidates=other_obs.top_candidates,
+        top1_sim=0.86,
+        margin=0.36,
+        raw_accepted=True,
+        embedding=other_emb,
+        glare_frac=0.18,
+        sharpness=0.95,
+        haze_contrast=0.55,
+        motion_score=45.0,
+    )
+    s_glare_lh = g_glare_lh.step(0.5, [glare_other, BoardObservation(det_index=1, box=light_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert len(s_glare_lh.tracks) == 1
+    assert s_glare_lh.tracks[0].locked_card_id == "OGN-097"
+
+    g_glare_land = BoardGraph(cfg)
+    g_glare_land.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    s_glare_land = g_glare_land.step(0.5, [glare_other])
+    t2_glare = next(t for t in s_glare_land.tracks if t.track_id == "T2")
+    assert t2_glare.locked_card_id is None
+
+    # 5. Clean 15% corner hand cover (glare=0, det=1.0 -> 0.65 * static_qual > 0.50) must STILL cap
+    #    pooled quality at 0.49 so single-frame fast-lock never fires under hand cover.
+    tiny_corner_hand = (100.0, 100.0, 30.0, 70.0)  # covers exactly 15% of slot
+    g_cap = BoardGraph(cfg)
+    clean_corner_obs = BoardObservation(
+        det_index=0,
+        box=slot,
+        det_score=1.0,
+        cls=0,
+        top_candidates=(
+            BoardCandidate(identity="Clairvoyance", card_id="OGN-097", name="Clairvoyance", similarity=0.88),
+            BoardCandidate(identity="Other", card_id="OGN-001", name="Other", similarity=0.50),
+        ),
+        top1_sim=0.88,
+        margin=0.38,
+        raw_accepted=True,
+        embedding=np.array([0, 0, 0, 0, 1, 0, 0, 0], dtype=np.float32),
+        glare_frac=0.0,
+        sharpness=1.0,
+        haze_contrast=0.65,
+        motion_score=45.0,
+    )
+    c0 = g_cap.step(0.0, [clean_corner_obs, BoardObservation(det_index=1, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    c1 = g_cap.step(0.5, [clean_corner_obs, BoardObservation(det_index=1, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    c2 = g_cap.step(1.0, [clean_corner_obs, BoardObservation(det_index=1, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    assert c0.tracks[0].locked_card_id is None
+    assert c1.tracks[0].locked_card_id is None
+    assert c2.tracks[0].locked_card_id == "OGN-097"
+
+    # 6. Light corner hand cover with >= 15% card overlap must NOT accumulate light-hand belief.
+    overlap_neighbor = (180.0, 100.0, 100.0, 140.0)  # covers 20% of slot
+    g_ov = BoardGraph(cfg)
+    for k in range(5):
+        s_ov = g_ov.step(
+            k * 0.5,
+            [
+                clean_corner_obs,
+                BoardObservation(det_index=1, box=overlap_neighbor, det_score=0.92, cls=0, motion_score=0.0),
+                BoardObservation(det_index=2, box=tiny_corner_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS),
+            ],
+        )
+    assert s_ov.by_det_index[0].locked_card_id is None
+
+    # 7. Adjacent 0%-overlap high-motion card next to a locked track must NOT bypass motion gating
+    #    via z_stack_blocked_oids (both beside a VISIBLE track and an OCCLUDED_BY track).
+    g_adj = BoardGraph(cfg)
+    g_adj.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    adj_slot = (205.0, 100.0, 100.0, 140.0)  # 0% overlap with slot, dist_norm = 1.05 <= 1.15
+    adj_obs = BoardObservation(
+        det_index=1,
+        box=adj_slot,
+        det_score=0.92,
+        cls=0,
+        top_candidates=other_obs.top_candidates,
+        top1_sim=0.86,
+        margin=0.36,
+        raw_accepted=True,
+        embedding=other_emb,
+        glare_frac=0.01,
+        sharpness=0.95,
+        haze_contrast=0.55,
+        motion_score=45.0,
+    )
+    s_adj = g_adj.step(0.5, [_obs(0.84, 0.30, motion=0.0, glare=0.01), adj_obs])
+    assert s_adj.by_det_index[1].state == "TENTATIVE"
+    assert s_adj.by_det_index[1].locked_card_id is None
+
+    g_adj_occ = BoardGraph(cfg)
+    g_adj_occ.step(0.0, [_obs(0.84, 0.30, motion=0.0, glare=0.01)])
+    g_adj_occ.step(0.2, [BoardObservation(det_index=0, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS)])
+    far_adj_obs = BoardObservation(
+        det_index=1,
+        box=(250.0, 100.0, 100.0, 140.0),  # 0% overlap, dist_norm = 1.50 <= 1.60
+        det_score=0.92,
+        cls=0,
+        top_candidates=other_obs.top_candidates,
+        top1_sim=0.86,
+        margin=0.36,
+        raw_accepted=True,
+        embedding=other_emb,
+        glare_frac=0.01,
+        sharpness=0.95,
+        haze_contrast=0.55,
+        motion_score=45.0,
+    )
+    s_adj_occ = g_adj_occ.step(0.5, [BoardObservation(det_index=0, box=heavy_hand, det_score=0.92, cls=DETECTOR_HAND_CLASS), far_adj_obs])
+    assert s_adj_occ.by_det_index[1].state == "TENTATIVE"
+    assert s_adj_occ.by_det_index[1].locked_card_id is None

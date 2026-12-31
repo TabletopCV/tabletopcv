@@ -2131,3 +2131,69 @@ def test_track_gate_light_corner_hand_patch_reembed_and_first_resettle() -> None
 
     dec_hh_unlk = gate_m.select_for_recognition(det_heavy, t_sec=0.5, rgb=rgb, live_tracks=(moving_view,), board_config=bcfg, has_spatial=False)
     assert 0 not in dec_hh_unlk.recognize_indices
+
+    # 4. Unmatched face with BOTH light corner hand cover AND heavy card overlap (>= 28%) must skip.
+    q_nbr_ov = _rotated_quad(235.0, 180.0, 63.0, 88.0, 0.0)  # covers ~44% of b0
+    det_lh_ov = DetectedFrame(
+        name="u-lh-ov",
+        source="mem",
+        t=0.5,
+        frame_width=640,
+        frame_height=360,
+        analysis_width=640,
+        analysis_height=360,
+        cards=(
+            DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+            DetectedCard(index=1, box=_aabb(q_nbr_ov), score=0.95, cls=0, quad=q_nbr_ov),
+            DetectedCard(index=2, box=_aabb(q_light_hand), score=0.92, cls=DETECTOR_HAND_CLASS, quad=q_light_hand),
+        ),
+        detect_ms=1.0,
+    )
+    dec_lh_ov = gate_u.select_for_recognition(det_lh_ov, t_sec=0.5, rgb=rgb, live_tracks=(), board_config=bcfg)
+    assert 0 not in dec_lh_ov.recognize_indices
+
+    # 5. Moving unlocked card under 25% light corner hand cover with non-locking reads must enter
+    #    cooldown after min_embeds_before_occluded_cooldown frames (observe_step is_occ parity).
+    board_cd = BoardGraph(bcfg)
+    gate_cd = TrackGate(
+        TrackGateConfig(
+            enabled=True,
+            min_embeds_before_occluded_cooldown=3,
+            unlocked_retry_sec=5.0,
+        )
+    )
+    pipe_cd = _SplitScriptedPipeline(has_spatial=False)
+    mod_rec = _make_rec("C-1", "Amber Kite", sim=0.66, margin=0.12, accepted=True)
+    rgb_alt = np.clip(rgb.astype(np.int16) + 12, 0, 255).astype(np.uint8)
+    for _ in range(7):
+        pipe_cd.push_frame(
+            (
+                DetectedCard(index=0, box=b0, score=0.95, cls=0, quad=q0),
+                DetectedCard(index=1, box=_aabb(q_light_hand), score=0.92, cls=DETECTOR_HAND_CLASS, quad=q_light_hand),
+            ),
+            {0: mod_rec},
+        )
+    embedded_flags: list[bool] = []
+    for k in range(7):
+        frame_rgb = rgb if (k % 2 == 0) else rgb_alt
+        t_sec = k * 0.5
+        tracked = analyze_tracked_frame(
+            pipe_cd,
+            frame_rgb,
+            t_sec=t_sec,
+            live_tracks=board_cd.live_track_views(),
+            board_config=bcfg,
+            gate=gate_cd,
+        )
+        embedded_flags.append(0 in tracked.recognized_indices)
+        bs = board_cd.step(t_sec, tracked.observations, frame_rgb=frame_rgb, frame_size=(640, 360))
+        gate_cd.observe_step(
+            bs,
+            tracked.observations,
+            t_sec=t_sec,
+            rgb=frame_rgb,
+            recognized_indices=tracked.recognized_indices,
+            frame_stats=tracked.stats,
+        )
+    assert embedded_flags[:3] == [True, True, True]
+    assert embedded_flags[3:] == [False, False, False, False]

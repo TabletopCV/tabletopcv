@@ -1522,7 +1522,9 @@ export class BoardGraph {
 
           const obsTopIdent = ro.topCandidates[0]?.identity ?? null;
           if (this.shouldZStackSeparate(tr, ro)) {
-            zStackBlockedOids.add(oi);
+            if (bestIou >= 0.08 || coverFrac(tr.settledBox, obs.box, tr.settledQuad, obs.quad) >= this.config.buriedCoverThresh) {
+              zStackBlockedOids.add(oi);
+            }
             continue;
           }
 

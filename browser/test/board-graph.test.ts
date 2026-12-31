@@ -885,5 +885,32 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
       ]);
     }
     expect(lh.tracks[0]!.lockedCardId).toBeNull();
+
+    // Clean 15% corner hand cover (glare=0, det=1 -> 0.65 * staticQuality > 0.5) must still cap
+    // pooled quality at 0.49 so single-frame fast-lock never fires under hand cover.
+    const tinyCornerHand: [number, number, number, number] = [100, 100, 30, 70];
+    const cleanCorner: BoardObservation = {
+      ...mk(0, slotA, "OGN-097", "Clairvoyance", 0.88, 0.38, 4, 45, 0),
+      detScore: 1,
+      sharpness: 1,
+      hazeContrast: 0.65,
+    };
+    const gCap = new BoardGraph(cfg);
+    const cap0 = gCap.step(0.0, [cleanCorner, { detIndex: 1, box: tinyCornerHand, detScore: 0.92, cls: DETECTOR_HAND_CLASS }]);
+    const cap1 = gCap.step(0.5, [cleanCorner, { detIndex: 1, box: tinyCornerHand, detScore: 0.92, cls: DETECTOR_HAND_CLASS }]);
+    const cap2 = gCap.step(1.0, [cleanCorner, { detIndex: 1, box: tinyCornerHand, detScore: 0.92, cls: DETECTOR_HAND_CLASS }]);
+    expect(cap0.tracks[0]!.lockedCardId).toBeNull();
+    expect(cap1.tracks[0]!.lockedCardId).toBeNull();
+    expect(cap2.tracks[0]!.lockedCardId).toBe("OGN-097");
+
+    // Adjacent 0%-overlap high-motion card next to a locked track must stay TENTATIVE (unlocked).
+    const gAdj = new BoardGraph(cfg);
+    gAdj.step(0.0, [mk(0, slotA, "CARD-A", "Alpha", 0.84, 0.3, 0, 0)]);
+    const sAdj = gAdj.step(0.5, [
+      mk(0, slotA, "CARD-A", "Alpha", 0.84, 0.3, 0, 0),
+      mk(1, [205, 100, 100, 140], "CARD-B", "Beta", 0.86, 0.36, 1, 45),
+    ]);
+    expect(sAdj.byDetIndex.get(1)!.state).toBe("TENTATIVE");
+    expect(sAdj.byDetIndex.get(1)!.lockedCardId).toBeNull();
   });
 });

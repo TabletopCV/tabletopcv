@@ -623,8 +623,9 @@ class TrackGate:
                 continue
 
             cur_patch = _extract_patch_8x8(rgb, card.box) if rgb is not None else None
-            # When BoardGraph will keep tr in MOVING (high local motion or first re-settle frame before
-            # settle_frames_needed), _update_belief is never invoked for either locked or unlocked tracks.
+            # On the first clean re-settle frame of a MOVING track (before settle_frames_needed),
+            # BoardGraph keeps locked tracks in MOVING without updating belief, while unlocked
+            # tracks update belief once motion stops.
             first_moving_resettle = (
                 tr.state == "MOVING"
                 and (tr.settled_streak + 1) < board_config.settle_frames_needed
@@ -1037,7 +1038,7 @@ class TrackGate:
                     self._anchors.pop(snap.track_id, None)
             else:
                 self._anchors.pop(snap.track_id, None)
-                is_occ = snap.state == "OCCLUDED_BY"
+                is_occ = snap.state == "OCCLUDED_BY" or "HAND" in snap.occlusion_reasons
                 effective_has_spatial = self._last_has_spatial or bool(obs.used_spatial_escalation)
                 had_progress_signal = bool(
                     obs.raw_accepted
