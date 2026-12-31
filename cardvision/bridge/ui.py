@@ -1435,6 +1435,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
 
   const LAYOUT_LABELS = {
     "2p_lr": "2P Left / Right",
+    "2p_lr_upright": "2P Left / Right (Upright)",
     "2p_tb": "2P Top / Bottom",
     solo: "Solo",
     unset: "Unset",
@@ -1562,7 +1563,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     }
 
     const baseRect = roi || [0, 0, 1, 1];
-    if (activeLayout === "2p_lr") {
+    if (activeLayout === "2p_lr" || activeLayout === "2p_lr_upright") {
       const div = el("div", "seat-divider-lr");
       div.style.left = ((baseRect[0] + baseRect[2] * 0.5) * 100) + "%";
       div.style.top = (baseRect[1] * 100) + "%";
@@ -2317,6 +2318,7 @@ def render_desk_html(display_name: str) -> str:
         '        <div class="table-toolbar">\n'
         '          <div class="layout-group" role="group" aria-label="Table layout">\n'
         '            <button class="layout-btn" type="button" data-layout="2p_lr" aria-pressed="false">2P Left / Right</button>\n'
+        '            <button class="layout-btn" type="button" data-layout="2p_lr_upright" aria-pressed="false">2P L/R (Upright)</button>\n'
         '            <button class="layout-btn" type="button" data-layout="2p_tb" aria-pressed="false">2P Top / Bottom</button>\n'
         '            <button class="layout-btn" type="button" data-layout="solo" aria-pressed="false">Solo</button>\n'
         '            <button class="layout-btn" type="button" data-layout="unset" aria-pressed="false">Unset</button>\n'

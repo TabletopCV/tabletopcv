@@ -167,6 +167,30 @@ def test_layouts_lr_tb_solo_unset_and_center_strip() -> None:
     assert by_t["trk-5"].seat is None and by_t["trk-5"].relative_angle_deg is None and by_t["trk-5"].tapped is None
     assert by_t["trk-5"].pose == "sideways"
 
+    # 2p_lr_upright: Seat A left (0/180 upright), Seat B right (0/180 upright), center vertical.
+    lru = TableStateV2(TableLayout.preset("2p_lr_upright"))
+    lru_snaps = [
+        _make_snap(0, 0.0, "trk-1", cx=380.0, cy=540.0, angle_deg=0.0),     # A vertical upright
+        _make_snap(0, 0.0, "trk-2", cx=380.0, cy=740.0, angle_deg=90.0),    # A horizontal (tapped)
+        _make_snap(0, 0.0, "trk-3", cx=1500.0, cy=540.0, angle_deg=180.0),  # B vertical upright (180 folded = 0)
+        _make_snap(0, 0.0, "trk-4", cx=1500.0, cy=740.0, angle_deg=-90.0),  # B horizontal (tapped)
+        _make_snap(0, 0.0, "trk-5", cx=960.0, cy=540.0, angle_deg=0.0),     # center vertical -> parallel
+    ]
+    lru.step(_step(0, 0.0, lru_snaps), frame_size=(fw, fh))
+    res_lru = lru.step(_step(1, 0.5, [
+        _make_snap(1, 0.5, "trk-1", cx=380.0, cy=540.0, angle_deg=0.0),
+        _make_snap(1, 0.5, "trk-2", cx=380.0, cy=740.0, angle_deg=90.0),
+        _make_snap(1, 0.5, "trk-3", cx=1500.0, cy=540.0, angle_deg=180.0),
+        _make_snap(1, 0.5, "trk-4", cx=1500.0, cy=740.0, angle_deg=-90.0),
+        _make_snap(1, 0.5, "trk-5", cx=960.0, cy=540.0, angle_deg=0.0),
+    ]), frame_size=(fw, fh))
+    by_lru = {c.track_id: c for c in res_lru.cards}
+    assert by_lru["trk-1"].seat == "A" and by_lru["trk-1"].tapped is False and by_lru["trk-1"].pose == "parallel"
+    assert by_lru["trk-2"].seat == "A" and by_lru["trk-2"].tapped is True and by_lru["trk-2"].pose == "sideways"
+    assert by_lru["trk-3"].seat == "B" and by_lru["trk-3"].tapped is False and by_lru["trk-3"].pose == "parallel"
+    assert by_lru["trk-4"].seat == "B" and by_lru["trk-4"].tapped is True and by_lru["trk-4"].pose == "sideways"
+    assert by_lru["trk-5"].seat is None and by_lru["trk-5"].tapped is None and by_lru["trk-5"].pose == "parallel"
+
     # 2p_tb: Seat A top (180 upright), Seat B bottom (0 upright), center strip neutral.
     tb = TableStateV2(TableLayout.preset("2p_tb"))
     tb_snaps = [
@@ -488,22 +512,27 @@ def test_board_graph_axis_rotation_resettles_and_removal_reasons() -> None:
     assert s3.tracks[0].state == "VISIBLE"
     assert s3.tracks[0].settled_quad == q_rot25
 
-    # Face-down flip emits exact face_hidden reason.
-    s4 = g.step(2.0, [obs(0, "C1", q_rot25, cls=1, accepted=False)])
+    # Single-frame cls=back flicker holds the locked track without emitting face_hidden.
+    s4_flicker = g.step(2.0, [obs(0, "C1", q_rot25, cls=1, accepted=False)])
     first_tid = s1.tracks[0].track_id
+    assert not any(r.track_id == first_tid and r.reason == "face_hidden" for r in s4_flicker.removed_tracks)
+    assert s4_flicker.tracks[0].state == "OCCLUDED_BY" and s4_flicker.tracks[0].locked_card_id == "C1"
+
+    # Second consecutive cls=back frame confirms the flip and emits exact face_hidden reason.
+    s4 = g.step(2.5, [obs(0, "C1", q_rot25, cls=1, accepted=False)])
     assert any(r.track_id == first_tid and r.reason == "face_hidden" for r in s4.removed_tracks)
 
     # Clear removal emits exact clear reason; discontinuity emits discontinuity.
-    s5 = g.step(2.5, [obs(0, "C2", q_up)])
-    g.step(3.0, [], frame_size=(640, 360), frame_rgb=np.zeros((360, 640, 3), dtype=np.uint8))
-    s6 = g.step(4.2, [], frame_size=(640, 360), frame_rgb=np.zeros((360, 640, 3), dtype=np.uint8))
+    s5 = g.step(3.0, [obs(0, "C2", q_up)])
+    g.step(3.5, [], frame_size=(640, 360), frame_rgb=np.zeros((360, 640, 3), dtype=np.uint8))
+    s6 = g.step(4.7, [], frame_size=(640, 360), frame_rgb=np.zeros((360, 640, 3), dtype=np.uint8))
     second_tid = s5.tracks[0].track_id
     assert second_tid != first_tid
     assert any(r.track_id == second_tid and r.reason == "clear" for r in s6.removed_tracks)
 
     # Hand detection stays separate (no card track).
-    s7 = g.step(4.5, [obs(0, "C3", q_up), BoardObservation(det_index=1, box=(0, 0, 10, 10), det_score=0.9, cls=DETECTOR_HAND_CLASS)])
-    s8 = g.step(20.0, [])
+    s7 = g.step(5.0, [obs(0, "C3", q_up), BoardObservation(det_index=1, box=(0, 0, 10, 10), det_score=0.9, cls=DETECTOR_HAND_CLASS)])
+    s8 = g.step(20.5, [])
     assert s8.discontinuity is True
     assert any(r.track_id == s7.tracks[0].track_id and r.reason == "discontinuity" for r in s8.removed_tracks)
 

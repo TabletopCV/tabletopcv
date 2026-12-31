@@ -393,6 +393,7 @@ class BoardGraphConfig:
     max_total_prior_boost: float = 0.06
     min_raw_sim_for_lock: float = 0.54
     include_backs: bool = False
+    face_flip_confirm_frames: int = 2
     clear_match_seen_on_discontinuity: bool = True
     discontinuity_forward_sec: float = DEFAULT_DISCONTINUITY_FORWARD_SEC
     record_history: bool = False
@@ -405,6 +406,12 @@ class BoardGraphConfig:
             raise ValueError(f"pool_top_k must be >= 1, got {self.pool_top_k}")
         if self.pool_quality_power < 0.0:
             raise ValueError(f"pool_quality_power must be >= 0, got {self.pool_quality_power}")
+        if (
+            isinstance(self.face_flip_confirm_frames, bool)
+            or not isinstance(self.face_flip_confirm_frames, int)
+            or self.face_flip_confirm_frames < 1
+        ):
+            raise ValueError(f"face_flip_confirm_frames must be an int >= 1, got {self.face_flip_confirm_frames!r}")
 
 
 @dataclass
@@ -595,6 +602,7 @@ class _BoardTrack:
     challenger_streak: int = 0
     challenger_since_t: float | None = None
     flip_epoch: int = 0
+    pending_flip_streak: int = 0
     unstacked_above: set[str] = field(default_factory=set)
     history: list[TrackSnapshot] = field(default_factory=list)
     history_epochs: list[int] = field(default_factory=list)
@@ -1507,11 +1515,26 @@ class BoardGraph:
             tr.empty_since_t = None
             tr.last_seen_frame = frame_idx
             tr.last_seen_t = t_sec
-            tr.occluded_since_t = None
-            tr.quad = obs.quad
 
-            # Handle in-place face <-> back flip cleanly: reset face identity & belief.
+            # Debounce single-frame cls=back detector flickers on locked face tracks so dark foils
+            # or transient glare do not wipe locked identities and emit false face_hidden churn.
             if tr.cls != obs.cls:
+                if (
+                    tr.cls == 0
+                    and obs.cls == 1
+                    and tr.locked_card_id is not None
+                    and (tr.pending_flip_streak + 1) < self.config.face_flip_confirm_frames
+                ):
+                    tr.pending_flip_streak += 1
+                    tr.state = "OCCLUDED_BY"
+                    tr.settled_streak = 0
+                    tr.occluded_by = ["BACK_FLICKER"]
+                    tr.occluded_by_track_ids = []
+                    tr.occlusion_reasons = ["BACK_FLICKER"]
+                    continue
+                tr.pending_flip_streak = 0
+                tr.occluded_since_t = None
+                tr.quad = obs.quad
                 if tr.cls == 0 and not self.config.include_backs:
                     step_removed.append(
                         RemovedTrackRecord(
@@ -1546,6 +1569,10 @@ class BoardGraph:
                 tr.occluded_by = []
                 tr.occluded_by_track_ids = []
                 tr.occlusion_reasons = []
+            else:
+                tr.pending_flip_streak = 0
+                tr.occluded_since_t = None
+                tr.quad = obs.quad
 
             tcx, tcy = box_center(tr.box)
             ocx, ocy = box_center(obs.box)
@@ -1658,6 +1685,7 @@ class BoardGraph:
             if tid in tid_to_ro:
                 continue
             tr = self._tracks[tid]
+            tr.pending_flip_streak = 0
             tr.age_frames += 1
             tr.miss_frames += 1
 

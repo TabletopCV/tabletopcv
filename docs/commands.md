@@ -312,7 +312,7 @@ Reads a video with OpenCV at `--fps` cadence (`0.25..10.0`, default `2.0`), runs
 on media-clock timestamps, and writes byte-deterministic canonical sorted-key `TableEventV2` JSONL
 to `--out FILE` (or stdout when omitted).
 
-- `--layout`: `2p_lr`, `2p_tb`, `solo`, or `unset` (default `unset`).
+- `--layout`: `2p_lr`, `2p_lr_upright`, `2p_tb`, `solo`, or `unset` (default `unset`). Use `2p_lr_upright` for left/right seats whose untapped cards face vertically upright to the camera.
 - `--table-roi X,Y,W,H`: optional normalized coordinates in `[0, 1]` excluding cards outside the
   playmat (same `X,Y,W,H` convention as `infer --exclude-rect` and `bridge`). With default
   track-gating enabled, faces strictly outside the ROI are skipped before recognition;

@@ -31,7 +31,7 @@ DEFAULT_HUD_BORDER_AREA_MULT = 2.6
 DEFAULT_HUD_GLOBAL_AREA_MULT = 3.5
 DEFAULT_HUD_MIN_TRACKS = 4
 
-LayoutKind = Literal["2p_lr", "2p_tb", "solo", "4p_quadrants", "unset"]
+LayoutKind = Literal["2p_lr", "2p_lr_upright", "2p_tb", "solo", "4p_quadrants", "unset"]
 PoseKind = Literal["parallel", "sideways", "unknown"]
 TableEventKind = Literal[
     "table.layout",
@@ -45,7 +45,7 @@ TableEventKind = Literal[
 ]
 NormalizedRect = tuple[float, float, float, float]  # (x, y, w, h) in [0, 1]
 
-_VALID_LAYOUTS: frozenset[str] = frozenset({"2p_lr", "2p_tb", "solo", "4p_quadrants", "unset"})
+_VALID_LAYOUTS: frozenset[str] = frozenset({"2p_lr", "2p_lr_upright", "2p_tb", "solo", "4p_quadrants", "unset"})
 
 
 def wrap_deg_180(deg: float) -> float:
@@ -266,7 +266,7 @@ class TableLayout:
         solo_upright_deg: float = 0.0,
         min_roi_area_frac: float = 0.0,
     ) -> TableLayout:
-        """Build a standard ``2p_lr``, ``2p_tb``, ``solo``, or ``unset`` layout over ``table_roi``."""
+        """Build a standard ``2p_lr``, ``2p_lr_upright``, ``2p_tb``, ``solo``, or ``unset`` layout over ``table_roi``."""
         validate_table_layout(layout)
         if not (0.0 <= center_band_frac < 0.8):
             raise ValueError(f"center_band_frac must be in [0, 0.8), got {center_band_frac}")
@@ -278,6 +278,12 @@ class TableLayout:
             seats: tuple[SeatSpec, ...] = (
                 SeatSpec("A", 90.0, (rx, ry, side_w, rh)),
                 SeatSpec("B", -90.0, (rx + rw * (0.5 + half_band), ry, side_w, rh)),
+            )
+        elif layout == "2p_lr_upright":
+            side_w = rw * (0.5 - half_band)
+            seats = (
+                SeatSpec("A", 0.0, (rx, ry, side_w, rh)),
+                SeatSpec("B", 0.0, (rx + rw * (0.5 + half_band), ry, side_w, rh)),
             )
         elif layout == "2p_tb":
             side_h = rh * (0.5 - half_band)

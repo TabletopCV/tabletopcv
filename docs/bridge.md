@@ -58,7 +58,7 @@ Then open `http://127.0.0.1:8788/desk` and drive frames using **Start Browser Ca
 | `--fps HZ` | `2.0` | Analysis cadence in frames per second, clamped to `0.25..10.0`. |
 | `--decklist FILE` | none | Initial soft decklist prior (one card ID or card name per line; `#` comments allowed). |
 | `--allowlist-boost FLOAT` | `0.06` | Soft cosine boost applied to cards in the decklist prior (`0.0..0.5`). |
-| `--layout LAYOUT` | `2p_tb` | Physical seat layout preset (`2p_lr`, `2p_tb`, `solo`, or `unset`). |
+| `--layout LAYOUT` | `2p_tb` | Physical seat layout preset (`2p_lr`, `2p_lr_upright`, `2p_tb`, `solo`, or `unset`). |
 | `--table-roi X,Y,W,H` | none | Optional normalized table ROI box in `0..1` `X,Y,W,H` coordinates (cards outside the ROI are excluded). |
 | `--exclude-rect X,Y,W,H` | none | Repeatable normalized exclusion box in `0..1` `X,Y,W,H` coordinates (facecam or HUD overlay). |
 | `--host HOST` | `127.0.0.1` | Bind address (`0.0.0.0` opt-in only on a trusted LAN). |
@@ -92,9 +92,11 @@ Example: `http://127.0.0.1:8788/overlay?corner=br&scale=1.15`
   overlays. Detected hand boxes appear in rose, configured `excludeRects` appear as dashed masks,
   and an active `tableRoi` dims outside-ROI margins with a dashed violet outline. Click any card on
   the table to spotlight it on `/overlay`.
-- **Layout and Table ROI Setup**: Choose `2P Left / Right` (`2p_lr`), `2P Top / Bottom` (`2p_tb`),
-  `Solo` (`solo`), or `Unset` (`unset`) in two clicks; when layout is `unset` and a confident
-  suggestion is available, click **Apply suggested layout**. Use **Draw Table ROI** to drag a single
+- **Layout and Table ROI Setup**: Choose `2P Left / Right` (`2p_lr`), `2P L/R (Upright)`
+  (`2p_lr_upright`, for left/right seats whose untapped cards stand vertically upright to the
+  camera), `2P Top / Bottom` (`2p_tb`), `Solo` (`solo`), or `Unset` (`unset`) in two clicks; when
+  layout is `unset` and a confident suggestion is available, click **Apply suggested layout**. Use
+  **Draw Table ROI** to drag a single
   playmat rectangle on the 16:9 preview (or **Clear ROI** to remove it).
 - **Live Cards Rail**: Lists confirmed cards with confidence score, angle, state badges (including
   a rose `SUSPECT HUD` pill when flagged), `externalIds`, **Spotlight**, card-wide **Suppress** /

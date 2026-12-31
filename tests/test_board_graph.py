@@ -517,22 +517,50 @@ console.log(JSON.stringify(steps));
 
 
 def test_board_graph_phase3_hardening_flips_wrong_lock_priors_replacement_and_missing() -> None:
-    # Negative max_removed_tracks rejected cleanly
+    # Negative max_removed_tracks or invalid face_flip_confirm_frames rejected cleanly
     with pytest.raises(ValueError, match="max_removed_tracks"):
         BoardGraph(BoardGraphConfig(max_removed_tracks=-1))
+    with pytest.raises(ValueError, match="face_flip_confirm_frames"):
+        BoardGraph(BoardGraphConfig(face_flip_confirm_frames=0))
+    with pytest.raises(ValueError, match="face_flip_confirm_frames"):
+        BoardGraph(BoardGraphConfig(face_flip_confirm_frames=True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="face_flip_confirm_frames"):
+        BoardGraph(BoardGraphConfig(face_flip_confirm_frames=1.5))  # type: ignore[arg-type]
 
     slot = (100.0, 100.0, 100.0, 140.0)
-    # G3: Face -> Back flip clears identity; Back -> Face flip restores locking; include_backs surfaces cls=1
+    # Single-frame cls=back flicker on a locked face track preserves lock and recovers seamlessly.
+    g_flicker = BoardGraph(BoardGraphConfig(include_backs=False))
+    sf0 = g_flicker.step(0.0, [_make_obs(0, slot, card_id="CARD-A", name="Alpha", sim=0.82, margin=0.20, axis=0, cls=0)])
+    assert sf0.tracks[0].locked_card_id == "CARD-A" and sf0.tracks[0].state == "VISIBLE"
+    sf1 = g_flicker.step(0.2, [BoardObservation(det_index=0, box=slot, det_score=0.95, cls=1)])
+    assert sf1.removed_tracks == ()
+    assert len(sf1.tracks) == 1 and sf1.tracks[0].track_id == "T1"
+    assert sf1.tracks[0].cls == 0 and sf1.tracks[0].locked_card_id == "CARD-A"
+    assert sf1.tracks[0].state == "OCCLUDED_BY" and sf1.tracks[0].occlusion_reasons == ("BACK_FLICKER",)
+    # Face returns on next frame: same track recovers without churning identity, and pending streak resets.
+    sf2 = g_flicker.step(0.4, [_make_obs(0, slot, card_id="CARD-A", name="Alpha", sim=0.82, margin=0.20, axis=0, cls=0)])
+    assert sf2.removed_tracks == () and sf2.tracks[0].track_id == "T1" and sf2.tracks[0].locked_card_id == "CARD-A"
+    # Another isolated single-frame back flicker later still holds lock (streak was reset).
+    sf3 = g_flicker.step(0.6, [BoardObservation(det_index=0, box=slot, det_score=0.95, cls=1)])
+    assert sf3.removed_tracks == () and sf3.tracks[0].locked_card_id == "CARD-A"
+    # Missing frame resets pending_flip_streak so a later single back frame still does not wipe.
+    g_flicker.step(0.8, [])
+    sf4 = g_flicker.step(1.0, [BoardObservation(det_index=0, box=slot, det_score=0.95, cls=1)])
+    assert sf4.removed_tracks == () and sf4.tracks[0].locked_card_id == "CARD-A"
+
+    # G3: Confirmed Face -> Back flip (2 consecutive cls=1 frames) clears identity; Back -> Face restores immediately.
     g_flip = BoardGraph(BoardGraphConfig(include_backs=True, record_history=True))
     s0 = g_flip.step(0.0, [_make_obs(0, slot, card_id="CARD-A", name="Alpha", sim=0.82, margin=0.20, axis=0, cls=0)])
     assert s0.tracks[0].cls == 0 and s0.tracks[0].locked_card_id == "CARD-A"
-    s1 = g_flip.step(0.2, [BoardObservation(det_index=0, box=slot, det_score=0.95, cls=1)])
+    s1_hold = g_flip.step(0.2, [BoardObservation(det_index=0, box=slot, det_score=0.95, cls=1)])
+    assert s1_hold.tracks[0].cls == 0 and s1_hold.tracks[0].locked_card_id == "CARD-A"
+    s1 = g_flip.step(0.4, [BoardObservation(det_index=0, box=slot, det_score=0.95, cls=1)])
     assert s1.tracks[0].track_id == "T1" and s1.tracks[0].cls == 1 and s1.tracks[0].locked_card_id is None
-    s2 = g_flip.step(0.4, [_make_obs(0, slot, card_id="CARD-B", name="Beta", sim=0.85, margin=0.22, axis=2, cls=0)])
+    s2 = g_flip.step(0.6, [_make_obs(0, slot, card_id="CARD-B", name="Beta", sim=0.85, margin=0.22, axis=2, cls=0)])
     assert s2.tracks[0].track_id == "T1" and s2.tracks[0].cls == 0 and s2.tracks[0].locked_card_id == "CARD-B"
     bidir = g_flip.consolidate_bidirectional()
-    # Backward propagation must never leak CARD-B onto the face-down frame 1
-    assert bidir[1][0].cls == 1 and bidir[1][0].locked_card_id is None
+    # Backward propagation must never leak CARD-B onto the confirmed face-down frame 2
+    assert bidir[2][0].cls == 1 and bidir[2][0].locked_card_id is None
 
     # Regression: default include_backs=False must ALSO block backward fill across a face->back->face flip!
     g_flip_def = BoardGraph(BoardGraphConfig(include_backs=False, record_history=True))
