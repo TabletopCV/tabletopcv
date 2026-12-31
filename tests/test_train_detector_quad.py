@@ -70,11 +70,11 @@ def test_parse_and_load_quad_config_defaults_and_validation(tmp_path: Path) -> N
     assert cfg.augment.aspect_range == (0.78, 1.28)
     assert cfg.optimizer.lr == pytest.approx(3e-4)
     assert cfg.quad_giou_weight == 0.0
-    assert cfg.per_level_quad_loss is True
+    assert cfg.per_level_quad_loss is False
     assert cfg.stride_quad_weights == (1.0, 1.0, 1.0)
-    assert cfg.square_aspect_thresh == pytest.approx(0.88)
-    assert cfg.head_lr_mult == pytest.approx(3.0)
-    assert cfg.augment.final_aug_intensity == 0.0
+    assert cfg.square_aspect_thresh == pytest.approx(0.0)
+    assert cfg.head_lr_mult == pytest.approx(1.0)
+    assert cfg.augment.final_aug_intensity == pytest.approx(0.65)
 
     nano = parse_quad_config({"arch": "yolox-nano", "streams": [{"jsonl": "a.jsonl"}]})
     assert (nano.input_w, nano.input_h) == (640, 384)
@@ -283,13 +283,17 @@ def test_aspect_gated_four_way_symmetry_helper() -> None:
     assert quad_aspect_ratio_np(rect_card) == pytest.approx(0.71, abs=1e-5)
     assert quad_aspect_ratio_np(near_sq) == pytest.approx(0.95, abs=1e-5)
 
+    assert uses_four_way_symmetry(0.71, is_card=True, four_way_corners=True) is True
+    assert uses_four_way_symmetry(0.71, is_card=True, four_way_corners=True, square_aspect_thresh=0.0) is True
+    assert uses_four_way_symmetry(0.71, is_card=True, four_way_corners=False, square_aspect_thresh=0.0) is False
+    assert uses_four_way_symmetry(0.71, is_card=False, four_way_corners=False, square_aspect_thresh=0.0) is True
     assert uses_four_way_symmetry(0.71, is_card=True, four_way_corners=True, square_aspect_thresh=0.88) is False
     assert uses_four_way_symmetry(0.95, is_card=True, four_way_corners=True, square_aspect_thresh=0.88) is True
     assert uses_four_way_symmetry(0.88, is_card=True, four_way_corners=True, square_aspect_thresh=0.88) is True
     assert uses_four_way_symmetry(0.95, is_card=True, four_way_corners=False, square_aspect_thresh=0.88) is False
     assert uses_four_way_symmetry(0.50, is_card=False, four_way_corners=False, square_aspect_thresh=0.88) is True
     with pytest.raises(ValueError, match="square_aspect_thresh"):
-        uses_four_way_symmetry(0.90, square_aspect_thresh=0.0)
+        uses_four_way_symmetry(0.90, square_aspect_thresh=-0.01)
     with pytest.raises(ValueError, match="square_aspect_thresh"):
         uses_four_way_symmetry(0.90, square_aspect_thresh=1.2)
 
@@ -306,6 +310,7 @@ def test_fpn_level_ranges_and_per_level_quad_loss_reduction() -> None:
     # Global mean suppresses S32 error (1.0) down to ~0.07; per-level mean gives S32 1/3 weight.
     losses = np.array([0.0] * 6 + [0.0] * 34 + [1.0] * 3, dtype=np.float64)
     levels = np.array([0] * 6 + [1] * 34 + [2] * 3, dtype=np.int64)
+    assert reduce_quad_loss_np(losses, levels) == pytest.approx(3.0 / 43.0)
     assert reduce_quad_loss_np(losses, levels, per_level=False) == pytest.approx(3.0 / 43.0)
     assert reduce_quad_loss_np(losses, levels, per_level=True) == pytest.approx(1.0 / 3.0)
 
@@ -331,11 +336,15 @@ def test_fpn_level_ranges_and_per_level_quad_loss_reduction() -> None:
 def test_quad_config_validation_and_param_group_lr_scaling() -> None:
     cfg = parse_quad_config({"streams": [{"jsonl": "a.jsonl"}]})
     assert cfg.quad_giou_weight == 0.0
-    assert cfg.per_level_quad_loss is True
+    assert cfg.per_level_quad_loss is False
     assert cfg.stride_quad_weights == (1.0, 1.0, 1.0)
-    assert cfg.head_lr_mult == pytest.approx(3.0)
-    assert cfg.square_aspect_thresh == pytest.approx(0.88)
-    assert cfg.augment.final_aug_intensity == 0.0
+    assert cfg.head_lr_mult == pytest.approx(1.0)
+    assert cfg.square_aspect_thresh == pytest.approx(0.0)
+    assert cfg.augment.final_aug_intensity == pytest.approx(0.65)
+    assert (
+        parse_quad_config({"streams": [{"jsonl": "a.jsonl"}], "square_aspect_thresh": 0.0}).square_aspect_thresh
+        == pytest.approx(0.0)
+    )
 
     # Invalid values rejected both in parse_quad_config and direct dataclass construction.
     for bad_cfg in (
@@ -344,7 +353,7 @@ def test_quad_config_validation_and_param_group_lr_scaling() -> None:
         {"head_lr_mult": True},
         {"head_lr_mult": float("nan")},
         {"head_lr_mult": float("inf")},
-        {"square_aspect_thresh": 0.0},
+        {"square_aspect_thresh": -0.01},
         {"square_aspect_thresh": 1.01},
         {"square_aspect_thresh": False},
         {"square_aspect_thresh": float("nan")},
@@ -371,12 +380,12 @@ def test_quad_config_validation_and_param_group_lr_scaling() -> None:
     )
     direct_aug = QuadAugment()
     assert direct_cfg.quad_giou_weight == 0.0
-    assert direct_cfg.per_level_quad_loss is True
+    assert direct_cfg.per_level_quad_loss is False
     assert direct_cfg.stride_quad_weights == (1.0, 2.0, 3.0)
     assert isinstance(direct_cfg.stride_quad_weights, tuple)
-    assert direct_cfg.head_lr_mult == pytest.approx(3.0)
-    assert direct_cfg.square_aspect_thresh == pytest.approx(0.88)
-    assert direct_aug.final_aug_intensity == 0.0
+    assert direct_cfg.head_lr_mult == pytest.approx(1.0)
+    assert direct_cfg.square_aspect_thresh == pytest.approx(0.0)
+    assert direct_aug.final_aug_intensity == pytest.approx(0.65)
 
     with pytest.raises(ValueError, match="head_lr_mult"):
         QuadTrainConfig(head_lr_mult=0.0, streams=(QuadStreamSpec(name="s", jsonl="a.jsonl"),))
@@ -404,9 +413,10 @@ def test_quad_config_validation_and_param_group_lr_scaling() -> None:
         assert applied[1] == pytest.approx(base * 3.0)
         assert groups[1]["lr"] / groups[0]["lr"] == pytest.approx(3.0)
 
-    uniform = split_quad_param_groups(named, head_lr_mult=1.0, base_lr=4e-4)
+    uniform = split_quad_param_groups(named, base_lr=4e-4)
     assert uniform[0]["lr"] == pytest.approx(4e-4)
     assert uniform[1]["lr"] == pytest.approx(4e-4)
+    assert uniform[1]["lr_mult"] == pytest.approx(1.0)
     head_only = split_quad_param_groups(named[2:], head_lr_mult=3.0, base_lr=4e-4)
     assert [g["name"] for g in head_only] == ["head"]
 
@@ -492,9 +502,9 @@ def test_build_yolox_quad_train_and_eval_forward_contract() -> None:
 
     m = build_yolox_quad("yolox-nano", num_classes=3).train()
     assert m.head.quad_giou_weight == 0.0
-    assert m.head.per_level_quad_loss is True
+    assert m.head.per_level_quad_loss is False
     assert m.head.stride_quad_weights == (1.0, 1.0, 1.0)
-    assert m.head.square_aspect_thresh == pytest.approx(0.88)
+    assert m.head.square_aspect_thresh == pytest.approx(0.0)
 
     # Verify differential head LR groups cover all trainable params with 3x ratio preserved.
     groups = split_quad_param_groups(m.named_parameters(), head_lr_mult=3.0, base_lr=1e-4)
@@ -619,3 +629,68 @@ def test_per_level_quad_loss_stride32_gradient_parity_torch(monkeypatch: pytest.
     assert m.head.last_loss_components["fg_s8"] == 0.0
     assert m.head.last_loss_components["fg_s16"] == 0.0
     assert m.head.last_loss_components["fg_s32"] == 0.0
+
+
+@pytest.mark.skipif(not (_HAS_TORCH and _HAS_YOLOX), reason="PyTorch and YOLOX are not installed")
+def test_unconditional_four_way_vs_aspect_gated_rect_card_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("yolox")
+    from cardvision.train_detector.quad import build_yolox_quad
+
+    m = build_yolox_quad("yolox-nano", num_classes=3).train()
+    m.head.use_l1 = False
+    m.head.ignore_boxes = None
+    m.head.hand_supervised = None
+    m.head.stride_quad_weights = (1.0, 1.0, 1.0)
+    m.head.per_level_quad_loss = False
+
+    x_shifts = [torch.zeros(1, 3840), torch.zeros(1, 960), torch.zeros(1, 240)]
+    y_shifts = [torch.zeros(1, 3840), torch.zeros(1, 960), torch.zeros(1, 240)]
+    exp_strides = [torch.full((1, 3840), 8.0), torch.full((1, 960), 16.0), torch.full((1, 240), 32.0)]
+
+    # Horizontal/tapped rectangular card (84x60, short/long ratio ~0.714 < 0.88).
+    w, h = 84.0, 60.0
+    outputs = torch.zeros(1, 5040, 8, dtype=torch.float32)
+    outputs[0, 0, :] = torch.tensor([200.0, 200.0, w, h, 0.0, 0.0, 0.0, 0.0])
+    half_diag = 0.5 * math.sqrt(w**2 + h**2 + 1e-4)
+    gt_quad = torch.tensor([158.0, 170.0, 242.0, 170.0, 242.0, 230.0, 158.0, 230.0], dtype=torch.float32)
+    pred_90 = torch.cat([gt_quad[2:8], gt_quad[0:2]], dim=0)
+    center_rep = torch.tensor([200.0, 200.0] * 4, dtype=torch.float32)
+    quad_raw_all = torch.zeros(1, 5040, 8, dtype=torch.float32)
+    quad_raw_all[0, 0, :] = (pred_90 - center_rep) / half_diag
+
+    fg_mask = torch.zeros(5040, dtype=torch.bool)
+    fg_mask[0] = True
+    monkeypatch.setattr(
+        m.head,
+        "get_assignments",
+        lambda *_args: (
+            torch.zeros(1, dtype=torch.float32),
+            fg_mask,
+            torch.ones(1, dtype=torch.float32),
+            torch.zeros(1, dtype=torch.int64),
+            1,
+        ),
+    )
+
+    labels = torch.zeros(1, 1, 15, dtype=torch.float32)
+    labels[0, 0, 1:5] = torch.tensor([200.0, 200.0, w, h])
+    labels[0, 0, 5:13] = gt_quad
+    labels[0, 0, 13] = 0.0
+
+    # Default unconditional 4-way matching accepts 90-degree-rotated horizontal card corners with zero loss.
+    m.head.four_way_corners = True
+    m.head.square_aspect_thresh = 0.0
+    m.head.get_quad_losses(None, x_shifts, y_shifts, exp_strides, labels, outputs, [], quad_raw_all, torch.float32)
+    assert m.head.last_loss_components["loss_quad"] == pytest.approx(0.0, abs=1e-4)
+
+    # Explicit aspect gating keeps rectangular cards on 2-way (0/180) matching.
+    m.head.square_aspect_thresh = 0.88
+    m.head.get_quad_losses(None, x_shifts, y_shifts, exp_strides, labels, outputs, [], quad_raw_all, torch.float32)
+    assert m.head.last_loss_components["loss_quad"] > 0.1
+
+    # Disabling four_way_corners forces 2-way matching for cards even when square_aspect_thresh=0.0.
+    m.head.four_way_corners = False
+    m.head.square_aspect_thresh = 0.0
+    m.head.get_quad_losses(None, x_shifts, y_shifts, exp_strides, labels, outputs, [], quad_raw_all, torch.float32)
+    assert m.head.last_loss_components["loss_quad"] > 0.1

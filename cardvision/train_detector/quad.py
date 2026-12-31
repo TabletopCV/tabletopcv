@@ -4,11 +4,14 @@
 Supports 3 classes (``face``, ``back``, ``hand``) with:
   - an 8-channel scale-invariant corner branch (``head.quad_preds``) decoded in-graph to
     letterbox canvas pixels (``13 + C`` columns: ``cx, cy, w, h, x0..y3, obj, cls_*``);
-  - permutation-invariant Smooth-L1 corner loss (2-way 0/180 deg for rectangular cards, 4-way
-    for hands and near-square cards gated by ``square_aspect_thresh``), per-FPN-level balanced
-    quad normalization across strides (8, 16, 32), convexity hinge loss, and optional
-    enclosing-AABB GIoU auxiliary loss (disabled by default at 0.0 to prevent argmin/argmax
-    corner pinning and parallelogram/keystone shear on rotation-ambiguous strata);
+  - permutation-invariant Smooth-L1 corner loss (unconditional 4-way 0/90/180/270 deg when
+    ``four_way_corners=True`` and ``square_aspect_thresh=0.0`` by default; values in ``(0, 1]``
+    gate 4-way matching to hands and near-square cards, keeping 2-way 0/180 deg for rectangular
+    cards), global ``/ num_fg`` quad
+    normalization (with optional per-FPN-level balancing across strides 8, 16, 32), convexity
+    hinge loss, and optional enclosing-AABB GIoU auxiliary loss (disabled by default at 0.0 to
+    prevent argmin/argmax corner pinning and parallelogram/keystone shear on rotation-ambiguous
+    strata);
   - ignore-region objectness masking (unlabeled real cards on hand-bootstrap frames are never
     penalized while positive hands receive full supervision) and per-image ``hand_supervised``
     class-loss masking;
@@ -107,7 +110,7 @@ class QuadAugment:
     blur_prob: float = 0.18
     jpeg_prob: float = 0.25
     no_augment_share: float = 0.10
-    final_aug_intensity: float = 0.0
+    final_aug_intensity: float = 0.65
     max_targets: int = 120
 
     def __post_init__(self) -> None:
@@ -147,11 +150,17 @@ class QuadTrainConfig:
     # parallelogram/keystone shear. Keep configurable for explicit ablations.
     quad_giou_weight: float = 0.0
     quad_convex_weight: float = 4.0
-    per_level_quad_loss: bool = True
+    # Keep global / num_fg normalization by default to match loss_iou/loss_obj under SimOTA
+    # and avoid sparse-stride instability; per_level_quad_loss=True remains for explicit ablations.
+    per_level_quad_loss: bool = False
     stride_quad_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)
     four_way_corners: bool = True
-    square_aspect_thresh: float = 0.88
-    head_lr_mult: float = 3.0
+    # 0.0 enables unconditional 4-way (0/90/180/270 deg) corner symmetry when
+    # four_way_corners=True so vertical and horizontal/tapped cards map smoothly without
+    # 90-degree corner permutation collapse; values in (0, 1] gate 4-way matching to hands
+    # and near-square cards.
+    square_aspect_thresh: float = 0.0
+    head_lr_mult: float = 1.0
     ignore_overlap: float = 0.5
     checkpoint_every: int = 500
     val_jsonl: str | None = None
@@ -176,7 +185,7 @@ class QuadTrainConfig:
             "square_aspect_thresh",
             lo=0.0,
             hi=1.0,
-            lo_inclusive=False,
+            lo_inclusive=True,
             hi_inclusive=True,
         )
         _require_float(self.head_lr_mult, "head_lr_mult", lo=0.0, lo_inclusive=False)
@@ -342,7 +351,7 @@ def parse_quad_config(raw: Mapping[str, Any], *, base_dir: Path | None = None) -
         jpeg_prob=float(aug_raw.get("jpeg_prob", 0.25)),
         no_augment_share=float(aug_raw.get("no_augment_share", 0.10)),
         final_aug_intensity=_require_float(
-            aug_raw.get("final_aug_intensity", 0.0), "augment.final_aug_intensity", lo=0.0, hi=1.0
+            aug_raw.get("final_aug_intensity", 0.65), "augment.final_aug_intensity", lo=0.0, hi=1.0
         ),
         max_targets=int(aug_raw.get("max_targets", 120)),
     )
@@ -390,20 +399,20 @@ def parse_quad_config(raw: Mapping[str, Any], *, base_dir: Path | None = None) -
         quad_loss_weight=_require_float(raw.get("quad_loss_weight", 8.0), "quad_loss_weight", lo=0.0),
         quad_giou_weight=_require_float(raw.get("quad_giou_weight", 0.0), "quad_giou_weight", lo=0.0),
         quad_convex_weight=_require_float(raw.get("quad_convex_weight", 4.0), "quad_convex_weight", lo=0.0),
-        per_level_quad_loss=_require_bool(raw.get("per_level_quad_loss", True), "per_level_quad_loss"),
+        per_level_quad_loss=_require_bool(raw.get("per_level_quad_loss", False), "per_level_quad_loss"),
         stride_quad_weights=_require_stride_weights(
             raw.get("stride_quad_weights", (1.0, 1.0, 1.0)), "stride_quad_weights"
         ),
         four_way_corners=_require_bool(raw.get("four_way_corners", True), "four_way_corners"),
         square_aspect_thresh=_require_float(
-            raw.get("square_aspect_thresh", 0.88),
+            raw.get("square_aspect_thresh", 0.0),
             "square_aspect_thresh",
             lo=0.0,
             hi=1.0,
-            lo_inclusive=False,
+            lo_inclusive=True,
             hi_inclusive=True,
         ),
-        head_lr_mult=_require_float(raw.get("head_lr_mult", 3.0), "head_lr_mult", lo=0.0, lo_inclusive=False),
+        head_lr_mult=_require_float(raw.get("head_lr_mult", 1.0), "head_lr_mult", lo=0.0, lo_inclusive=False),
         ignore_overlap=_require_float(raw.get("ignore_overlap", 0.5), "ignore_overlap", lo=0.0, hi=1.0),
         checkpoint_every=max(0, int(raw.get("checkpoint_every", 500))),
         val_jsonl=_resolve(str(val_jsonl_raw)) if val_jsonl_raw else None,
@@ -459,22 +468,26 @@ def uses_four_way_symmetry(
     *,
     is_card: bool = True,
     four_way_corners: bool = True,
-    square_aspect_thresh: float = 0.88,
+    square_aspect_thresh: float = 0.0,
 ) -> bool:
     """Return True iff 4-way (0/90/180/270 deg) corner symmetry applies to a target quad.
 
-    Hands have no canonical short/long edge and always use 4-way symmetry. Cards use 4-way
-    symmetry only when ``four_way_corners`` is enabled and the projected quad is near-square
-    (``short_side / long_side >= square_aspect_thresh``); rectangular cards use 2-way (0/180)
-    symmetry so the rotation-mode gradient is not halved.
+    Hands have no canonical short/long edge and always use 4-way symmetry. For cards, when
+    ``four_way_corners`` is enabled and ``square_aspect_thresh == 0.0`` (default), 4-way symmetry
+    applies unconditionally so vertical and horizontal/tapped cards map smoothly without
+    90-degree corner permutation collapse. Values in ``(0, 1]`` restrict 4-way symmetry to
+    near-square cards (``short_side / long_side >= square_aspect_thresh``), keeping 2-way
+    (0/180) symmetry for rectangular cards.
     """
     thresh = _require_float(
-        square_aspect_thresh, "square_aspect_thresh", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=True
+        square_aspect_thresh, "square_aspect_thresh", lo=0.0, hi=1.0, lo_inclusive=True, hi_inclusive=True
     )
     if not is_card:
         return True
     if not four_way_corners:
         return False
+    if thresh <= 0.0:
+        return True
     return float(ratio_sl) >= thresh
 
 
@@ -503,7 +516,7 @@ def reduce_quad_loss_np(
     anchor_level_ids: np.ndarray,
     *,
     num_levels: int = 3,
-    per_level: bool = True,
+    per_level: bool = False,
     stride_weights: tuple[float, ...] = (1.0, 1.0, 1.0),
 ) -> float:
     """Reduce per-anchor quad losses with optional per-FPN-level balancing (pure NumPy mirror).
@@ -544,7 +557,7 @@ def reduce_quad_loss_np(
 def split_quad_param_groups(
     named_params: Iterable[tuple[str, Any]],
     *,
-    head_lr_mult: float = 3.0,
+    head_lr_mult: float = 1.0,
     base_lr: float | None = None,
     head_prefix: str = "head.",
 ) -> list[dict[str, Any]]:
@@ -867,12 +880,13 @@ def compute_quad_corner_loss(
 ) -> Any:
     """Permutation-invariant Smooth-L1 corner loss normalized by GT box diagonal.
 
-    By default, training uses aspect-gated symmetry (``four_way_all=False``): rectangular cards
-    use 2-way (0/180 deg) invariance so the rotation-mode gradient is not halved, while hands and
-    near-square cards (``short_side / long_side >= square_aspect_thresh``) use 4-way
-    (0/90/180/270 deg) invariance. Pass ``four_way_all=True`` to apply 4-way cyclic invariance
-    to every anchor unconditionally. Inference re-canonicalizes quads via ``canonicalize_quad``.
-    Returns per-anchor loss vector of shape ``(N,)``.
+    With ``four_way_all=True`` (the default training path when ``four_way_corners=True`` and
+    ``square_aspect_thresh=0.0``), 4-way (0/90/180/270 deg) cyclic invariance applies to every
+    anchor unconditionally. With ``four_way_all=False``, anchors marked true in
+    ``is_square_or_hand`` use 4-way invariance while remaining rectangular cards use 2-way
+    (0/180 deg) invariance (used when ``four_way_corners=False`` or aspect gating is enabled
+    via ``square_aspect_thresh > 0.0``). Inference re-canonicalizes quads via
+    ``canonicalize_quad``. Returns per-anchor loss vector of shape ``(N,)``.
     """
     import torch
     import torch.nn.functional as F
@@ -920,10 +934,10 @@ def build_yolox_quad(
     quad_loss_weight: float = 8.0,
     quad_giou_weight: float = 0.0,
     quad_convex_weight: float = 4.0,
-    per_level_quad_loss: bool = True,
+    per_level_quad_loss: bool = False,
     stride_quad_weights: tuple[float, float, float] = (1.0, 1.0, 1.0),
     four_way_corners: bool = True,
-    square_aspect_thresh: float = 0.88,
+    square_aspect_thresh: float = 0.0,
     ignore_overlap: float = 0.5,
     trust_checkpoint: bool = False,
 ) -> Any:
@@ -937,7 +951,7 @@ def build_yolox_quad(
     stride_quad_weights = _require_stride_weights(stride_quad_weights, "stride_quad_weights")
     four_way_corners = _require_bool(four_way_corners, "four_way_corners")
     square_aspect_thresh = _require_float(
-        square_aspect_thresh, "square_aspect_thresh", lo=0.0, hi=1.0, lo_inclusive=False, hi_inclusive=True
+        square_aspect_thresh, "square_aspect_thresh", lo=0.0, hi=1.0, lo_inclusive=True, hi_inclusive=True
     )
     ignore_overlap = _require_float(ignore_overlap, "ignore_overlap", lo=0.0, hi=1.0)
     import torch
@@ -1230,23 +1244,27 @@ def build_yolox_quad(
             quad_loss_vec = None
             if pred_q.numel() > 0:
                 gq4 = quad_targets_t.view(-1, 4, 2)
-                edge01 = torch.linalg.vector_norm(gq4[:, 1] - gq4[:, 0], dim=1)
-                edge12 = torch.linalg.vector_norm(gq4[:, 2] - gq4[:, 1], dim=1)
-                edge23 = torch.linalg.vector_norm(gq4[:, 3] - gq4[:, 2], dim=1)
-                edge30 = torch.linalg.vector_norm(gq4[:, 0] - gq4[:, 3], dim=1)
-                m02 = 0.5 * (edge01 + edge23)
-                m13 = 0.5 * (edge12 + edge30)
-                card_ratio_sl = torch.minimum(m02, m13) / torch.maximum(m02, m13).clamp(min=1e-6)
-                # Recompute effective_sq directly from gt_classes and gt_quads so aspect gating
-                # always honors four_way_corners and square_aspect_thresh regardless of column 13.
-                effective_sq = (
-                    quad_is_hand_t | (card_ratio_sl >= self.square_aspect_thresh)
-                    if self.four_way_corners
-                    else quad_is_hand_t
-                )
-                quad_loss_vec = compute_quad_corner_loss(
-                    pred_q, quad_targets_t, quad_diag_t, effective_sq, four_way_all=False
-                )
+                if self.four_way_corners and self.square_aspect_thresh <= 0.0:
+                    quad_loss_vec = compute_quad_corner_loss(
+                        pred_q, quad_targets_t, quad_diag_t, None, four_way_all=True
+                    )
+                else:
+                    if self.four_way_corners:
+                        edge01 = torch.linalg.vector_norm(gq4[:, 1] - gq4[:, 0], dim=1)
+                        edge12 = torch.linalg.vector_norm(gq4[:, 2] - gq4[:, 1], dim=1)
+                        edge23 = torch.linalg.vector_norm(gq4[:, 3] - gq4[:, 2], dim=1)
+                        edge30 = torch.linalg.vector_norm(gq4[:, 0] - gq4[:, 3], dim=1)
+                        m02 = 0.5 * (edge01 + edge23)
+                        m13 = 0.5 * (edge12 + edge30)
+                        card_ratio_sl = torch.minimum(m02, m13) / torch.maximum(m02, m13).clamp(min=1e-6)
+                        # Recompute effective_sq directly from gt_classes and gt_quads so aspect gating
+                        # always honors four_way_corners and square_aspect_thresh regardless of column 13.
+                        effective_sq = quad_is_hand_t | (card_ratio_sl >= self.square_aspect_thresh)
+                    else:
+                        effective_sq = quad_is_hand_t
+                    quad_loss_vec = compute_quad_corner_loss(
+                        pred_q, quad_targets_t, quad_diag_t, effective_sq, four_way_all=False
+                    )
                 loss_quad = self._reduce_quad_loss(quad_loss_vec, fg_level_ids, num_fg_denom)
                 convex_loss_vec = compute_quad_convexity_loss(pred_q, quad_diag_t)
                 loss_convex = self._reduce_quad_loss(convex_loss_vec, fg_level_ids, num_fg_denom)
@@ -1665,8 +1683,8 @@ def train_quad(
                 s_idx = rng.choices(range(len(stream_rows)), weights=probs, k=1)[0]
                 _, rows = stream_rows[s_idx]
                 rec = rows[rng.randrange(len(rows))]
-                # In the final phase, disable Mosaic and default to clean upright frames
-                # (final_aug_intensity=0.0); positive values retain scaled augmentation.
+                # In the final phase, disable Mosaic and scale augmentation by
+                # final_aug_intensity (default 0.65; set 0.0 for clean upright frames).
                 intensity = self.aug.final_aug_intensity if in_final_phase else 1.0
                 canvas, targets, ign = self._project_sample(rec, rng, use_aug=intensity > 0.0, intensity=intensity)
                 hand_sup = bool(rec["_hand_supervised"])
