@@ -485,4 +485,283 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     expect(sOff.byDetIndex.get(0)!.lockedCardId).toBe("OFFLIST-1");
     expect(sOff.byDetIndex.get(0)!.lockConfidence).toBeCloseTo(0.66, 6);
   });
+
+  it("locks clean stacked top cards across 3 overlapped frames, blocks neighbor bleed, and preserves guards", () => {
+    const baseBox: readonly [number, number, number, number] = [100, 100, 100, 140];
+    const topBox: readonly [number, number, number, number] = [135, 100, 100, 140];
+    const freeBox: readonly [number, number, number, number] = [320, 100, 100, 140];
+    const handBox: readonly [number, number, number, number] = [150, 120, 100, 100];
+
+    const stackedObs = (
+      detIndex: number,
+      box: readonly [number, number, number, number],
+      opts: {
+        cardId: string;
+        name: string;
+        sim: number;
+        margin: number;
+        accepted?: boolean;
+        usedSpatial?: boolean;
+        priorBoost?: number;
+        glare?: number;
+        sharpness?: number;
+        haze?: number;
+        qualityScore?: number;
+        motion?: number;
+        axis?: number;
+        withCandidates?: boolean;
+      },
+    ): BoardObservation => {
+      const hasCands = opts.withCandidates ?? true;
+      const boost = opts.priorBoost ?? 0;
+      return {
+        detIndex,
+        box,
+        detScore: 0.95,
+        cls: 0,
+        topCandidates: hasCands
+          ? [
+              {
+                identity: opts.cardId,
+                cardId: opts.cardId,
+                name: opts.name,
+                similarity: opts.sim,
+                ...(boost > 0 ? { priorBoost: boost } : {}),
+              },
+              { identity: "RIVAL-Z", cardId: "RIVAL-Z", name: "Rival", similarity: opts.sim - boost - opts.margin },
+            ]
+          : [],
+        top1Sim: hasCands ? opts.sim : 0,
+        margin: hasCands ? opts.margin : 0,
+        rawAccepted: hasCands ? (opts.accepted ?? (opts.sim >= 0.62 && opts.margin >= 0.05)) : false,
+        usedSpatialEscalation: opts.usedSpatial ?? false,
+        glareFrac: opts.glare,
+        sharpness: opts.sharpness,
+        hazeContrast: opts.haze,
+        qualityScore: opts.qualityScore,
+        motionScore: opts.motion,
+        embedding: opts.axis !== undefined ? unitVec(opts.axis) : undefined,
+      };
+    };
+
+    // High-overlap (0.65) non-collapse lock in 3 frames + VISIBLE promotion; raw qualityScore stays 0.209.
+    const g = new BoardGraph();
+    g.step(0.0, [stackedObs(0, baseBox, { cardId: "CARD-BASE", name: "Base", sim: 0.84, margin: 0.22, accepted: true, axis: 0 })]);
+    const f1 = g.step(0.2, [
+      stackedObs(0, baseBox, { cardId: "CARD-BASE", name: "Base", sim: 0.84, margin: 0.22, accepted: true, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "CARD-TOP", name: "Top", sim: 0.78, margin: 0.16, accepted: true, axis: 3 }),
+    ]);
+    expect(f1.byDetIndex.get(1)!.lockedCardId).toBeNull();
+    expect(f1.byDetIndex.get(1)!.overlapFrac).toBeCloseTo(0.65, 3);
+    expect(f1.byDetIndex.get(1)!.qualityScore).toBeCloseTo(0.209, 3);
+    const f2 = g.step(0.4, [
+      stackedObs(0, baseBox, { cardId: "CARD-BASE", name: "Base", sim: 0.84, margin: 0.22, accepted: true, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "CARD-TOP", name: "Top", sim: 0.78, margin: 0.16, accepted: true, axis: 3 }),
+    ]);
+    expect(f2.byDetIndex.get(1)!.lockedCardId).toBeNull();
+    expect(f2.byDetIndex.get(1)!.state).toBe("OCCLUDED_BY");
+    const f3 = g.step(0.6, [
+      stackedObs(0, baseBox, { cardId: "CARD-BASE", name: "Base", sim: 0.84, margin: 0.22, accepted: true, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "CARD-TOP", name: "Top", sim: 0.78, margin: 0.16, accepted: true, axis: 3 }),
+    ]);
+    const topF3 = f3.byDetIndex.get(1)!;
+    expect(topF3.lockedCardId).toBe("CARD-TOP");
+    expect(topF3.state).toBe("VISIBLE");
+    expect(topF3.occludedBy).toEqual([]);
+    expect(topF3.occludedByTrackIds).toEqual([]);
+    expect(topF3.occlusionReasons).toEqual([]);
+    expect(topF3.qualityScore).toBeCloseTo(0.209, 3);
+
+    // minConsensusObs=1 clean stacked spawn promotes directly to VISIBLE; spatial-only stays non-VISIBLE.
+    const gMin1 = new BoardGraph({ minConsensusObs: 1 });
+    const sMin1 = gMin1.step(0.0, [
+      stackedObs(0, baseBox, { cardId: "STACK-A", name: "Stack A", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "STACK-B", name: "Stack B", sim: 0.79, margin: 0.17, accepted: true, axis: 2 }),
+    ]);
+    expect(sMin1.byDetIndex.get(0)!.lockedCardId).toBe("STACK-A");
+    expect(sMin1.byDetIndex.get(0)!.state).toBe("VISIBLE");
+    expect(sMin1.byDetIndex.get(1)!.lockedCardId).toBe("STACK-B");
+    expect(sMin1.byDetIndex.get(1)!.state).toBe("VISIBLE");
+
+    const gSp = new BoardGraph({ minConsensusObs: 1 });
+    const sSp = gSp.step(0.0, [
+      stackedObs(0, baseBox, { cardId: "SP-A", name: "Sp A", sim: 0.6, margin: 0.07, accepted: false, usedSpatial: true }),
+      stackedObs(1, topBox, { cardId: "SP-B", name: "Sp B", sim: 0.6, margin: 0.07, accepted: false, usedSpatial: true }),
+    ]);
+    expect(sSp.byDetIndex.get(0)!.state).not.toBe("VISIBLE");
+    expect(sSp.byDetIndex.get(1)!.state).not.toBe("VISIBLE");
+
+    // Neighbor bleed guard blocks raw, boosted, spatial-escalation, and locked-track bleed until unstacked.
+    // Use 7 frames at overlapFrac=0.65 (quality=0.209, 7 * 0.209**3 = 0.0639 > minPoolWeight 0.05)
+    // so spatial-escalation bleed would actually lock if the bleed guard were removed.
+    for (const [usedSpatial, accepted, sim, priorBoost] of [
+      [false, true, 0.72, 0.0],
+      [true, false, 0.68, 0.0],
+      [false, true, 0.86, 0.2],
+    ] as const) {
+      const gBleed = new BoardGraph();
+      let last!: ReturnType<BoardGraph["step"]>;
+      for (let k = 0; k < 7; k++) {
+        last = gBleed.step(k * 0.2, [
+          stackedObs(0, baseBox, { cardId: "DOM", name: "Dom", sim: 0.84, margin: 0.22, accepted: true, axis: 0 }),
+          stackedObs(1, topBox, { cardId: "DOM", name: "Dom", sim, margin: 0.12, accepted, usedSpatial, priorBoost, axis: 1 }),
+        ]);
+        expect(last.byDetIndex.get(1)!.lockedCardId).toBeNull();
+        if (k >= 1) expect(last.byDetIndex.get(1)!.state).toBe("OCCLUDED_BY");
+      }
+      expect(last.byDetIndex.get(0)!.lockedCardId).toBe("DOM");
+      const sFree = gBleed.step(1.4, [
+        stackedObs(0, baseBox, { cardId: "DOM", name: "Dom", sim: 0.84, margin: 0.22, accepted: true, axis: 0 }),
+        stackedObs(1, freeBox, { cardId: "TRUE", name: "True", sim: 0.81, margin: 0.19, accepted: true, axis: 4 }),
+      ]);
+      expect(sFree.byDetIndex.get(1)!.lockedCardId).toBe("TRUE");
+    }
+
+    const gLockedBleed = new BoardGraph();
+    gLockedBleed.step(0.0, [stackedObs(0, baseBox, { cardId: "DOM", name: "Dom", sim: 0.84, margin: 0.22, accepted: true, axis: 0 })]);
+    let sLB!: ReturnType<BoardGraph["step"]>;
+    for (let k = 1; k < 5; k++) {
+      sLB = gLockedBleed.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "DOM", name: "Dom", sim: 0, margin: 0, withCandidates: false }),
+        stackedObs(1, topBox, { cardId: "DOM", name: "Dom", sim: 0.7, margin: 0.15, accepted: true, axis: 1 }),
+      ]);
+    }
+    expect(sLB.byDetIndex.get(1)!.lockedCardId).toBeNull();
+    expect(sLB.byDetIndex.get(1)!.state).toBe("OCCLUDED_BY");
+
+    // Transient 1-frame overlap misread followed by weak noise never locks WRONG.
+    const gTr = new BoardGraph();
+    gTr.step(0.0, [
+      stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "WRONG", name: "Wrong", sim: 0.78, margin: 0.15, accepted: true, axis: 2 }),
+    ]);
+    let sTr!: ReturnType<BoardGraph["step"]>;
+    for (let k = 1; k < 5; k++) {
+      sTr = gTr.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "NOISE", name: "Noise", sim: 0.48, margin: 0.02, accepted: false, axis: 2 }),
+      ]);
+    }
+    expect(sTr.byDetIndex.get(1)!.lockedCardId).toBeNull();
+
+    // Unaccepted 0.58-0.61 buried card overlapping a neighbor never locks.
+    const gUn = new BoardGraph();
+    let sUn!: ReturnType<BoardGraph["step"]>;
+    for (let k = 0; k < 6; k++) {
+      sUn = gUn.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "BURIED", name: "Buried", sim: 0.6, margin: 0.08, accepted: false, axis: 3 }),
+      ]);
+    }
+    expect(sUn.byDetIndex.get(1)!.lockedCardId).toBeNull();
+
+    // Quality boundaries: glare 0.121, sharpness 0.399, haze 0.249 are blocked; glare 0.12 is allowed.
+    for (const badOpts of [{ glare: 0.121 }, { sharpness: 0.399 }, { haze: 0.249 }] as const) {
+      const gBad = new BoardGraph();
+      let sBad!: ReturnType<BoardGraph["step"]>;
+      for (let k = 0; k < 5; k++) {
+        sBad = gBad.step(k * 0.2, [
+          stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+          stackedObs(1, topBox, { cardId: "BLURRY", name: "Blurry", sim: 0.8, margin: 0.18, accepted: true, ...badOpts }),
+        ]);
+      }
+      expect(sBad.byDetIndex.get(1)!.lockedCardId).toBeNull();
+      expect(sBad.byDetIndex.get(1)!.state).not.toBe("VISIBLE");
+    }
+    const gGlareOk = new BoardGraph();
+    let sGlareOk!: ReturnType<BoardGraph["step"]>;
+    for (let k = 0; k < 3; k++) {
+      sGlareOk = gGlareOk.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "GLARE-OK", name: "Glare OK", sim: 0.8, margin: 0.18, accepted: true, glare: 0.12 }),
+      ]);
+    }
+    expect(sGlareOk.byDetIndex.get(1)!.lockedCardId).toBe("GLARE-OK");
+    expect(sGlareOk.byDetIndex.get(1)!.state).toBe("VISIBLE");
+
+    // Explicit caller-supplied qualityScore is preserved (3 * 0.10^3 = 0.003 < minPoolWeight 0.05).
+    const gExp = new BoardGraph({ minConsensusObs: 3 });
+    let sExp!: ReturnType<BoardGraph["step"]>;
+    for (let k = 0; k < 3; k++) {
+      sExp = gExp.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "EXP-A", name: "Exp A", sim: 0.8, margin: 0.18, accepted: true, qualityScore: 0.1 }),
+        stackedObs(1, topBox, { cardId: "EXP-B", name: "Exp B", sim: 0.8, margin: 0.18, accepted: true, qualityScore: 0.1 }),
+      ]);
+    }
+    expect(sExp.byDetIndex.get(0)!.lockedCardId).toBeNull();
+    expect(sExp.byDetIndex.get(1)!.lockedCardId).toBeNull();
+
+    // Hand cover and motion (motionScore >= 11.0) always precede heavy overlap.
+    const gHand = new BoardGraph();
+    let sH!: ReturnType<BoardGraph["step"]>;
+    for (let k = 0; k < 5; k++) {
+      sH = gHand.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "HAND-TOP", name: "Hand Top", sim: 0.82, margin: 0.2, accepted: true, axis: 2 }),
+        { detIndex: 2, box: handBox, detScore: 0.92, cls: DETECTOR_HAND_CLASS },
+      ]);
+    }
+    expect(sH.byDetIndex.get(1)!.lockedCardId).toBeNull();
+    expect(sH.byDetIndex.get(1)!.occludedBy).toEqual(["HAND"]);
+
+    const gMot = new BoardGraph();
+    gMot.step(0.0, [
+      stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, motion: 0, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "MOV-TOP", name: "Mov Top", sim: 0.8, margin: 0.18, accepted: true, motion: 0, axis: 3 }),
+    ]);
+    let sM!: ReturnType<BoardGraph["step"]>;
+    for (let k = 1; k < 5; k++) {
+      sM = gMot.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, motion: 0, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "MOV-TOP", name: "Mov Top", sim: 0.8, margin: 0.18, accepted: true, motion: 11.0, axis: 3 }),
+      ]);
+    }
+    expect(sM.byDetIndex.get(1)!.state).toBe("MOVING");
+    expect(sM.byDetIndex.get(1)!.lockedCardId).toBeNull();
+
+    const gChal = new BoardGraph();
+    gChal.step(0.0, [stackedObs(0, baseBox, { cardId: "ORIG", name: "Orig", sim: 0.85, margin: 0.22, accepted: true, axis: 0 })]);
+    let sC!: ReturnType<BoardGraph["step"]>;
+    for (let k = 1; k < 6; k++) {
+      sC = gChal.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "CHAL", name: "Chal", sim: 0.88, margin: 0.3, accepted: true, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "SIDE", name: "Side", sim: 0.82, margin: 0.2, accepted: true, axis: 5 }),
+      ]);
+    }
+    expect(sC.byDetIndex.get(0)!.lockedCardId).toBe("ORIG");
+    expect(sC.byDetIndex.get(0)!.state).toBe("OCCLUDED_BY");
+
+    // Step 2 spawn order-independence: reversed observation order yields identical prior-boosted locks.
+    const spawnA = stackedObs(0, baseBox, {
+      cardId: "CARD-SAME",
+      name: "Same",
+      sim: 0.58,
+      margin: 0.07,
+      accepted: false,
+      usedSpatial: true,
+      qualityScore: 0.5,
+    });
+    const spawnB = stackedObs(1, topBox, {
+      cardId: "CARD-SAME",
+      name: "Same",
+      sim: 0.58,
+      margin: 0.07,
+      accepted: false,
+      usedSpatial: true,
+      qualityScore: 0.5,
+    });
+    const spawnCfg = {
+      minConsensusObs: 1,
+      decklistIdentities: ["CARD-SAME"],
+      decklistBoost: 0.06,
+    };
+    const sFwd = new BoardGraph(spawnCfg).step(0.0, [spawnA, spawnB]);
+    const sRev = new BoardGraph(spawnCfg).step(0.0, [spawnB, spawnA]);
+    for (const detIdx of [0, 1]) {
+      expect(sFwd.byDetIndex.get(detIdx)!.lockedCardId).toBe("CARD-SAME");
+      expect(sRev.byDetIndex.get(detIdx)!.lockedCardId).toBe("CARD-SAME");
+      expect(sFwd.byDetIndex.get(detIdx)!.lockConfidence).toBeCloseTo(0.64, 6);
+      expect(sRev.byDetIndex.get(detIdx)!.lockConfidence).toBeCloseTo(0.64, 6);
+    }
+  });
 });

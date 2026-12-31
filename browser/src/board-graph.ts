@@ -547,6 +547,24 @@ interface ResolvedObs {
   handCoverFrac: number;
   motionScore: number;
   qualityScore: number;
+  unoverlappedQualityScore: number;
+}
+
+function unboostedTop1(obs: BoardObservation): readonly [string | null, number, number] {
+  const cands = obs.topCandidates ?? [];
+  if (cands.length === 0) return [null, 0, 0];
+  const rawByIdent = new Map<string, number>();
+  for (const c of cands) {
+    const rawS = c.similarity - Math.max(0, c.priorBoost ?? 0);
+    const prev = rawByIdent.get(c.identity);
+    if (prev === undefined || rawS > prev) rawByIdent.set(c.identity, rawS);
+  }
+  const ranked = [...rawByIdent.entries()].sort(
+    (a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
+  );
+  const [topId, topS] = ranked[0]!;
+  const rivalS = ranked.length > 1 ? ranked[1]![1] : topS - (obs.margin ?? 0);
+  return [topId, topS, topS - rivalS];
 }
 
 interface NormalizedZonePrior {
@@ -1252,15 +1270,22 @@ export class BoardGraph {
       const sharpness = obs.sharpness ?? autoS;
       const hazeContrast = obs.hazeContrast ?? autoH;
       const motionScore = obs.motionScore !== undefined ? obs.motionScore : boxMotionLuma(obs.box, prevLuma, curLuma);
-      const qualityScore =
-        obs.qualityScore !== undefined
-          ? obs.qualityScore
-          : Math.max(0, 1 - 1.2 * Math.max(ovFrac, handCov)) *
-            Math.max(0, 1 - motionScore / Math.max(1, this.config.motionHandThresh * 2)) *
-            Math.max(0, 1 - 1.6 * glareFrac) *
-            (0.2 + 0.8 * sharpness) *
-            (0.4 + 0.6 * Math.min(1, hazeContrast / 0.55)) *
-            Math.min(1, Math.max(0.2, obs.detScore));
+      let qualityScore: number;
+      let unoverlappedQualityScore: number;
+      if (obs.qualityScore !== undefined) {
+        qualityScore = obs.qualityScore;
+        unoverlappedQualityScore = qualityScore;
+      } else {
+        const visFactor = Math.max(0, 1 - 1.2 * Math.max(ovFrac, handCov));
+        const visNoCard = Math.max(0, 1 - 1.2 * handCov);
+        const motionFactor = Math.max(0, 1 - motionScore / Math.max(1, this.config.motionHandThresh * 2));
+        const glareFactor = Math.max(0, 1 - 1.6 * glareFrac);
+        const sharpFactor = 0.2 + 0.8 * sharpness;
+        const hazeFactor = 0.4 + 0.6 * Math.min(1, hazeContrast / 0.55);
+        const detFactor = Math.min(1, Math.max(0.2, obs.detScore));
+        qualityScore = visFactor * motionFactor * glareFactor * sharpFactor * hazeFactor * detFactor;
+        unoverlappedQualityScore = 0.65 * visNoCard * motionFactor * glareFactor * sharpFactor * hazeFactor * detFactor;
+      }
       return {
         obs,
         cls,
@@ -1277,8 +1302,60 @@ export class BoardGraph {
         handCoverFrac: handCov,
         motionScore,
         qualityScore,
+        unoverlappedQualityScore,
       };
     });
+  }
+
+  private isNeighborBleed(
+    ro: ResolvedObs,
+    resolvedByDet: ReadonlyMap<number, ResolvedObs>,
+    detToTid: ReadonlyMap<number, number>,
+  ): boolean {
+    const obs = ro.obs;
+    const [myId, mySim] = unboostedTop1(obs);
+    if (myId === null) return false;
+    for (const od of ro.overlapDetIndices) {
+      const otherRo = resolvedByDet.get(od);
+      if (!otherRo || otherRo.cls !== 0) continue;
+      const cov = coverFrac(obs.box, otherRo.obs.box, obs.quad, otherRo.obs.quad);
+      if (cov < this.config.partialOccThresh) continue;
+      if (otherRo.topCandidates.length > 0) {
+        const [oId, oSim] = unboostedTop1(otherRo.obs);
+        if (oId === myId && oSim > mySim + 1e-6) return true;
+      }
+      const otherTid = detToTid.get(od);
+      const otherTr = otherTid !== undefined ? this.tracks.get(otherTid) : undefined;
+      if (otherTr && otherTr.lockedIdentity === myId && otherTr.lockConfidence > mySim + 1e-6) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private classifyHeavyOverlap(
+    ro: ResolvedObs,
+    resolvedByDet: ReadonlyMap<number, ResolvedObs>,
+    detToTid: ReadonlyMap<number, number>,
+  ): readonly [boolean, boolean] {
+    if (ro.cls !== 0 || ro.topCandidates.length === 0) return [false, false];
+    if (this.isNeighborBleed(ro, resolvedByDet, detToTid)) return [false, false];
+    const [, rawTop1Sim, rawMargin] = unboostedTop1(ro.obs);
+    const isCleanStackedTop =
+      ro.rawAccepted &&
+      rawTop1Sim >= this.config.tauSingle &&
+      rawMargin >= this.config.deltaSingle &&
+      ro.glareFrac <= 0.12 &&
+      ro.sharpness >= 0.4 &&
+      ro.hazeContrast >= 0.25;
+    return [isCleanStackedTop || ro.usedSpatialEscalation, isCleanStackedTop];
+  }
+
+  private stackedPoolRo(ro: ResolvedObs, isCleanTop: boolean): ResolvedObs {
+    if (!isCleanTop) return ro;
+    const effQual = Math.max(ro.qualityScore, ro.unoverlappedQualityScore);
+    if (effQual === ro.qualityScore) return ro;
+    return { ...ro, qualityScore: effQual };
   }
 
   /** Advance the internal continuity clock on static-skipped frames so long unchanged scenes
@@ -1344,6 +1421,8 @@ export class BoardGraph {
       for (const hb of opts.handBoxes) allHands.push({ box: hb, quad: null });
     }
     const resolved = this.resolveObservations(cardObs, allHands, prevLuma, curLuma, frame);
+    const resolvedByDet = new Map<number, ResolvedObs>();
+    for (const ro of resolved) resolvedByDet.set(ro.obs.detIndex, ro);
     const activeIds = [...this.tracks.values()]
       .filter((tr) => tr.state !== "REMOVED")
       .map((tr) => tr.numId)
@@ -1404,7 +1483,11 @@ export class BoardGraph {
       }
     }
 
-    // 2. Spawn new tracks for unmatched detections
+    // 2. Spawn new tracks for unmatched detections (assign all detToTid mappings first;
+    //    classify heavy-overlap bleed against resolvedByDet and pre-existing locked tracks
+    //    so spawn order cannot affect belief updates).
+    const preSpawnDetToTid = new Map<number, number>(detToTid);
+    const spawned: Array<[InternalTrack, ResolvedObs]> = [];
     for (let oi = 0; oi < resolved.length; oi++) {
       if (matchedOids.has(oi)) continue;
       const ro = resolved[oi]!;
@@ -1454,6 +1537,11 @@ export class BoardGraph {
       };
       this.tracks.set(numId, tr);
       detToTid.set(obs.detIndex, numId);
+      spawned.push([tr, ro]);
+    }
+
+    for (const [tr, ro] of spawned) {
+      const obs = ro.obs;
       if (
         ro.motionScore < this.config.motionHandThresh &&
         ro.overlapFrac < this.config.partialOccThresh &&
@@ -1468,6 +1556,23 @@ export class BoardGraph {
         tr.occludedBy = ["HAND"];
         tr.occludedByTrackIds = [];
         tr.occlusionReasons = ["HAND"];
+      } else if (
+        ro.motionScore < this.config.motionHandThresh &&
+        ro.overlapFrac >= this.config.partialOccThresh &&
+        ro.handCoverFrac < this.config.handCoverThresh
+      ) {
+        const [canUpd, isCleanTop] = this.classifyHeavyOverlap(ro, resolvedByDet, preSpawnDetToTid);
+        if (canUpd) {
+          this.updateBelief(tr, this.stackedPoolRo(ro, isCleanTop), tSec, frameSize, frameNewlySeen);
+          if (isCleanTop && tr.lockedIdentity !== null) {
+            const [myTop1Id] = unboostedTop1(obs);
+            if (myTop1Id === tr.lockedIdentity) {
+              tr.state = "VISIBLE";
+              tr.settledStreak = 1;
+              tr.settledThumb = boxThumb8x8(obs.box, curLuma);
+            }
+          }
+        }
       }
     }
 
@@ -1585,12 +1690,27 @@ export class BoardGraph {
         tr.settledStreak = 0;
         if (tr.lockedIdentity === null && ro.usedSpatialEscalation) this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
       } else if (isHeavyOverlap) {
-        tr.state = "OCCLUDED_BY";
-        tr.occludedBy = occNeighbors.length > 0 ? occNeighbors : ["NEIGHBOR"];
-        tr.occludedByTrackIds = [...occNeighbors];
-        tr.occlusionReasons = occNeighbors.length > 0 ? ["CARD"] : ["NEIGHBOR"];
-        tr.settledStreak = 0;
-        if (tr.lockedIdentity === null && ro.usedSpatialEscalation) this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
+        const [canUpd, isCleanTop] = this.classifyHeavyOverlap(ro, resolvedByDet, detToTid);
+        if (tr.lockedIdentity === null && canUpd) {
+          this.updateBelief(tr, this.stackedPoolRo(ro, isCleanTop), tSec, frameSize, frameNewlySeen);
+        }
+        const [myTop1Id] = unboostedTop1(obs);
+        if (tr.lockedIdentity !== null && isCleanTop && myTop1Id === tr.lockedIdentity) {
+          tr.settledStreak += 1;
+          tr.occludedBy = [];
+          tr.occludedByTrackIds = [];
+          tr.occlusionReasons = [];
+          tr.state = "VISIBLE";
+          tr.settledBox = [tr.box[0], tr.box[1], tr.box[2], tr.box[3]];
+          tr.settledQuad = tr.quad;
+          tr.settledThumb = boxThumb8x8(tr.box, curLuma);
+        } else {
+          tr.state = "OCCLUDED_BY";
+          tr.occludedBy = occNeighbors.length > 0 ? occNeighbors : ["NEIGHBOR"];
+          tr.occludedByTrackIds = [...occNeighbors];
+          tr.occlusionReasons = occNeighbors.length > 0 ? ["CARD"] : ["NEIGHBOR"];
+          tr.settledStreak = 0;
+        }
       } else {
         tr.settledStreak += 1;
         tr.occludedBy = [];

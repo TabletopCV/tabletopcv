@@ -1105,3 +1105,457 @@ def test_observations_from_frame_result_reads_rec_look() -> None:
     )
     obs = observations_from_frame_result(frame_res)
     assert [o.orientation for o in obs] == [0, 1, 2, 3]
+
+
+def _make_stacked_obs(
+    det_index: int,
+    box: tuple[float, float, float, float],
+    *,
+    card_id: str,
+    name: str,
+    sim: float,
+    margin: float,
+    accepted: bool | None = None,
+    used_spatial: bool = False,
+    prior_boost: float = 0.0,
+    glare: float | None = None,
+    sharpness: float | None = None,
+    haze: float | None = None,
+    quality_score: float | None = None,
+    motion: float | None = None,
+    axis: int | None = None,
+    cls: int = 0,
+    with_candidates: bool = True,
+) -> BoardObservation:
+    raw_acc = (sim >= 0.62 and margin >= 0.05) if accepted is None else accepted
+    cands = (
+        (
+            BoardCandidate(
+                identity=card_id,
+                card_id=card_id,
+                name=name,
+                similarity=sim,
+                prior_boost=prior_boost,
+            ),
+            BoardCandidate(
+                identity="RIVAL-Z",
+                card_id="RIVAL-Z",
+                name="Rival",
+                similarity=(sim - prior_boost) - margin,
+            ),
+        )
+        if with_candidates
+        else ()
+    )
+    return BoardObservation(
+        det_index=det_index,
+        box=box,
+        det_score=0.95,
+        cls=cls,
+        top_candidates=cands,
+        top1_sim=sim if with_candidates else 0.0,
+        margin=margin if with_candidates else 0.0,
+        raw_accepted=raw_acc if with_candidates else False,
+        used_spatial_escalation=used_spatial,
+        glare_frac=glare,
+        sharpness=sharpness,
+        haze_contrast=haze,
+        quality_score=quality_score,
+        motion_score=motion,
+        embedding=_unit_vec(axis) if axis is not None else None,
+    )
+
+
+def test_board_graph_stacked_top_lock_and_visible_promotion_parity() -> None:
+    base_box = (100.0, 100.0, 100.0, 140.0)
+    # Exact 0.65 mutual cover fraction (65 px horizontal overlap out of 100 px width).
+    top_box = (135.0, 100.0, 100.0, 140.0)
+    frames = [
+        (
+            0.0,
+            [_make_stacked_obs(0, base_box, card_id="CARD-BASE", name="Base", sim=0.84, margin=0.22, accepted=True, axis=0)],
+        ),
+        (
+            0.2,
+            [
+                _make_stacked_obs(0, base_box, card_id="CARD-BASE", name="Base", sim=0.84, margin=0.22, accepted=True, axis=0),
+                _make_stacked_obs(1, top_box, card_id="CARD-TOP", name="Top", sim=0.78, margin=0.16, accepted=True, axis=3),
+            ],
+        ),
+        (
+            0.4,
+            [
+                _make_stacked_obs(0, base_box, card_id="CARD-BASE", name="Base", sim=0.84, margin=0.22, accepted=True, axis=0),
+                _make_stacked_obs(1, top_box, card_id="CARD-TOP", name="Top", sim=0.78, margin=0.16, accepted=True, axis=3),
+            ],
+        ),
+        (
+            0.6,
+            [
+                _make_stacked_obs(0, base_box, card_id="CARD-BASE", name="Base", sim=0.84, margin=0.22, accepted=True, axis=0),
+                _make_stacked_obs(1, top_box, card_id="CARD-TOP", name="Top", sim=0.78, margin=0.16, accepted=True, axis=3),
+            ],
+        ),
+    ]
+
+    py_g = BoardGraph()
+    py_steps = [py_g.step(t, obs).to_json() for t, obs in frames]
+
+    # Single-frame fast-lock stays blocked while overlap_frac >= 0.15.
+    top_f1 = next(tr for tr in py_steps[1]["tracks"] if tr["detIndex"] == 1)
+    assert top_f1["lockedCardId"] is None
+    assert top_f1["overlapFrac"] == pytest.approx(0.65, abs=1e-3)
+    # TrackSnapshot qualityScore remains unchanged (unadjusted for overlap discount).
+    assert top_f1["qualityScore"] == pytest.approx(0.209, abs=1e-3)
+
+    # Frame 2 (2nd consensus observation): still unlocked.
+    top_f2 = next(tr for tr in py_steps[2]["tracks"] if tr["detIndex"] == 1)
+    assert top_f2["lockedCardId"] is None
+    assert top_f2["state"] == "OCCLUDED_BY"
+
+    # Frame 3 (3rd consensus observation): locks CARD-TOP and promotes to VISIBLE.
+    top_f3 = next(tr for tr in py_steps[3]["tracks"] if tr["detIndex"] == 1)
+    assert top_f3["lockedCardId"] == "CARD-TOP"
+    assert top_f3["confirmed"] is True
+    assert top_f3["state"] == "VISIBLE"
+    assert top_f3["occludedBy"] == []
+    assert top_f3["occludedByTrackIds"] == []
+    assert top_f3["occlusionReasons"] == []
+    assert top_f3["qualityScore"] == pytest.approx(0.209, abs=1e-3)
+
+    bundle = Path(__file__).resolve().parents[1] / "browser" / "dist" / "cardvision.js"
+    if not shutil.which("node") or not bundle.is_file():
+        pytest.skip("requires node and built browser/dist/cardvision.js")
+
+    js_frames = [
+        {
+            "t": t,
+            "obs": [
+                {
+                    "detIndex": o.det_index,
+                    "box": list(o.box),
+                    "detScore": o.det_score,
+                    "cls": o.cls,
+                    "topCandidates": [
+                        {
+                            "identity": c.identity,
+                            "cardId": c.card_id,
+                            "name": c.name,
+                            "similarity": c.similarity,
+                            **({"priorBoost": c.prior_boost} if c.prior_boost > 0 else {}),
+                        }
+                        for c in o.top_candidates
+                    ],
+                    "top1Sim": o.top1_sim,
+                    "margin": o.margin,
+                    "rawAccepted": o.raw_accepted,
+                    "usedSpatialEscalation": o.used_spatial_escalation,
+                    "embedding": o.embedding.tolist() if o.embedding is not None else None,
+                }
+                for o in obs_list
+            ],
+        }
+        for t, obs_list in frames
+    ]
+    script = f"""
+import {{ BoardGraph, trackSnapshotToJson }} from {json.dumps(bundle.as_uri())};
+const frames = {json.dumps(js_frames)};
+const g = new BoardGraph();
+const steps = frames.map((f) => {{
+  const res = g.step(f.t, f.obs);
+  return {{
+    frameIndex: res.frameIndex,
+    tSec: Math.round(res.tSec * 10000) / 10000,
+    discontinuity: res.discontinuity,
+    tracks: res.tracks.map(trackSnapshotToJson),
+  }};
+}});
+console.log(JSON.stringify(steps));
+"""
+    proc = subprocess.run(["node", "--input-type=module"], input=script, capture_output=True, text=True, check=True)
+    ts_steps = json.loads(proc.stdout)
+    assert len(ts_steps) == len(py_steps)
+    for ts_step, py_step in zip(ts_steps, py_steps, strict=True):
+        assert ts_step["frameIndex"] == py_step["frameIndex"]
+        assert ts_step["discontinuity"] == py_step["discontinuity"]
+        assert ts_step["tSec"] == pytest.approx(py_step["tSec"], abs=1e-4)
+        assert len(ts_step["tracks"]) == len(py_step["tracks"])
+        for ts_t, py_t in zip(ts_step["tracks"], py_step["tracks"], strict=True):
+            assert set(ts_t.keys()) == set(py_t.keys())
+            for key in ts_t:
+                if key == "box":
+                    assert ts_t[key] == pytest.approx(py_t[key], abs=1.01e-3)
+                elif key in ("tSec", "lockConfidence", "qualityScore", "overlapFrac", "motionScore"):
+                    assert ts_t[key] == pytest.approx(py_t[key], abs=1.01e-3)
+                else:
+                    assert ts_t[key] == py_t[key], f"mismatch on {key}: {ts_t[key]!r} vs {py_t[key]!r}"
+
+
+def test_board_graph_stacked_spawn_min1_and_explicit_quality_respected() -> None:
+    box_a = (100.0, 100.0, 100.0, 140.0)
+    box_b = (135.0, 100.0, 100.0, 140.0)
+
+    # With min_consensus_obs=1, clean stacked spawn locks and promotes directly to VISIBLE.
+    g_min1 = BoardGraph(BoardGraphConfig(min_consensus_obs=1))
+    s0 = g_min1.step(
+        0.0,
+        [
+            _make_stacked_obs(0, box_a, card_id="STACK-A", name="Stack A", sim=0.82, margin=0.20, accepted=True, axis=0),
+            _make_stacked_obs(1, box_b, card_id="STACK-B", name="Stack B", sim=0.79, margin=0.17, accepted=True, axis=2),
+        ],
+    )
+    assert s0.by_det_index[0].locked_card_id == "STACK-A" and s0.by_det_index[0].state == "VISIBLE"
+    assert s0.by_det_index[1].locked_card_id == "STACK-B" and s0.by_det_index[1].state == "VISIBLE"
+
+    # Spatial-only (not clean raw top) stacked spawn with min_consensus_obs=1 may lock via pool
+    # but stays TENTATIVE rather than promoting to VISIBLE.
+    g_sp = BoardGraph(BoardGraphConfig(min_consensus_obs=1))
+    s_sp = g_sp.step(
+        0.0,
+        [
+            _make_stacked_obs(0, box_a, card_id="SP-A", name="Sp A", sim=0.60, margin=0.07, accepted=False, used_spatial=True),
+            _make_stacked_obs(1, box_b, card_id="SP-B", name="Sp B", sim=0.60, margin=0.07, accepted=False, used_spatial=True),
+        ],
+    )
+    assert s_sp.by_det_index[0].state != "VISIBLE"
+    assert s_sp.by_det_index[1].state != "VISIBLE"
+
+    # Caller-supplied explicit quality_score is preserved (not overwritten by unoverlapped discount).
+    g_exp = BoardGraph(BoardGraphConfig(min_consensus_obs=3))
+    for k in range(3):
+        s_exp = g_exp.step(
+            k * 0.2,
+            [
+                _make_stacked_obs(0, box_a, card_id="EXP-A", name="Exp A", sim=0.80, margin=0.18, accepted=True, quality_score=0.10),
+                _make_stacked_obs(1, box_b, card_id="EXP-B", name="Exp B", sim=0.80, margin=0.18, accepted=True, quality_score=0.10),
+            ],
+        )
+    # 3 * (0.10 ** 3) = 0.003 < min_pool_weight (0.05) -> must stay unlocked!
+    assert s_exp.by_det_index[0].locked_card_id is None
+    assert s_exp.by_det_index[1].locked_card_id is None
+
+
+def test_board_graph_stacked_neighbor_bleed_guard_and_unstack_recovery() -> None:
+    dom_box = (100.0, 100.0, 100.0, 140.0)
+    bleed_box = (135.0, 100.0, 100.0, 140.0)
+    free_box = (320.0, 100.0, 100.0, 140.0)
+
+    # (a) Raw neighbor bleed and spatial-escalation neighbor bleed are both blocked while overlapped.
+    # Use 7 frames at overlap_frac=0.65 (quality=0.209, 7 * 0.209**3 = 0.0639 > min_pool_weight 0.05)
+    # so spatial-escalation bleed would actually lock if the bleed guard were removed.
+    for used_sp, raw_acc, sim_bleed, boost in (
+        (False, True, 0.72, 0.0),
+        (True, False, 0.68, 0.0),
+        (False, True, 0.86, 0.20),  # boosted above neighbor, raw 0.66 < 0.84 -> still bleed!
+    ):
+        g = BoardGraph()
+        for k in range(7):
+            step = g.step(
+                k * 0.2,
+                [
+                    _make_stacked_obs(0, dom_box, card_id="CARD-DOM", name="Dom", sim=0.84, margin=0.22, accepted=True, axis=0),
+                    _make_stacked_obs(
+                        1,
+                        bleed_box,
+                        card_id="CARD-DOM",
+                        name="Dom",
+                        sim=sim_bleed,
+                        margin=0.12,
+                        accepted=raw_acc,
+                        used_spatial=used_sp,
+                        prior_boost=boost,
+                        axis=1,
+                    ),
+                ],
+            )
+            assert step.by_det_index[1].locked_card_id is None
+            if k >= 1:
+                assert step.by_det_index[1].state == "OCCLUDED_BY"
+        assert step.by_det_index[0].locked_card_id == "CARD-DOM"
+
+        # Once unstacked, the previously blocked card locks its true identity cleanly.
+        s_free = g.step(
+            1.4,
+            [
+                _make_stacked_obs(0, dom_box, card_id="CARD-DOM", name="Dom", sim=0.84, margin=0.22, accepted=True, axis=0),
+                _make_stacked_obs(1, free_box, card_id="CARD-TRUE", name="True", sim=0.81, margin=0.19, accepted=True, axis=4),
+            ],
+        )
+        assert s_free.by_det_index[1].locked_card_id == "CARD-TRUE"
+
+    # (b) Locked-track bleed guard blocks even when the covering neighbor lacks top_candidates on this frame.
+    g_lock = BoardGraph()
+    g_lock.step(
+        0.0,
+        [_make_stacked_obs(0, dom_box, card_id="CARD-DOM", name="Dom", sim=0.84, margin=0.22, accepted=True, axis=0)],
+    )
+    for k in range(1, 5):
+        step_b = g_lock.step(
+            k * 0.2,
+            [
+                _make_stacked_obs(0, dom_box, card_id="CARD-DOM", name="Dom", sim=0.0, margin=0.0, with_candidates=False),
+                _make_stacked_obs(
+                    1,
+                    bleed_box,
+                    card_id="CARD-DOM",
+                    name="Dom",
+                    sim=0.70,
+                    margin=0.15,
+                    accepted=True,
+                    axis=1,
+                ),
+            ],
+        )
+    assert step_b.by_det_index[0].locked_card_id == "CARD-DOM"
+    assert step_b.by_det_index[1].locked_card_id is None
+    assert step_b.by_det_index[1].state == "OCCLUDED_BY"
+
+
+def test_board_graph_stacked_transient_misread_unaccepted_and_bad_quality_never_lock() -> None:
+    box_a = (100.0, 100.0, 100.0, 140.0)
+    box_b = (135.0, 100.0, 100.0, 140.0)
+
+    # 1. Transient 1-frame overlap misread followed by weak noise never locks WRONG-CARD.
+    g_tr = BoardGraph()
+    g_tr.step(
+        0.0,
+        [
+            _make_stacked_obs(0, box_a, card_id="ANCHOR", name="Anchor", sim=0.82, margin=0.20, accepted=True, axis=0),
+            _make_stacked_obs(1, box_b, card_id="WRONG-CARD", name="Wrong", sim=0.78, margin=0.15, accepted=True, axis=2),
+        ],
+    )
+    for k in range(1, 5):
+        s_tr = g_tr.step(
+            k * 0.2,
+            [
+                _make_stacked_obs(0, box_a, card_id="ANCHOR", name="Anchor", sim=0.82, margin=0.20, accepted=True, axis=0),
+                _make_stacked_obs(1, box_b, card_id="NOISE", name="Noise", sim=0.48, margin=0.02, accepted=False, axis=2),
+            ],
+        )
+    assert s_tr.by_det_index[1].locked_card_id is None
+
+    # 2. Unaccepted 0.58-0.61 buried card overlapping a neighbor never locks.
+    g_un = BoardGraph()
+    for k in range(6):
+        s_un = g_un.step(
+            k * 0.2,
+            [
+                _make_stacked_obs(0, box_a, card_id="ANCHOR", name="Anchor", sim=0.82, margin=0.20, accepted=True, axis=0),
+                _make_stacked_obs(1, box_b, card_id="BURIED", name="Buried", sim=0.60, margin=0.08, accepted=False, axis=3),
+            ],
+        )
+    assert s_un.by_det_index[1].locked_card_id is None
+    assert s_un.by_det_index[1].state == "OCCLUDED_BY"
+
+    # 3. Clean raw_accepted scores with poor glare, sharpness, or haze never lock or promote.
+    for kw in ({"glare": 0.20}, {"sharpness": 0.25}, {"haze": 0.15}):
+        g_bad = BoardGraph()
+        for k in range(5):
+            s_bad = g_bad.step(
+                k * 0.2,
+                [
+                    _make_stacked_obs(0, box_a, card_id="ANCHOR", name="Anchor", sim=0.82, margin=0.20, accepted=True, axis=0),
+                    _make_stacked_obs(1, box_b, card_id="BLURRY", name="Blurry", sim=0.80, margin=0.18, accepted=True, **kw),
+                ],
+            )
+        assert s_bad.by_det_index[1].locked_card_id is None
+        assert s_bad.by_det_index[1].state != "VISIBLE"
+
+
+def test_board_graph_stacked_hand_cover_motion_and_challenger_regressions() -> None:
+    box_a = (100.0, 100.0, 100.0, 140.0)
+    box_b = (135.0, 100.0, 100.0, 140.0)
+    hand_over_b = (150.0, 120.0, 100.0, 100.0)  # covers > 50% of box_b
+
+    # Hand occlusion always precedes heavy overlap (blocks belief update and VISIBLE promotion).
+    g_hand = BoardGraph()
+    for k in range(5):
+        s_h = g_hand.step(
+            k * 0.2,
+            [
+                _make_stacked_obs(0, box_a, card_id="ANCHOR", name="Anchor", sim=0.82, margin=0.20, accepted=True, axis=0),
+                _make_stacked_obs(1, box_b, card_id="HAND-TOP", name="Hand Top", sim=0.82, margin=0.20, accepted=True, axis=2),
+                BoardObservation(det_index=2, box=hand_over_b, det_score=0.92, cls=DETECTOR_HAND_CLASS),
+            ],
+        )
+    assert s_h.by_det_index[1].locked_card_id is None
+    assert s_h.by_det_index[1].state == "OCCLUDED_BY"
+    assert s_h.by_det_index[1].occluded_by == ("HAND",)
+
+    # Motion always precedes heavy overlap (never promotes to VISIBLE).
+    g_mot = BoardGraph()
+    g_mot.step(
+        0.0,
+        [
+            _make_stacked_obs(0, box_a, card_id="ANCHOR", name="Anchor", sim=0.82, margin=0.20, accepted=True, axis=0),
+            _make_stacked_obs(1, box_b, card_id="MOV-TOP", name="Mov Top", sim=0.80, margin=0.18, accepted=True, motion=0.0, axis=3),
+        ],
+    )
+    for k in range(1, 5):
+        s_m = g_mot.step(
+            k * 0.2,
+            [
+                _make_stacked_obs(0, box_a, card_id="ANCHOR", name="Anchor", sim=0.82, margin=0.20, accepted=True, axis=0),
+                _make_stacked_obs(1, box_b, card_id="MOV-TOP", name="Mov Top", sim=0.80, margin=0.18, accepted=True, motion=20.0, axis=3),
+            ],
+        )
+    assert s_m.by_det_index[1].state == "MOVING"
+    assert s_m.by_det_index[1].locked_card_id is None
+
+    # Challenger lock-breaking remains strictly overlap_frac < 0.18 even on clean stacked cards.
+    g_chal = BoardGraph()
+    g_chal.step(
+        0.0,
+        [_make_stacked_obs(0, box_a, card_id="LOCKED-ORIG", name="Orig", sim=0.85, margin=0.22, accepted=True, axis=0)],
+    )
+    for k in range(1, 6):
+        s_c = g_chal.step(
+            k * 0.2,
+            [
+                _make_stacked_obs(0, box_a, card_id="CHALLENGER", name="Chall", sim=0.88, margin=0.30, accepted=True, axis=0),
+                _make_stacked_obs(1, box_b, card_id="SIDE", name="Side", sim=0.82, margin=0.20, accepted=True, axis=5),
+            ],
+        )
+    assert s_c.by_det_index[0].locked_card_id == "LOCKED-ORIG"
+    assert s_c.by_det_index[0].state == "OCCLUDED_BY"
+
+
+def test_board_graph_stacked_spawn_order_independence() -> None:
+    box_a = (100.0, 100.0, 100.0, 140.0)
+    box_b = (135.0, 100.0, 100.0, 140.0)
+    obs_a = _make_stacked_obs(
+        0,
+        box_a,
+        card_id="CARD-SAME",
+        name="Same",
+        sim=0.58,
+        margin=0.07,
+        accepted=False,
+        used_spatial=True,
+        quality_score=0.50,
+    )
+    obs_b = _make_stacked_obs(
+        1,
+        box_b,
+        card_id="CARD-SAME",
+        name="Same",
+        sim=0.58,
+        margin=0.07,
+        accepted=False,
+        used_spatial=True,
+        quality_score=0.50,
+    )
+
+    cfg = BoardGraphConfig(
+        min_consensus_obs=1,
+        decklist_identities=frozenset({"CARD-SAME"}),
+        decklist_boost=0.06,
+    )
+    fwd = BoardGraph(cfg).step(0.0, [obs_a, obs_b])
+    rev = BoardGraph(cfg).step(0.0, [obs_b, obs_a])
+
+    for det_idx in (0, 1):
+        assert fwd.by_det_index[det_idx].locked_card_id == "CARD-SAME"
+        assert rev.by_det_index[det_idx].locked_card_id == "CARD-SAME"
+        assert fwd.by_det_index[det_idx].lock_confidence == pytest.approx(0.64, abs=1e-6)
+        assert rev.by_det_index[det_idx].lock_confidence == pytest.approx(0.64, abs=1e-6)

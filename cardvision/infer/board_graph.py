@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -517,6 +517,22 @@ class _ResolvedObs:
     haze_contrast: float
     motion_score: float
     quality_score: float
+    unoverlapped_quality_score: float
+
+
+def _unboosted_top1(obs: BoardObservation) -> tuple[str | None, float, float]:
+    """Compute raw (unboosted) top-1 identity, similarity, and margin from ``obs.top_candidates``."""
+    if not obs.top_candidates:
+        return None, 0.0, 0.0
+    raw_by_ident: dict[str, float] = {}
+    for c in obs.top_candidates:
+        raw_s = float(c.similarity) - max(0.0, float(c.prior_boost))
+        if c.identity not in raw_by_ident or raw_s > raw_by_ident[c.identity]:
+            raw_by_ident[c.identity] = raw_s
+    ranked = sorted(raw_by_ident.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_id, top_s = ranked[0]
+    rival_s = ranked[1][1] if len(ranked) > 1 else (top_s - float(obs.margin))
+    return top_id, float(top_s), float(top_s - rival_s)
 
 
 @dataclass
@@ -1146,14 +1162,19 @@ class BoardGraph:
 
             if obs.quality_score is not None:
                 qual = float(obs.quality_score)
+                unoverlapped_qual = qual
             else:
                 vis_factor = max(0.0, 1.0 - 1.2 * max(ov_frac, hand_cov))
+                vis_no_card = max(0.0, 1.0 - 1.2 * hand_cov)
                 motion_factor = max(0.0, 1.0 - motion / max(1.0, self.config.motion_hand_thresh * 2.0))
                 glare_factor = max(0.0, 1.0 - 1.6 * glare_frac)
                 sharp_factor = 0.20 + 0.80 * sharpness
                 haze_factor = 0.40 + 0.60 * min(1.0, haze_contrast / 0.55)
                 det_factor = min(1.0, max(0.2, obs.det_score))
                 qual = float(vis_factor * motion_factor * glare_factor * sharp_factor * haze_factor * det_factor)
+                unoverlapped_qual = float(
+                    0.65 * vis_no_card * motion_factor * glare_factor * sharp_factor * haze_factor * det_factor
+                )
             resolved.append(
                 _ResolvedObs(
                     obs=obs,
@@ -1165,9 +1186,74 @@ class BoardGraph:
                     haze_contrast=haze_contrast,
                     motion_score=motion,
                     quality_score=qual,
+                    unoverlapped_quality_score=unoverlapped_qual,
                 )
             )
         return resolved
+
+    def _is_neighbor_bleed(
+        self,
+        ro: _ResolvedObs,
+        resolved_by_det: Mapping[int, _ResolvedObs],
+        det_to_tid: Mapping[int, int],
+    ) -> bool:
+        """Return True if an overlapping face neighbor dominates the same unboosted top-1 identity."""
+        obs = ro.obs
+        my_id, my_sim, _ = _unboosted_top1(obs)
+        if my_id is None:
+            return False
+        for od in ro.overlap_det_indices:
+            other_ro = resolved_by_det.get(od)
+            if other_ro is None or other_ro.obs.cls != 0:
+                continue
+            cov = _cover_frac(obs.box, other_ro.obs.box, obs.quad, other_ro.obs.quad)
+            if cov < self.config.partial_occ_thresh:
+                continue
+            if other_ro.obs.top_candidates:
+                o_id, o_sim, _ = _unboosted_top1(other_ro.obs)
+                if o_id == my_id and o_sim > my_sim + 1e-6:
+                    return True
+            other_tid = det_to_tid.get(od)
+            other_tr = self._tracks.get(other_tid) if other_tid is not None else None
+            if (
+                other_tr is not None
+                and other_tr.locked_identity == my_id
+                and other_tr.lock_confidence > my_sim + 1e-6
+            ):
+                return True
+        return False
+
+    def _classify_heavy_overlap(
+        self,
+        ro: _ResolvedObs,
+        resolved_by_det: Mapping[int, _ResolvedObs],
+        det_to_tid: Mapping[int, int],
+    ) -> tuple[bool, bool]:
+        """Return ``(can_update_belief, is_clean_stacked_top)`` for a heavy-overlap observation."""
+        obs = ro.obs
+        if obs.cls != 0 or not obs.top_candidates:
+            return False, False
+        if self._is_neighbor_bleed(ro, resolved_by_det, det_to_tid):
+            return False, False
+        _, raw_top1_sim, raw_margin = _unboosted_top1(obs)
+        is_clean_stacked_top = bool(
+            obs.raw_accepted
+            and raw_top1_sim >= self.config.tau_single
+            and raw_margin >= self.config.delta_single
+            and ro.glare_frac <= 0.12
+            and ro.sharpness >= 0.40
+            and ro.haze_contrast >= 0.25
+        )
+        return (is_clean_stacked_top or obs.used_spatial_escalation), is_clean_stacked_top
+
+    def _stacked_pool_ro(self, ro: _ResolvedObs, is_clean_top: bool) -> _ResolvedObs:
+        """Return a non-mutated copy using unoverlapped quality for clean stacked-top pooling."""
+        if not is_clean_top:
+            return ro
+        eff_qual = max(ro.quality_score, ro.unoverlapped_quality_score)
+        if eff_qual == ro.quality_score:
+            return ro
+        return replace(ro, quality_score=eff_qual)
 
     def step(
         self,
@@ -1210,6 +1296,7 @@ class BoardGraph:
         if hand_boxes:
             all_hands.extend((tuple(float(v) for v in hb), None) for hb in hand_boxes)  # type: ignore[misc]
         resolved = self._resolve_observations(card_obs, all_hands, prev_luma, cur_luma, frame_rgb)
+        resolved_by_det = {ro.obs.det_index: ro for ro in resolved}
         active_ids = sorted(tid for tid, tr in self._tracks.items() if tr.state != "REMOVED")
 
         matched_oids: set[int] = set()
@@ -1273,7 +1360,11 @@ class BoardGraph:
                 matched_oids.add(oi)
                 det_to_tid[resolved[oi].obs.det_index] = tid
 
-        # 2. Spawn new tracks for unmatched detections
+        # 2. Spawn new tracks for unmatched detections (assign all det_to_tid mappings first;
+        #    classify heavy-overlap bleed against resolved_by_det and pre-existing locked tracks
+        #    so spawn order cannot affect belief updates).
+        pre_spawn_det_to_tid = dict(det_to_tid)
+        spawned: list[tuple[_BoardTrack, _ResolvedObs]] = []
         for oi, ro in enumerate(resolved):
             if oi in matched_oids:
                 continue
@@ -1297,6 +1388,10 @@ class BoardGraph:
             )
             self._tracks[num_id] = tr
             det_to_tid[obs.det_index] = num_id
+            spawned.append((tr, ro))
+
+        for tr, ro in spawned:
+            obs = ro.obs
             if (
                 ro.motion_score < self.config.motion_hand_thresh
                 and ro.overlap_frac < self.config.partial_occ_thresh
@@ -1312,6 +1407,26 @@ class BoardGraph:
                 tr.occluded_by = ["HAND"]
                 tr.occluded_by_track_ids = []
                 tr.occlusion_reasons = ["HAND"]
+            elif (
+                ro.motion_score < self.config.motion_hand_thresh
+                and ro.overlap_frac >= self.config.partial_occ_thresh
+                and ro.hand_cover_frac < self.config.hand_cover_thresh
+            ):
+                can_upd, is_clean_top = self._classify_heavy_overlap(ro, resolved_by_det, pre_spawn_det_to_tid)
+                if can_upd:
+                    self._update_belief(
+                        tr,
+                        self._stacked_pool_ro(ro, is_clean_top),
+                        t_sec,
+                        resolved_frame_size,
+                        frame_newly_seen,
+                    )
+                    if is_clean_top and tr.locked_identity is not None:
+                        my_top1_id, _, _ = _unboosted_top1(obs)
+                        if my_top1_id == tr.locked_identity:
+                            tr.state = "VISIBLE"
+                            tr.settled_streak = 1
+                            tr.settled_thumb = _box_thumb_8x8(obs.box, cur_luma)
 
         tid_to_ro: dict[int, _ResolvedObs] = {}
         for ro in resolved:
@@ -1449,13 +1564,31 @@ class BoardGraph:
                 if tr.locked_identity is None and obs.used_spatial_escalation:
                     self._update_belief(tr, ro, t_sec, resolved_frame_size, frame_newly_seen)
             elif is_heavy_overlap:
-                tr.state = "OCCLUDED_BY"
-                tr.occluded_by = occ_neighbors or ["NEIGHBOR"]
-                tr.occluded_by_track_ids = list(occ_neighbors)
-                tr.occlusion_reasons = ["CARD"] if occ_neighbors else ["NEIGHBOR"]
-                tr.settled_streak = 0
-                if tr.locked_identity is None and obs.used_spatial_escalation:
-                    self._update_belief(tr, ro, t_sec, resolved_frame_size, frame_newly_seen)
+                can_upd, is_clean_top = self._classify_heavy_overlap(ro, resolved_by_det, det_to_tid)
+                if tr.locked_identity is None and can_upd:
+                    self._update_belief(
+                        tr,
+                        self._stacked_pool_ro(ro, is_clean_top),
+                        t_sec,
+                        resolved_frame_size,
+                        frame_newly_seen,
+                    )
+                my_top1_id, _, _ = _unboosted_top1(obs)
+                if tr.locked_identity is not None and is_clean_top and my_top1_id == tr.locked_identity:
+                    tr.settled_streak += 1
+                    tr.occluded_by = []
+                    tr.occluded_by_track_ids = []
+                    tr.occlusion_reasons = []
+                    tr.state = "VISIBLE"
+                    tr.settled_box = tr.box
+                    tr.settled_quad = tr.quad
+                    tr.settled_thumb = _box_thumb_8x8(tr.box, cur_luma)
+                else:
+                    tr.state = "OCCLUDED_BY"
+                    tr.occluded_by = occ_neighbors or ["NEIGHBOR"]
+                    tr.occluded_by_track_ids = list(occ_neighbors)
+                    tr.occlusion_reasons = ["CARD"] if occ_neighbors else ["NEIGHBOR"]
+                    tr.settled_streak = 0
             else:
                 tr.settled_streak += 1
                 tr.occluded_by = []
