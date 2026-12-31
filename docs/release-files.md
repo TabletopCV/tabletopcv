@@ -3,25 +3,31 @@
 # Getting the released weights
 
 The default released weights are the universal zero-shot models of
-[v0.24.0](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.24.0), release
-`universal-v0.24.0` (game-agnostic: no game catalog or bank). Each file's address is
-`https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/` followed by its name:
+[v0.25.0](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.25.0), release
+`universal-v0.25.0` (game-agnostic: no game catalog or bank). Each file's address is
+`https://github.com/TabletopCV/tabletopcv/releases/download/v0.25.0/` followed by its name:
 
 | File | What it is | SHA-256 |
 | --- | --- | --- |
 | `universal_dinov2_s_spatial.onnx` | Universal DINOv2-Small dual-output recognizer (`v4b_soup50`, `int8w`, 22.3 MB) | `705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8` |
-| `yolox_s_quad_v3_960x544-int8w.onnx` | 4-corner quad YOLOX-S detector (`int8w`, 960x544, 9.1 MB) | `ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03` |
-| `yolox_nano_quad_v3_640x384-fp16w.onnx` | 4-corner quad YOLOX-Nano detector (`fp16w`, 640x384, 1.9 MB) | `6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae` |
-| `SHA256SUMS` | The three model files' SHA-256, in the form `shasum -c` reads | `00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1` |
+| `yolox_s_quad_v33_960x544-int8w.onnx` | 4-corner quad YOLOX-S `v3.3` detector (`int8w`, 960x544, 9.1 MB) | `6900232caf0525293bbd6560b6d41ac6beb04a42c2a7a60eea12f778fdc2219b` |
+| `yolox_nano_quad_v3_640x384-fp16w.onnx` | 4-corner quad YOLOX-Nano `v3` detector (`fp16w`, 640x384, 1.9 MB) | `6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae` |
+| `SHA256SUMS` | The three model files' SHA-256, in the form `shasum -c` reads | `e933df4ffec128d81bb5b33403781a4013258f6275d78d23bff48a8b2f967f7d` |
 
-**Measured comparison (`v0.24.0` vs `v0.20.0`, spatial mode):**
+**Measured comparison (Quad-S `v3.3` in `v0.25.0` vs Quad-S `v3` in `v0.24.0`):**
 
-| Game / check | `v0.24.0` (`int8w`) | `v0.20.0` |
+| Benchmark / check | `v0.25.0` (Quad-S `v3.3`) | `v0.24.0` (Quad-S `v3`) |
 | --- | --- | --- |
-| Riftbound (`n=307` crops) | 84.7% recall, 0.0% wrong (0/307), 21/120 back FP | 86.0% recall, 0.33% wrong (1/307), 41/120 back FP |
-| One Piece (`n=179` crops) | 85.5% recall, 0.0% wrong (0/179), 0/120 back FP | 86.0% recall, 0.0% wrong (0/179), 2/120 back FP |
-| Yu-Gi-Oh! (`n=222` crops, 14,639-card bank) | 79.3% recall, 0.90% wrong (2/222), 84.7% top-1 | 78.8% recall, 2.25% wrong (5/222), 82.0% top-1 |
-| `int8w` quantization fidelity (`n=102` real crops vs fp32) | 0.9998 mean embedding cosine (min 0.9995), 0.9997 patch cosine (22.3 MB vs 87.4 MB) | (prior baseline) |
+| `H=260` S32 tilt MAE | 3.09° | 37.73° |
+| `H=340` tilt MAE | 4.31° | 26.43° |
+| Real `>=195px` corner dev / min IoU | 2.74° / 0.863 | 7.55° / 0.822 |
+| One Piece held-out 7-session E2E | 89.38% | 87.50% |
+| Riftbound `hand_dev` F1 | +3.3–4.0% vs baseline | baseline |
+| `e47` ship-bar / back FP | 1.37% (tied), 0/197 back FP (tied) | 1.37% (tied), 0/197 back FP (tied) |
+
+`universal_dinov2_s_spatial.onnx` and `yolox_nano_quad_v3_640x384-fp16w.onnx` are identical
+between `v0.24.0` and `v0.25.0`, so all existing `universal-v0.24` game packs and banks stay
+compatible with zero re-embedding.
 
 **One command.** `cardvision fetch-weights "$HOME/Downloads/cardvision-weights"` (or `tabletopcv fetch-weights ...`) does what the
 block below does. It prints what it fetches and from where before the first request, downloads
@@ -29,8 +35,9 @@ one file at a time, refuses to keep a file whose size or SHA-256 differs from th
 `cardvision/release_assets.py` (the table above) or from `SHA256SUMS`, skips a file that is
 already there with the right hash, and confirms all three ONNX files against `SHA256SUMS`. It
 leaves a file that differs alone unless you add `--overwrite`. `--list` prints the files, sizes
-and addresses without making a request; `--release v0.20.0` fetches the prior universal bundle
-below, and `--release v0.1.0` fetches the legacy Riftbound bundle.
+and addresses without making a request; `--release v0.24.0` fetches the previous universal
+bundle below, `--release v0.20.0` fetches the prior universal bundle, and `--release v0.1.0`
+fetches the legacy Riftbound bundle.
 
 **Download and check them by hand.** This block does the same without `fetch-weights`. It puts
 the four files (~33.4 MB) in one folder outside the repository, `cardvision-weights` in your
@@ -42,10 +49,10 @@ this into the terminal, from the repository's root:
 ```
 export WEIGHTS="$HOME/Downloads/cardvision-weights"
 mkdir -p "$WEIGHTS"
-for name in universal_dinov2_s_spatial.onnx yolox_s_quad_v3_960x544-int8w.onnx yolox_nano_quad_v3_640x384-fp16w.onnx SHA256SUMS; do
-    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/$name"
+for name in universal_dinov2_s_spatial.onnx yolox_s_quad_v33_960x544-int8w.onnx yolox_nano_quad_v3_640x384-fp16w.onnx SHA256SUMS; do
+    curl -fL --proto '=https' -o "$WEIGHTS/$name" "https://github.com/TabletopCV/tabletopcv/releases/download/v0.25.0/$name"
 done
-(cd "$WEIGHTS" && echo "00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
+(cd "$WEIGHTS" && echo "e933df4ffec128d81bb5b33403781a4013258f6275d78d23bff48a8b2f967f7d  SHA256SUMS" | shasum -a 256 -c - && shasum -a 256 -c SHA256SUMS)
 ```
 
 Every file should be reported `OK`. Anything else: delete the folder and download again.
@@ -53,10 +60,37 @@ Every file should be reported `OK`. Anything else: delete the folder and downloa
 Point `cardvision try` at `$WEIGHTS` and your card images ([Your game](your-game.md)): it builds
 a `dinov2_224` binary bank (`bank.bin`), a multi-scale spatial index (`spatial.bin` v2 +
 `spatial.json`), and a 4-corner quad `release.json` automatically (pass `--detector-tier quad-nano`
-to use the 1.9 MB `yolox_nano_quad_v3_640x384-fp16w.onnx` detector instead of `yolox_s_quad`).
+to use the 1.9 MB `yolox_nano_quad_v3_640x384-fp16w.onnx` detector instead of `yolox_s_quad_v33`).
 
 Reading video needs OpenCV, which `requirements-lock.txt` installs. All released weights are
 published as ONNX only: no PyTorch checkpoint and no pickle.
+
+## Previous universal v0.24.0
+
+The prior universal zero-shot recognizer (`v4b_soup50`) and Quad-S `v3` detector remain pinned as
+release assets of [v0.24.0](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.24.0),
+release `universal-v0.24.0`. Fetch them with `cardvision fetch-weights --release v0.24.0 "$WEIGHTS"`.
+Each file's address is `https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/`
+followed by its name:
+
+| File | What it is | SHA-256 |
+| --- | --- | --- |
+| `universal_dinov2_s_spatial.onnx` | Universal DINOv2-Small dual-output recognizer (`v4b_soup50`, `int8w`, 22.3 MB) | `705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8` |
+| `yolox_s_quad_v3_960x544-int8w.onnx` | 4-corner quad YOLOX-S `v3` detector (`int8w`, 960x544, 9.1 MB) | `ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03` |
+| `yolox_nano_quad_v3_640x384-fp16w.onnx` | 4-corner quad YOLOX-Nano `v3` detector (`fp16w`, 640x384, 1.9 MB) | `6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae` |
+| `SHA256SUMS` | The three model files' SHA-256, in the form `shasum -c` reads | `00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1` |
+
+**Measured comparison (`v0.24.0` vs `v0.20.0`, spatial mode):**
+
+| Game / check | `v0.24.0` (`int8w`) | `v0.20.0` |
+| --- | --- | --- |
+| Riftbound (`n=307` crops) | 84.7% recall, 0.0% wrong (0/307), 21/120 back FP | 86.0% recall, 0.33% wrong (1/307), 41/120 back FP |
+| One Piece (`n=179` crops) | 85.5% recall, 0.0% wrong (0/179), 0/120 back FP | 86.0% recall, 0.0% wrong (0/179), 2/120 back FP |
+| Yu-Gi-Oh! (`n=222` crops, 14,639-card bank) | 79.3% recall, 0.90% wrong (2/222), 84.7% top-1 | 78.8% recall, 2.25% wrong (5/222), 82.0% top-1 |
+| `int8w` quantization fidelity (`n=102` real crops vs fp32) | 0.9998 mean embedding cosine (min 0.9995), 0.9997 patch cosine (22.3 MB vs 87.4 MB) | (prior baseline) |
+
+Only the Quad-S detector (`yolox_s_quad_v33_960x544-int8w.onnx` replacing
+`yolox_s_quad_v3_960x544-int8w.onnx`) and `SHA256SUMS` changed between `v0.24.0` and `v0.25.0`.
 
 ## Previous universal v0.20.0
 

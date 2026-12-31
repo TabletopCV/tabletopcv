@@ -25,9 +25,9 @@ Python (`tabletopcv` / `cardvision`). Apache-2.0 code and weights.
 *(Formerly `riftsight-vision` / `cardvision`. The `cardvision` Python module and CLI command remain
 fully supported aliases.)*
 
-**What's inside (`v0.24.0` universal weights, ~33.4 MB total):**
+**What's inside (`v0.25.0` universal weights, ~33.4 MB total):**
 
-- **`yolox_s_quad_v3_960x544-int8w.onnx`** (9.1 MB) & **`yolox_nano_quad_v3_640x384-fp16w.onnx`** (1.9 MB) — 4-corner quad card & hand detectors with Polygon NMS and projective homography rectification.
+- **`yolox_s_quad_v33_960x544-int8w.onnx`** (9.1 MB) & **`yolox_nano_quad_v3_640x384-fp16w.onnx`** (1.9 MB) — 4-corner quad card & hand detectors with Polygon NMS and projective homography rectification.
 - **`universal_dinov2_s_spatial.onnx`** (22.3 MB) — DINOv2-Small dual-output recognizer (`int8w`) producing a global embedding plus `16×16` spatial patch tokens for single-pass occlusion & glare verification (`spatial.bin` v2, zero OpenCV).
 - **`@tabletopcv/core`** — standalone browser / Web Worker / Node.js SDK (`loadRelease`, `loadSpatial`, `analyzeFrame`, `recognizeImage`, `hoverAt`, `CardAppearanceScanner`, `scanVideo`, `FrameEvidenceV1`, Game Pack v1 validators, plus `@tabletopcv/core/experimental` `BoardGraph` persistent tabletop tracker).
 - **Portable Game Pack v1 (`tabletopcv-pack.json`) & Chrome Extension (`extension/`):** build and verify zero-weights game packs with `tabletopcv pack build` / `pack verify` ([docs/pack-spec.md](docs/pack-spec.md), <https://tabletop.cv/packs/>) and load them into the built-in zero-bundled-IP Chrome extension ([extension/](extension/)).
@@ -59,7 +59,7 @@ during training:
 
 Across all five real-world Pokémon stress conditions (`raw_sleeved` 74.5 %, `toploader` 33.8 %,
 `slab` 100.0 %, `glare_tilted` 50.0 %, `fingers` 75.3 %), the single universal `v0.20.0` model
-matched or outperformed a Pokémon-only in-domain oracle (`pokemon-g05`, 12-view bank). For the `v0.24.0` vs `v0.20.0` spatial comparison (lower wrong-card and card-back false-positive
+matched or outperformed a Pokémon-only in-domain oracle (`pokemon-g05`, 12-view bank). For the `v0.25.0` vs `v0.24.0` Quad-S `v3.3` detector comparison and the `v0.24.0` vs `v0.20.0` spatial comparison (lower wrong-card and card-back false-positive
 rates with `v0.24.0` `int8w`), see
 [docs/release-files.md](docs/release-files.md#getting-the-released-weights). For the legacy
 `v0.1.0` Riftbound-specific release (`201478a00d6ef6ba`), see
@@ -136,7 +136,7 @@ Browse online at **<https://tabletop.cv/docs/>**, or read directly in the reposi
 | Get names on my own game's video, from my card list and images | [docs/your-game.md](docs/your-game.md) |
 | Build or verify a portable Game Pack v1 (`tabletopcv-pack.json`) | [docs/pack-spec.md](docs/pack-spec.md) ([directory](https://tabletop.cv/packs/)) |
 | Use or build a browser extension for my game (`extension/` Mode A or custom) | [docs/extension.md](docs/extension.md), [extension/README.md](extension/README.md) |
-| Download and verify the universal `v0.24.0` weights | [docs/release-files.md](docs/release-files.md) |
+| Download and verify the universal `v0.25.0` weights | [docs/release-files.md](docs/release-files.md) |
 | Train the models for my game | [docs/train.md](docs/train.md) |
 | Measure, with numbers I can state | [docs/measure.md](docs/measure.md) |
 

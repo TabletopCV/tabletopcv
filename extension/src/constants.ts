@@ -18,7 +18,7 @@ export const COMMUNITY_PACKS_URL = `${EXTERNAL_CONNECTABLE_ORIGIN}/packs/`;
 /** Browser-based Pack v1 builder (no CLI required). */
 export const PACK_STUDIO_URL = `${EXTERNAL_CONNECTABLE_ORIGIN}/studio/#build`;
 
-/** Model profile supported by bundled universal v0.24.0 weights. */
+/** Model profile supported by bundled universal v0.25.0 weights (recognizer unchanged from v0.24.0). */
 export const SUPPORTED_MODEL_PROFILE = UNIVERSAL_MODEL_PROFILE;
 
 /** Hard watchdog timeout (ms) before terminating an isolated untrusted-pack parse worker. */
@@ -133,7 +133,7 @@ export const FEATURED_REFERENCE_PACKS: readonly FeaturedReferencePack[] = Object
   }),
 ]);
 
-/** Pinned universal v0.24.0 ONNX weights (mirrors cardvision/release_assets.py). */
+/** Pinned universal v0.25.0 ONNX weights (mirrors cardvision/release_assets.py). */
 export const PINNED_WEIGHTS = Object.freeze({
   recognizer: Object.freeze({
     name: "universal_dinov2_s_spatial.onnx",
@@ -141,9 +141,9 @@ export const PINNED_WEIGHTS = Object.freeze({
     sha256: "705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8",
   }),
   detectorS: Object.freeze({
-    name: "yolox_s_quad_v3_960x544-int8w.onnx",
+    name: "yolox_s_quad_v33_960x544-int8w.onnx",
     bytes: 9117668,
-    sha256: "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03",
+    sha256: "6900232caf0525293bbd6560b6d41ac6beb04a42c2a7a60eea12f778fdc2219b",
   }),
   detectorNano: Object.freeze({
     name: "yolox_nano_quad_v3_640x384-fp16w.onnx",

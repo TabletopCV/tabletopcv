@@ -2,7 +2,7 @@
 // Hidden extension-origin compute iframe (`compute.html`).
 //
 // Reads verified pack Blobs from extension-origin IndexedDB (or bundled Toy Game assets) plus
-// bundled universal v0.24.0 ONNX weights (capability-routed: yolox_s on WebGPU, yolox_nano on
+// bundled universal v0.25.0 ONNX weights (capability-routed: yolox_s on WebGPU, yolox_nano on
 // CPU WASM or after `?exclude=webgpu` GPU-loss recovery), synthesizes an offline `release.json`,
 // and runs `startPushHostCompute` over a nonce-bound private `MessagePort`. Makes ZERO remote
 // network requests.
@@ -130,7 +130,7 @@ startPushHostCompute({
   loadRequest: async (): Promise<LoadRequest> => {
     const models = await fetchExtensionJson<BundledModelsMeta>("weights/models.json");
     if (models.standin) {
-      throw new Error("Stand-in build has no bundled ONNX weights; run build with real v0.24.0 weights for live inference.");
+      throw new Error("Stand-in build has no bundled ONNX weights; run build with real v0.25.0 weights for live inference.");
     }
     const packData = await loadActivePackBlobs(packKey);
     const useWebGpu = !excludedProviders.includes("webgpu") && (await probeWebGpuAvailable());

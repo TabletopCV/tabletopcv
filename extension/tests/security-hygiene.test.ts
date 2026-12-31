@@ -4,7 +4,7 @@
 //   - H9: isolated view.html enforces no-referrer + origin-locked opt-in card art resolution
 //   - Zero <input type="file"> in popup.html (folder picker strictly in manager.html)
 //   - Manifest invariants (permissions: ["storage"] only, no unlimitedStorage/offscreen/127.0.0.1)
-//   - Pinned v0.24.0 weight hashes match cardvision/release_assets.py verbatim
+//   - Pinned v0.25.0 weight hashes match cardvision/release_assets.py verbatim
 //   - Built dist/ bundles keep onnxruntime-web strictly confined to worker.js
 
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -131,11 +131,11 @@ describe("manifest & weight pin invariants", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("v0.24.0 weight pins in constants.ts and fetch-weights.mjs match cardvision/release_assets.py verbatim", () => {
+  it("v0.25.0 weight pins in constants.ts and fetch-weights.mjs match cardvision/release_assets.py verbatim", () => {
     const py = readFileSync(join(repoRoot, "cardvision", "release_assets.py"), "utf-8");
-    const defaultAssets = py.split("V020_RELEASE_TAG", 1)[0]!;
-    expect(RELEASE_TAG).toBe("v0.24.0");
-    expect(defaultAssets).toContain('RELEASE_TAG = "v0.24.0"');
+    const defaultAssets = py.split("V024_RELEASE_TAG", 1)[0]!;
+    expect(RELEASE_TAG).toBe("v0.25.0");
+    expect(defaultAssets).toContain('RELEASE_TAG = "v0.25.0"');
     const tsPins = [PINNED_WEIGHTS.recognizer, PINNED_WEIGHTS.detectorS, PINNED_WEIGHTS.detectorNano];
     expect(WEIGHT_PINS).toHaveLength(3);
     for (let i = 0; i < 3; i += 1) {

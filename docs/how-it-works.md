@@ -10,7 +10,7 @@ from your card list to numbers you can state, is in [Start here](start-here.md).
 frame
   │  brought to a width between 720 and 1920 px
   ▼
-4-corner quad detector (yolox_s_quad_v3 / yolox_nano_quad_v3)
+4-corner quad detector (yolox_s_quad_v33 / yolox_nano_quad_v3)
   │  face quads, card backs, and hand boxes (Polygon NMS)
   │  faces only; crops under 24 px are dropped
   ▼
@@ -72,7 +72,7 @@ flowchart TD
 dashed line is optional or belongs to multi-frame tracking.
 
 1. **The frame** is brought to a width between 720 and 1920 pixels.
-2. **The detector** (`yolox_s_quad_v3_960x544-int8w.onnx` on WebGPU/Python or
+2. **The detector** (`yolox_s_quad_v33_960x544-int8w.onnx` on WebGPU/Python or
    `yolox_nano_quad_v3_640x384-fp16w.onnx` on CPU WebAssembly) predicts 4-corner card
    quadrilaterals for **face** and **back**, plus **hand** boxes for occlusion masking.
    Overlapping proposals are thinned by Polygon NMS (`0.45` overlap). A back is reported and
@@ -197,7 +197,7 @@ Modules: `cardvision/detect/letterbox.py`, `decode.py`, `quad.py`, `detector.py`
 
 The shipped universal `v0.20`–`v0.22` stack ships two **4-corner quad YOLOX** detectors:
 
-- **`yolox_s_quad_v3_960x544-int8w.onnx`** (9.1 MB, `960×544` canvas) — primary detector for
+- **`yolox_s_quad_v33_960x544-int8w.onnx`** (9.1 MB, `960×544` canvas) — primary detector for
   Python and WebGPU browsers.
 - **`yolox_nano_quad_v3_640x384-fp16w.onnx`** (1.9 MB, `640×384` canvas) — lightweight
   fallback for CPU WebAssembly and low-end devices.

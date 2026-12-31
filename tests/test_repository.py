@@ -402,15 +402,17 @@ def test_shared_theme_reads_the_first_block_only():
 
 def test_the_release_files_table_equals_the_pins_in_code():
     """``fetch-weights`` checks downloads against ``cardvision/release_assets.py``; the tables in
-    ``docs/release-files.md`` must give the same files and hashes (for default universal v0.24.0,
-    previous universal v0.20.0, and legacy v0.1.0), and the download blocks the same addresses and file lists."""
+    ``docs/release-files.md`` must give the same files and hashes (for default universal v0.25.0,
+    previous universal v0.24.0, prior universal v0.20.0, and legacy v0.1.0), and the download
+    blocks the same addresses and file lists."""
     from cardvision import release_assets
 
     text = (ROOT / "docs" / "release-files.md").read_text(encoding="utf-8")
     before_legacy, legacy_section = text.split("## Legacy v0.1.0", 1)
-    sections = before_legacy.split("## Previous universal v0.20.0", 1)
-    assert len(sections) == 2, "docs/release-files.md must separate universal v0.24.0 and Previous universal v0.20.0"
-    universal_section, v020_section = sections
+    before_v020, v020_section = before_legacy.split("## Previous universal v0.20.0", 1)
+    sections = before_v020.split("## Previous universal v0.24.0", 1)
+    assert len(sections) == 2, "docs/release-files.md must separate universal v0.25.0 and Previous universal v0.24.0"
+    universal_section, v024_section = sections
 
     uni_table = dict(re.findall(r"^\| `([^`]+)` \|[^|]*\| `([0-9a-f]{64})` \|$", universal_section, re.MULTILINE))
     assert uni_table == {asset.name: asset.sha256 for asset in release_assets.ASSETS}
@@ -419,6 +421,12 @@ def test_the_release_files_table_equals_the_pins_in_code():
     assert f"`{release_assets.MODEL_RELEASE_ID}`" in universal_section
     uni_block = re.search(r"for name in ([^;\n]+); do", universal_section)
     assert uni_block and set(uni_block.group(1).split()) == set(uni_table)
+
+    v024_table = dict(re.findall(r"^\| `([^`]+)` \|[^|]*\| `([0-9a-f]{64})` \|$", v024_section, re.MULTILINE))
+    assert v024_table == {asset.name: asset.sha256 for asset in release_assets.V024_ASSETS}
+    assert f"releases/download/{release_assets.V024_RELEASE_TAG}/" in v024_section
+    assert release_assets.V024_BASE_URL.endswith(f"/releases/download/{release_assets.V024_RELEASE_TAG}/")
+    assert f"`{release_assets.V024_MODEL_RELEASE_ID}`" in v024_section
 
     v020_table = dict(re.findall(r"^\| `([^`]+)` \|[^|]*\| `([0-9a-f]{64})` \|$", v020_section, re.MULTILINE))
     assert v020_table == {asset.name: asset.sha256 for asset in release_assets.V020_ASSETS}
@@ -435,7 +443,7 @@ def test_the_release_files_table_equals_the_pins_in_code():
 
 
 def test_the_hand_block_s_release_document_hash_is_the_pinned_one():
-    """Every Markdown file that checks ``SHA256SUMS`` (universal v0.24.0) or ``release.json``
+    """Every Markdown file that checks ``SHA256SUMS`` (universal v0.25.0) or ``release.json``
     (legacy v0.1.0) by hand must use the exact hash pinned in ``cardvision/release_assets.py``."""
     import subprocess
 

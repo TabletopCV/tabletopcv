@@ -695,7 +695,7 @@ def test_serve_minor_hardenings_cors_image_format_bounds_and_ambiguous_bank(caps
 
     with pytest.raises(ServeLoadError, match=r"fetch-weights --release v0\.20\.0"):
         _select_bank_for_session(single_v020, 256, preferred_profile=_preferred_profile_for_recognizer(v024_sha))
-    with pytest.raises(ServeLoadError, match=r"fetch-weights --release v0\.24\.0"):
+    with pytest.raises(ServeLoadError, match=r"fetch-weights --release v0\.25\.0"):
         _select_bank_for_session(single_v024, 256, preferred_profile=_preferred_profile_for_recognizer(v020_sha))
 
     # Unknown/custom recognizer falls back to a single matching-dim bank; pinned recognizer also accepts a custom bank.
