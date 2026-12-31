@@ -592,6 +592,8 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     expect(sSp.byDetIndex.get(1)!.state).not.toBe("VISIBLE");
 
     // Neighbor bleed guard blocks raw, boosted, spatial-escalation, and locked-track bleed until unstacked.
+    // Use 7 frames at overlapFrac=0.65 (quality=0.209, 7 * 0.209**3 = 0.0639 > minPoolWeight 0.05)
+    // so spatial-escalation bleed would actually lock if the bleed guard were removed.
     for (const [usedSpatial, accepted, sim, priorBoost] of [
       [false, true, 0.72, 0.0],
       [true, false, 0.68, 0.0],
@@ -599,15 +601,16 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     ] as const) {
       const gBleed = new BoardGraph();
       let last!: ReturnType<BoardGraph["step"]>;
-      for (let k = 0; k < 4; k++) {
+      for (let k = 0; k < 7; k++) {
         last = gBleed.step(k * 0.2, [
           stackedObs(0, baseBox, { cardId: "DOM", name: "Dom", sim: 0.84, margin: 0.22, accepted: true, axis: 0 }),
           stackedObs(1, topBox, { cardId: "DOM", name: "Dom", sim, margin: 0.12, accepted, usedSpatial, priorBoost, axis: 1 }),
         ]);
+        expect(last.byDetIndex.get(1)!.lockedCardId).toBeNull();
+        if (k >= 1) expect(last.byDetIndex.get(1)!.state).toBe("OCCLUDED_BY");
       }
-      expect(last.byDetIndex.get(1)!.lockedCardId).toBeNull();
-      expect(last.byDetIndex.get(1)!.state).toBe("OCCLUDED_BY");
-      const sFree = gBleed.step(1.0, [
+      expect(last.byDetIndex.get(0)!.lockedCardId).toBe("DOM");
+      const sFree = gBleed.step(1.4, [
         stackedObs(0, baseBox, { cardId: "DOM", name: "Dom", sim: 0.84, margin: 0.22, accepted: true, axis: 0 }),
         stackedObs(1, freeBox, { cardId: "TRUE", name: "True", sim: 0.81, margin: 0.19, accepted: true, axis: 4 }),
       ]);
@@ -626,7 +629,22 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     expect(sLB.byDetIndex.get(1)!.lockedCardId).toBeNull();
     expect(sLB.byDetIndex.get(1)!.state).toBe("OCCLUDED_BY");
 
-    // Transient misread, unaccepted 0.58-0.61 buried card, poor quality, hand cover, and motion never lock/promote.
+    // Transient 1-frame overlap misread followed by weak noise never locks WRONG.
+    const gTr = new BoardGraph();
+    gTr.step(0.0, [
+      stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "WRONG", name: "Wrong", sim: 0.78, margin: 0.15, accepted: true, axis: 2 }),
+    ]);
+    let sTr!: ReturnType<BoardGraph["step"]>;
+    for (let k = 1; k < 5; k++) {
+      sTr = gTr.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "NOISE", name: "Noise", sim: 0.48, margin: 0.02, accepted: false, axis: 2 }),
+      ]);
+    }
+    expect(sTr.byDetIndex.get(1)!.lockedCardId).toBeNull();
+
+    // Unaccepted 0.58-0.61 buried card overlapping a neighbor never locks.
     const gUn = new BoardGraph();
     let sUn!: ReturnType<BoardGraph["step"]>;
     for (let k = 0; k < 6; k++) {
@@ -637,6 +655,43 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     }
     expect(sUn.byDetIndex.get(1)!.lockedCardId).toBeNull();
 
+    // Quality boundaries: glare 0.121, sharpness 0.399, haze 0.249 are blocked; glare 0.12 is allowed.
+    for (const badOpts of [{ glare: 0.121 }, { sharpness: 0.399 }, { haze: 0.249 }] as const) {
+      const gBad = new BoardGraph();
+      let sBad!: ReturnType<BoardGraph["step"]>;
+      for (let k = 0; k < 5; k++) {
+        sBad = gBad.step(k * 0.2, [
+          stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+          stackedObs(1, topBox, { cardId: "BLURRY", name: "Blurry", sim: 0.8, margin: 0.18, accepted: true, ...badOpts }),
+        ]);
+      }
+      expect(sBad.byDetIndex.get(1)!.lockedCardId).toBeNull();
+      expect(sBad.byDetIndex.get(1)!.state).not.toBe("VISIBLE");
+    }
+    const gGlareOk = new BoardGraph();
+    let sGlareOk!: ReturnType<BoardGraph["step"]>;
+    for (let k = 0; k < 3; k++) {
+      sGlareOk = gGlareOk.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "GLARE-OK", name: "Glare OK", sim: 0.8, margin: 0.18, accepted: true, glare: 0.12 }),
+      ]);
+    }
+    expect(sGlareOk.byDetIndex.get(1)!.lockedCardId).toBe("GLARE-OK");
+    expect(sGlareOk.byDetIndex.get(1)!.state).toBe("VISIBLE");
+
+    // Explicit caller-supplied qualityScore is preserved (3 * 0.10^3 = 0.003 < minPoolWeight 0.05).
+    const gExp = new BoardGraph({ minConsensusObs: 3 });
+    let sExp!: ReturnType<BoardGraph["step"]>;
+    for (let k = 0; k < 3; k++) {
+      sExp = gExp.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "EXP-A", name: "Exp A", sim: 0.8, margin: 0.18, accepted: true, qualityScore: 0.1 }),
+        stackedObs(1, topBox, { cardId: "EXP-B", name: "Exp B", sim: 0.8, margin: 0.18, accepted: true, qualityScore: 0.1 }),
+      ]);
+    }
+    expect(sExp.byDetIndex.get(0)!.lockedCardId).toBeNull();
+    expect(sExp.byDetIndex.get(1)!.lockedCardId).toBeNull();
+
+    // Hand cover and motion (motionScore >= 11.0) always precede heavy overlap.
     const gHand = new BoardGraph();
     let sH!: ReturnType<BoardGraph["step"]>;
     for (let k = 0; k < 5; k++) {
@@ -649,6 +704,21 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     expect(sH.byDetIndex.get(1)!.lockedCardId).toBeNull();
     expect(sH.byDetIndex.get(1)!.occludedBy).toEqual(["HAND"]);
 
+    const gMot = new BoardGraph();
+    gMot.step(0.0, [
+      stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, motion: 0, axis: 0 }),
+      stackedObs(1, topBox, { cardId: "MOV-TOP", name: "Mov Top", sim: 0.8, margin: 0.18, accepted: true, motion: 0, axis: 3 }),
+    ]);
+    let sM!: ReturnType<BoardGraph["step"]>;
+    for (let k = 1; k < 5; k++) {
+      sM = gMot.step(k * 0.2, [
+        stackedObs(0, baseBox, { cardId: "ANCHOR", name: "Anchor", sim: 0.82, margin: 0.2, accepted: true, motion: 0, axis: 0 }),
+        stackedObs(1, topBox, { cardId: "MOV-TOP", name: "Mov Top", sim: 0.8, margin: 0.18, accepted: true, motion: 11.0, axis: 3 }),
+      ]);
+    }
+    expect(sM.byDetIndex.get(1)!.state).toBe("MOVING");
+    expect(sM.byDetIndex.get(1)!.lockedCardId).toBeNull();
+
     const gChal = new BoardGraph();
     gChal.step(0.0, [stackedObs(0, baseBox, { cardId: "ORIG", name: "Orig", sim: 0.85, margin: 0.22, accepted: true, axis: 0 })]);
     let sC!: ReturnType<BoardGraph["step"]>;
@@ -660,5 +730,38 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     }
     expect(sC.byDetIndex.get(0)!.lockedCardId).toBe("ORIG");
     expect(sC.byDetIndex.get(0)!.state).toBe("OCCLUDED_BY");
+
+    // Step 2 spawn order-independence: reversed observation order yields identical prior-boosted locks.
+    const spawnA = stackedObs(0, baseBox, {
+      cardId: "CARD-SAME",
+      name: "Same",
+      sim: 0.58,
+      margin: 0.07,
+      accepted: false,
+      usedSpatial: true,
+      qualityScore: 0.5,
+    });
+    const spawnB = stackedObs(1, topBox, {
+      cardId: "CARD-SAME",
+      name: "Same",
+      sim: 0.58,
+      margin: 0.07,
+      accepted: false,
+      usedSpatial: true,
+      qualityScore: 0.5,
+    });
+    const spawnCfg = {
+      minConsensusObs: 1,
+      decklistIdentities: ["CARD-SAME"],
+      decklistBoost: 0.06,
+    };
+    const sFwd = new BoardGraph(spawnCfg).step(0.0, [spawnA, spawnB]);
+    const sRev = new BoardGraph(spawnCfg).step(0.0, [spawnB, spawnA]);
+    for (const detIdx of [0, 1]) {
+      expect(sFwd.byDetIndex.get(detIdx)!.lockedCardId).toBe("CARD-SAME");
+      expect(sRev.byDetIndex.get(detIdx)!.lockedCardId).toBe("CARD-SAME");
+      expect(sFwd.byDetIndex.get(detIdx)!.lockConfidence).toBeCloseTo(0.64, 6);
+      expect(sRev.byDetIndex.get(detIdx)!.lockConfidence).toBeCloseTo(0.64, 6);
+    }
   });
 });

@@ -1341,13 +1341,15 @@ def test_board_graph_stacked_neighbor_bleed_guard_and_unstack_recovery() -> None
     free_box = (320.0, 100.0, 100.0, 140.0)
 
     # (a) Raw neighbor bleed and spatial-escalation neighbor bleed are both blocked while overlapped.
+    # Use 7 frames at overlap_frac=0.65 (quality=0.209, 7 * 0.209**3 = 0.0639 > min_pool_weight 0.05)
+    # so spatial-escalation bleed would actually lock if the bleed guard were removed.
     for used_sp, raw_acc, sim_bleed, boost in (
         (False, True, 0.72, 0.0),
         (True, False, 0.68, 0.0),
         (False, True, 0.86, 0.20),  # boosted above neighbor, raw 0.66 < 0.84 -> still bleed!
     ):
         g = BoardGraph()
-        for k in range(4):
+        for k in range(7):
             step = g.step(
                 k * 0.2,
                 [
@@ -1366,13 +1368,14 @@ def test_board_graph_stacked_neighbor_bleed_guard_and_unstack_recovery() -> None
                     ),
                 ],
             )
+            assert step.by_det_index[1].locked_card_id is None
+            if k >= 1:
+                assert step.by_det_index[1].state == "OCCLUDED_BY"
         assert step.by_det_index[0].locked_card_id == "CARD-DOM"
-        assert step.by_det_index[1].locked_card_id is None
-        assert step.by_det_index[1].state == "OCCLUDED_BY"
 
         # Once unstacked, the previously blocked card locks its true identity cleanly.
         s_free = g.step(
-            1.0,
+            1.4,
             [
                 _make_stacked_obs(0, dom_box, card_id="CARD-DOM", name="Dom", sim=0.84, margin=0.22, accepted=True, axis=0),
                 _make_stacked_obs(1, free_box, card_id="CARD-TRUE", name="True", sim=0.81, margin=0.19, accepted=True, axis=4),
@@ -1515,3 +1518,44 @@ def test_board_graph_stacked_hand_cover_motion_and_challenger_regressions() -> N
         )
     assert s_c.by_det_index[0].locked_card_id == "LOCKED-ORIG"
     assert s_c.by_det_index[0].state == "OCCLUDED_BY"
+
+
+def test_board_graph_stacked_spawn_order_independence() -> None:
+    box_a = (100.0, 100.0, 100.0, 140.0)
+    box_b = (135.0, 100.0, 100.0, 140.0)
+    obs_a = _make_stacked_obs(
+        0,
+        box_a,
+        card_id="CARD-SAME",
+        name="Same",
+        sim=0.58,
+        margin=0.07,
+        accepted=False,
+        used_spatial=True,
+        quality_score=0.50,
+    )
+    obs_b = _make_stacked_obs(
+        1,
+        box_b,
+        card_id="CARD-SAME",
+        name="Same",
+        sim=0.58,
+        margin=0.07,
+        accepted=False,
+        used_spatial=True,
+        quality_score=0.50,
+    )
+
+    cfg = BoardGraphConfig(
+        min_consensus_obs=1,
+        decklist_identities=frozenset({"CARD-SAME"}),
+        decklist_boost=0.06,
+    )
+    fwd = BoardGraph(cfg).step(0.0, [obs_a, obs_b])
+    rev = BoardGraph(cfg).step(0.0, [obs_b, obs_a])
+
+    for det_idx in (0, 1):
+        assert fwd.by_det_index[det_idx].locked_card_id == "CARD-SAME"
+        assert rev.by_det_index[det_idx].locked_card_id == "CARD-SAME"
+        assert fwd.by_det_index[det_idx].lock_confidence == pytest.approx(0.64, abs=1e-6)
+        assert rev.by_det_index[det_idx].lock_confidence == pytest.approx(0.64, abs=1e-6)
