@@ -17,9 +17,9 @@ The models themselves recognize cards. They do not generate images.
 
 Not by us.
 
-- **Universal `v0.20.0` models (default):** The universal recognizer starts from Meta's
+- **Universal `v0.25.0` models (default):** The universal recognizer starts from Meta's
   **DINOv2-Small** weights (Apache-2.0, self-supervised on LVD-142M). The 4-corner quad
-  detectors (`yolox_s_quad_v3` and `yolox_nano_quad_v3`) start from Megvii's **YOLOX**
+  detectors (`yolox_s_quad_v33` and `yolox_nano_quad_v3`) start from Megvii's **YOLOX**
   weights (Apache-2.0, pretrained on COCO).
 - **Legacy `v0.1.0` models:** The original Riftbound recognizer started from torchvision's
   MobileNetV3-Small weights (ImageNet-1k), and the original detector from Megvii's

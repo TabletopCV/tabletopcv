@@ -72,7 +72,7 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
 
 - Every JavaScript file, WebAssembly binary (`ort-wasm-simd-threaded.jsep.wasm`), and universal
   ONNX model weight file (`universal_dinov2_s_spatial.onnx`,
-  `yolox_s_quad_v3_960x544-int8w.onnx`, `yolox_nano_quad_v3_640x384-fp16w.onnx`) is bundled inside
+  `yolox_s_quad_v33_960x544-int8w.onnx`, `yolox_nano_quad_v3_640x384-fp16w.onnx`) is bundled inside
   the uploaded `.zip` package.
 - User-added Game Packs contain **static data only** (a JSON card-name catalog and fp16 numerical
   embedding vectors). Packs cannot include JavaScript, WebAssembly, custom ONNX models, or HTML.
@@ -82,7 +82,7 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
 
 ## 3. Pre-Submission Checklist (Maintainer Sign-Off Required)
 
-- [ ] Build with pinned universal `v0.24.0` weights (`cd extension && npm run fetch-weights && npm run build:store && npm run verify:real && npm run package`).
+- [ ] Build with pinned universal `v0.25.0` weights (`cd extension && npm run fetch-weights && npm run build:store && npm run verify:real && npm run package`).
 - [ ] Run live unpacked Chrome QA on `extension/dist/` (Offline self-test on WebGPU + Force CPU WASM, Pack Manager 1-click Reference Packs + local folder + HTTPS Consent Card + Hugging Face redirect + Remove, YouTube sticky active pack & player drawer, Twitch category match).
 - [ ] Capture 1-2 store listing screenshots (Pack Manager Consent Card + hover card art overlay).
 - [ ] Confirm live `https://tabletop.cv/packs/`, `https://tabletop.cv/studio/#build`, and `https://tabletop.cv/privacy/` return HTTP 200 and match the local-only inference + disclosed card art host descriptions.

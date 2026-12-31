@@ -4,8 +4,8 @@
 //
 // Two modes:
 //   - real weights (`--weights-dir DIR`, default in `--store` builds): copies and verifies the
-//     three pinned v0.24.0 universal ONNX models, inspects their exact tensor names & shapes,
-//     and runs Python `tests/toy_game.py` + `cardvision` to produce a genuine v0.24.0 Toy Game
+//     three pinned v0.25.0 universal ONNX models, inspects their exact tensor names & shapes,
+//     and runs Python `tests/toy_game.py` + `cardvision` to produce a genuine v0.25.0 Toy Game
 //     pack (`tabletopcv-pack.json`, `catalog.json`, `bank.bin`, optional `spatial.bin`).
 //   - stand-in mode (`--standin`, offline CI/dev): generates tiny deterministic valid synthetic
 //     Toy Game Pack v1 (`catalog.json`, `bank.bin`, `tabletopcv-pack.json`) plus placeholder
@@ -197,8 +197,8 @@ export function buildStandinAssets(distDir) {
     detectors: {
       webgpu: {
         tier: "quad-s",
-        path: "weights/yolox_s_quad_v3_960x544-int8w.onnx",
-        version: "yolox-s-quad-v3",
+        path: "weights/yolox_s_quad_v33_960x544-int8w.onnx",
+        version: "yolox-s-quad-v33",
         weights: "int8w",
         sha256: WEIGHT_PINS[1].sha256,
         bytes: WEIGHT_PINS[1].bytes,
@@ -229,11 +229,11 @@ export function buildStandinAssets(distDir) {
   return { standin: true, toyCards: TOY_CARDS.length };
 }
 
-/** Copy verified pinned v0.24.0 weights, inspect ONNX metadata, and build a genuine Toy Game pack. */
+/** Copy verified pinned v0.25.0 weights, inspect ONNX metadata, and build a genuine Toy Game pack. */
 export function buildRealWeightsAndToyPack(distDir, weightsDir) {
   const errors = verifyPinnedWeightsDir(weightsDir);
   if (errors.length > 0) {
-    throw new Error(`Pinned v0.24.0 weights check failed:\n  - ${errors.join("\n  - ")}\nRun 'npm run fetch-weights' first.`);
+    throw new Error(`Pinned v0.25.0 weights check failed:\n  - ${errors.join("\n  - ")}\nRun 'npm run fetch-weights' first.`);
   }
   const python = findPython();
   if (!python) {
@@ -249,7 +249,7 @@ export function buildRealWeightsAndToyPack(distDir, weightsDir) {
     copyFileSync(join(weightsDir, pin.name), join(weightsOut, pin.name));
   }
 
-  // Inspect exact tensor contracts & build the genuine v0.24.0 Toy Game pack in a temp dir outside git.
+  // Inspect exact tensor contracts & build the genuine v0.25.0 Toy Game pack in a temp dir outside git.
   const work = mkdtempSync(join(tmpdir(), "tabletopcv-ext-toy-"));
   try {
     const pyScript = `
@@ -264,7 +264,7 @@ toy_out = pathlib.Path(sys.argv[3])
 repo_root = pathlib.Path(sys.argv[4])
 
 rec_path = weights_dir / "universal_dinov2_s_spatial.onnx"
-det_s_path = weights_dir / "yolox_s_quad_v3_960x544-int8w.onnx"
+det_s_path = weights_dir / "yolox_s_quad_v33_960x544-int8w.onnx"
 det_n_path = weights_dir / "yolox_nano_quad_v3_640x384-fp16w.onnx"
 
 rec_info = inspect_model(rec_path.read_bytes())

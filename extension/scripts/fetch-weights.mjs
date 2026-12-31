@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Fetch and SHA-256-verify the pinned universal v0.24.0 ONNX weights into a gitignored folder
+// Fetch and SHA-256-verify the pinned universal v0.25.0 ONNX weights into a gitignored folder
 // (default: extension/dist-cache/weights). Mirrors cardvision/release_assets.py pins exactly.
 
 import { createHash } from "node:crypto";
@@ -8,8 +8,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const RELEASE_TAG = "v0.24.0";
-export const BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/";
+export const RELEASE_TAG = "v0.25.0";
+export const BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.25.0/";
 
 export const WEIGHT_PINS = Object.freeze([
   Object.freeze({
@@ -20,9 +20,9 @@ export const WEIGHT_PINS = Object.freeze([
   }),
   Object.freeze({
     role: "detector-s",
-    name: "yolox_s_quad_v3_960x544-int8w.onnx",
+    name: "yolox_s_quad_v33_960x544-int8w.onnx",
     bytes: 9117668,
-    sha256: "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03",
+    sha256: "6900232caf0525293bbd6560b6d41ac6beb04a42c2a7a60eea12f778fdc2219b",
   }),
   Object.freeze({
     role: "detector-nano",
@@ -36,7 +36,7 @@ export function sha256File(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-/** Verify every pinned v0.24.0 ONNX file inside `dir`. Returns an array of mismatch errors. */
+/** Verify every pinned v0.25.0 ONNX file inside `dir`. Returns an array of mismatch errors. */
 export function verifyPinnedWeightsDir(dir) {
   const errors = [];
   for (const pin of WEIGHT_PINS) {

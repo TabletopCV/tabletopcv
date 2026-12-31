@@ -43,7 +43,7 @@ if (manifestErrors.length > 0) {
 
 const modelsMeta = JSON.parse(readFileSync(join(distDir, "weights", "models.json"), "utf-8"));
 if (modelsMeta.standin && !values["allow-standin"]) {
-  console.error("package-zip: refusing to package a stand-in build for store upload (run 'npm run build:store' with pinned v0.24.0 weights)");
+  console.error("package-zip: refusing to package a stand-in build for store upload (run 'npm run build:store' with pinned v0.25.0 weights)");
   process.exit(1);
 }
 if (!modelsMeta.standin) {

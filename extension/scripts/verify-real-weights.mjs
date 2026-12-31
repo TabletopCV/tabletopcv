@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Real-weights verification gate for the Chrome Mode A extension.
 //
-// Builds (or reuses) a store build against the pinned v0.24.0 universal weights, renders all 3
+// Builds (or reuses) a store build against the pinned v0.25.0 universal weights, renders all 3
 // Toy Game decks (18 base cards, including landscape site cards TOY-017/TOY-018) via the real
 // `src/toy-renderer.ts` Canvas 2D renderer in headless Chrome at 960x540, and runs
 // Python `cardvision` inference against the built `dist/toy/bank.bin` on BOTH `Quad-S` and
@@ -276,7 +276,7 @@ rule = AcceptRule(
 )
 
 detectors = [
-    ("Quad-S", weights_dir / "yolox_s_quad_v3_960x544-int8w.onnx"),
+    ("Quad-S", weights_dir / "yolox_s_quad_v33_960x544-int8w.onnx"),
     ("Quad-Nano", weights_dir / "yolox_nano_quad_v3_640x384-fp16w.onnx"),
 ]
 
@@ -399,7 +399,7 @@ async function main() {
   );
   const weightErrors = verifyPinnedWeightsDir(weightsDir);
   if (weightErrors.length > 0) {
-    const msg = `Pinned v0.24.0 weights unavailable in ${weightsDir}:\n  - ${weightErrors.join("\n  - ")}`;
+    const msg = `Pinned v0.25.0 weights unavailable in ${weightsDir}:\n  - ${weightErrors.join("\n  - ")}`;
     if (values.optional) {
       console.log(`[verify:real] SKIP (--optional): ${msg}`);
       return;
@@ -430,7 +430,7 @@ async function main() {
 
     const modelsMeta = JSON.parse(readFileSync(join(distDir, "weights", "models.json"), "utf-8"));
     if (modelsMeta.standin) {
-      throw new Error(`Refusing stand-in build at ${distDir}: verify:real requires real pinned v0.24.0 weights.`);
+      throw new Error(`Refusing stand-in build at ${distDir}: verify:real requires real pinned v0.25.0 weights.`);
     }
 
     const decks = await renderDecksInChrome(workDir, chromeBin);

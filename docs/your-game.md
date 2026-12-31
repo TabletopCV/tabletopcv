@@ -8,9 +8,9 @@ the demo page then lets you rest the pointer on a card to read its name. It uses
 models as they are: no GPU, on a laptop. It is tier 0, **Try**, of the
 [adapt guide](adapt-your-game.md).
 
-**What to expect.** The default `v0.20.0` weights are universal zero-shot models
-(`universal_dinov2_s_spatial.onnx` + 4-corner quad YOLOX): you bring only your card images, with
-no game-specific training or GPU required. On a held-out 4th unseen TCG (Pokémon, 21,413
+**What to expect.** The default `v0.25.0` weights are universal zero-shot models
+(`universal_dinov2_s_spatial.onnx` + 4-corner quad YOLOX `v3.3`): you bring only your card images, with
+no game-specific training or GPU required. On the `v0.20.0` baseline against a held-out 4th unseen TCG (Pokémon, 21,413
 canonical cards, 0 % Pokémon training data), they reached **68.1 % Top-1 / 61.8 % Rec@≤1 % WL**
 on real video (`21/27` = `77.8 %` clip locks, `0` wrong, `0` cross-game false positives; `75.0 %`
 clean / `51.0 %` at `50 %` occlusion). On real physical tabletop footage across three TCGs
@@ -64,10 +64,10 @@ and what to do next, with the command to paste; it changes nothing.
 ## The three lines
 
 **1. Get the released weights.** One command downloads the four universal zero-shot files (~33.4 MB)
-of this repository's [v0.20.0 release](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.20.0)
+of this repository's [v0.25.0 release](https://github.com/TabletopCV/tabletopcv/releases/tag/v0.25.0)
 into `$WEIGHTS` and checks each against the hashes this repository pins and `SHA256SUMS`
-([Getting the released weights](release-files.md) has the same by hand, plus `--release v0.1.0`
-for the legacy Riftbound bundle). **Checked, not run here:** it needs the network. Paste this
+([Getting the released weights](release-files.md) has the same by hand, plus `--release v0.24.0`,
+`--release v0.20.0`, and `--release v0.1.0` for earlier bundles). **Checked, not run here:** it needs the network. Paste this
 into the terminal, from the repository's root:
 
 ```
@@ -77,21 +77,21 @@ cardvision fetch-weights "$WEIGHTS"
 You should see the notice, then one line per file, then the verification summary:
 
 ```
-downloading 4 files (about 33.4 MB) from https://github.com/TabletopCV/tabletopcv/releases/download/v0.20.0/ into ...
-  SHA256SUMS: ok (303 bytes)
+downloading 4 files (about 33.4 MB) from https://github.com/TabletopCV/tabletopcv/releases/download/v0.25.0/ into ...
+  SHA256SUMS: ok (304 bytes)
   universal_dinov2_s_spatial.onnx: ok (22331558 bytes)
-  yolox_s_quad_v3_960x544-int8w.onnx: ok (9117668 bytes)
+  yolox_s_quad_v33_960x544-int8w.onnx: ok (9117668 bytes)
   yolox_nano_quad_v3_640x384-fp16w.onnx: ok (1927509 bytes)
-weights v0.20.0: ok (3 model file(s) verified against SHA256SUMS)
+weights v0.25.0: ok (3 model file(s) verified against SHA256SUMS)
 ```
 
 These files are game-agnostic: `universal_dinov2_s_spatial.onnx` embeds any card game's artwork
-with spatial patch tokens, and `yolox_s_quad_v3_960x544-int8w.onnx` (or the 1.9 MB
+with spatial patch tokens, and `yolox_s_quad_v33_960x544-int8w.onnx` (or the 1.9 MB
 `yolox_nano_quad_v3_640x384-fp16w.onnx` via `--detector-tier quad-nano`) detects 4-corner card
 quads and hands.
 
 **2. Try it on your cards.** `cardvision try` runs the full pipeline in one go — on the universal
-`v0.20.0` weights it automatically builds a `dinov2_224` binary bank (`bank.bin`), a multi-scale
+`v0.25.0` weights it automatically builds a `dinov2_224` binary bank (`bank.bin`), a multi-scale
 spatial index (`spatial.bin` v2 + `spatial.json`), and a 4-corner quad `release.json`, then runs
 inference with `--spatial` and writes `report.html`. Paste this into the terminal, from the
 repository's root:
@@ -150,8 +150,8 @@ often your user name: check them before you share them.
 The same commands, one at a time, for when you want to see or change one. They write into
 `$GAME` itself, where `try` wrote into `$GAME/cardvision-try/`. The tested blocks below use the
 generic toy / legacy file names (`detector.onnx`, `recognizer.onnx`, `accept.json`); with the
-universal `v0.20.0` weights, `cardvision try` automatically substitutes
-`yolox_s_quad_v3_960x544-int8w.onnx`, `universal_dinov2_s_spatial.onnx`, `--contract dinov2_224`,
+universal `v0.25.0` weights, `cardvision try` automatically substitutes
+`yolox_s_quad_v33_960x544-int8w.onnx`, `universal_dinov2_s_spatial.onnx`, `--contract dinov2_224`,
 `convert-release` (`bank.bin`), and `build-spatial --preset dinov2` (`spatial.bin` v2).
 
 ### 1. Import your card list

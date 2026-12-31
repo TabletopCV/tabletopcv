@@ -3,7 +3,7 @@
 # Start here
 
 TabletopCV finds trading cards in a video frame and names them using shared universal
-zero-shot models (`v0.24.0`), so viewers can hover cards on YouTube and Twitch or build
+zero-shot models (`v0.25.0`), so viewers can hover cards on YouTube and Twitch or build
 local overlays and VOD tools for any TCG without training from scratch. Pick the line that
 fits you.
 

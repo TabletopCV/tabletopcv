@@ -11,7 +11,7 @@ it is not a stream-side overlay.**
 
 Starting in `v0.22.0`, this repository includes a zero-bundled-publisher-IP Manifest V3 Chrome
 extension under [`extension/`](../extension/README.md). Instead of shipping a separate
-extension per TCG, the extension bundles only the shared Apache-2.0 universal `v0.24.0` models
+extension per TCG, the extension bundles only the shared Apache-2.0 universal `v0.25.0` models
 (capability-routed to `yolox_s` on WebGPU and `yolox_nano` on CPU WebAssembly) plus a synthetic
 20-card Toy Game starter pack.
 

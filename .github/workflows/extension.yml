@@ -4,7 +4,7 @@
 # Path-filtered to extension/ and its upstream browser/ & pack-fixture dependencies.
 # PRs and main builds use `--standin` (zero 33 MB weight downloads).
 # Tagging `ext-v*` (or manual workflow_dispatch with store_package=true) fetches the pinned
-# v0.24.0 weights, verifies SHA-256, builds `--store`, and uploads the unsigned store ZIP
+# v0.25.0 weights, verifies SHA-256, builds `--store`, and uploads the unsigned store ZIP
 # artifact (never auto-uploads to Chrome Web Store).
 name: Chrome extension (Mode A)
 
@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       store_package:
-        description: "Fetch pinned v0.24.0 weights and build unsigned CWS store ZIP artifact"
+        description: "Fetch pinned v0.25.0 weights and build unsigned CWS store ZIP artifact"
         required: false
         default: false
         type: boolean
@@ -75,7 +75,7 @@ jobs:
         run: npm run lint
 
   extension-store-package:
-    name: Store package (pinned v0.24.0 weights)
+    name: Store package (pinned v0.25.0 weights)
     needs: extension-ci
     if: startsWith(github.ref, 'refs/tags/ext-v') || inputs.store_package == true
     runs-on: ubuntu-latest
@@ -105,7 +105,7 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Fetch pinned v0.24.0 weights, build store package, and zip
+      - name: Fetch pinned v0.25.0 weights, build store package, and zip
         working-directory: extension
         run: |
           npm ci

@@ -452,7 +452,7 @@ def leftover_staging(out: Path, own: Path) -> list[Path]:
 
 @dataclass(frozen=True)
 class ResolvedWeights:
-    """The model files picked from a weights folder (universal v0.24.0 or legacy/custom)."""
+    """The model files picked from a weights folder (universal v0.25.0 or legacy/custom)."""
     folder: Path
     detector: Path
     recognizer: Path
@@ -463,15 +463,19 @@ class ResolvedWeights:
 
 
 def resolve_weights_folder(folder: Path, detector_tier: str = "quad-s") -> ResolvedWeights | None:
-    """Resolve universal v0.24.0 or legacy/custom model files in ``folder``, or ``None``."""
+    """Resolve universal v0.25.0 (or prior Quad-S v3) or legacy/custom model files in ``folder``."""
     uni_rec = folder / release_assets.UNIVERSAL_RECOGNIZER_NAME
     uni_s = folder / release_assets.UNIVERSAL_DETECTOR_NAME
+    uni_s_prior = folder / release_assets.PRIOR_UNIVERSAL_DETECTOR_NAME
     uni_nano = folder / release_assets.UNIVERSAL_DETECTOR_NANO_NAME
-    if uni_rec.is_file() and (uni_s.is_file() or uni_nano.is_file()):
+    if uni_rec.is_file() and (uni_s.is_file() or uni_s_prior.is_file() or uni_nano.is_file()):
         if detector_tier == "quad-nano" and uni_nano.is_file():
             det, det_fmt = uni_nano, "fp16w"
         elif uni_s.is_file():
             det, det_fmt = uni_s, "int8w"
+        elif uni_s_prior.is_file():
+            # Keep existing v0.24.0/v0.20.0 weights folders on Quad-S instead of falling back to Quad-Nano.
+            det, det_fmt = uni_s_prior, "int8w"
         else:
             det, det_fmt = uni_nano, "fp16w"
         acc = folder / "accept.json"

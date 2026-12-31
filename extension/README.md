@@ -3,8 +3,8 @@
 # TabletopCV Chrome Extension (Mode A `v0.1`)
 
 Official bring-your-own-pack Chrome MV3 extension for [TabletopCV](https://tabletop.cv). Ships zero
-publisher card data or card images: it bundles only TabletopCV's pinned universal `v0.24.0` ONNX
-weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v3_960x544-int8w.onnx`,
+publisher card data or card images: it bundles only TabletopCV's pinned universal `v0.25.0` ONNX
+weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v33_960x544-int8w.onnx`,
 `yolox_nano_quad_v3_640x384-fp16w.onnx`) and an Apache-2.0 synthetic **Toy Game** with an offline
 **"Test on Toy Table"** page.
 
@@ -60,7 +60,7 @@ npm test
 npm run lint
 ```
 
-### Full build with pinned universal `v0.24.0` weights
+### Full build with pinned universal `v0.25.0` weights
 
 1. Download & SHA-256-verify the pinned weights from GitHub Releases into gitignored
    `extension/dist-cache/weights/`:
