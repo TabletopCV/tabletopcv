@@ -37,9 +37,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--quad-giou-weight", type=float, default=None, metavar="W",
                         help="with --quad: override enclosing-AABB GIoU auxiliary loss weight (default: 0.0)")
     parser.add_argument("--head-lr-mult", type=float, default=None, metavar="M",
-                        help="with --quad: override head LR multiplier relative to backbone (default: 3.0; 1.0 = uniform)")
+                        help="with --quad: override head LR multiplier relative to backbone (default: 1.0 = uniform)")
     parser.add_argument("--final-aug-intensity", type=float, default=None, metavar="X",
-                        help="with --quad: override augmentation intensity in the final closing phase (default: 0.0)")
+                        help="with --quad: override augmentation intensity in the final closing phase (default: 0.65)")
     parser.add_argument("--out", required=True, type=Path, metavar="DIR",
                         help="the folder to write the run into: run.json, train-log.jsonl, last.pth, metrics.json")
     parser.add_argument("--init", metavar="CKPT",

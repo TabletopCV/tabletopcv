@@ -70,11 +70,11 @@ def test_parse_and_load_quad_config_defaults_and_validation(tmp_path: Path) -> N
     assert cfg.augment.aspect_range == (0.78, 1.28)
     assert cfg.optimizer.lr == pytest.approx(3e-4)
     assert cfg.quad_giou_weight == 0.0
-    assert cfg.per_level_quad_loss is True
+    assert cfg.per_level_quad_loss is False
     assert cfg.stride_quad_weights == (1.0, 1.0, 1.0)
     assert cfg.square_aspect_thresh == pytest.approx(0.88)
-    assert cfg.head_lr_mult == pytest.approx(3.0)
-    assert cfg.augment.final_aug_intensity == 0.0
+    assert cfg.head_lr_mult == pytest.approx(1.0)
+    assert cfg.augment.final_aug_intensity == pytest.approx(0.65)
 
     nano = parse_quad_config({"arch": "yolox-nano", "streams": [{"jsonl": "a.jsonl"}]})
     assert (nano.input_w, nano.input_h) == (640, 384)
@@ -306,6 +306,7 @@ def test_fpn_level_ranges_and_per_level_quad_loss_reduction() -> None:
     # Global mean suppresses S32 error (1.0) down to ~0.07; per-level mean gives S32 1/3 weight.
     losses = np.array([0.0] * 6 + [0.0] * 34 + [1.0] * 3, dtype=np.float64)
     levels = np.array([0] * 6 + [1] * 34 + [2] * 3, dtype=np.int64)
+    assert reduce_quad_loss_np(losses, levels) == pytest.approx(3.0 / 43.0)
     assert reduce_quad_loss_np(losses, levels, per_level=False) == pytest.approx(3.0 / 43.0)
     assert reduce_quad_loss_np(losses, levels, per_level=True) == pytest.approx(1.0 / 3.0)
 
@@ -331,11 +332,11 @@ def test_fpn_level_ranges_and_per_level_quad_loss_reduction() -> None:
 def test_quad_config_validation_and_param_group_lr_scaling() -> None:
     cfg = parse_quad_config({"streams": [{"jsonl": "a.jsonl"}]})
     assert cfg.quad_giou_weight == 0.0
-    assert cfg.per_level_quad_loss is True
+    assert cfg.per_level_quad_loss is False
     assert cfg.stride_quad_weights == (1.0, 1.0, 1.0)
-    assert cfg.head_lr_mult == pytest.approx(3.0)
+    assert cfg.head_lr_mult == pytest.approx(1.0)
     assert cfg.square_aspect_thresh == pytest.approx(0.88)
-    assert cfg.augment.final_aug_intensity == 0.0
+    assert cfg.augment.final_aug_intensity == pytest.approx(0.65)
 
     # Invalid values rejected both in parse_quad_config and direct dataclass construction.
     for bad_cfg in (
@@ -371,12 +372,12 @@ def test_quad_config_validation_and_param_group_lr_scaling() -> None:
     )
     direct_aug = QuadAugment()
     assert direct_cfg.quad_giou_weight == 0.0
-    assert direct_cfg.per_level_quad_loss is True
+    assert direct_cfg.per_level_quad_loss is False
     assert direct_cfg.stride_quad_weights == (1.0, 2.0, 3.0)
     assert isinstance(direct_cfg.stride_quad_weights, tuple)
-    assert direct_cfg.head_lr_mult == pytest.approx(3.0)
+    assert direct_cfg.head_lr_mult == pytest.approx(1.0)
     assert direct_cfg.square_aspect_thresh == pytest.approx(0.88)
-    assert direct_aug.final_aug_intensity == 0.0
+    assert direct_aug.final_aug_intensity == pytest.approx(0.65)
 
     with pytest.raises(ValueError, match="head_lr_mult"):
         QuadTrainConfig(head_lr_mult=0.0, streams=(QuadStreamSpec(name="s", jsonl="a.jsonl"),))
@@ -404,9 +405,10 @@ def test_quad_config_validation_and_param_group_lr_scaling() -> None:
         assert applied[1] == pytest.approx(base * 3.0)
         assert groups[1]["lr"] / groups[0]["lr"] == pytest.approx(3.0)
 
-    uniform = split_quad_param_groups(named, head_lr_mult=1.0, base_lr=4e-4)
+    uniform = split_quad_param_groups(named, base_lr=4e-4)
     assert uniform[0]["lr"] == pytest.approx(4e-4)
     assert uniform[1]["lr"] == pytest.approx(4e-4)
+    assert uniform[1]["lr_mult"] == pytest.approx(1.0)
     head_only = split_quad_param_groups(named[2:], head_lr_mult=3.0, base_lr=4e-4)
     assert [g["name"] for g in head_only] == ["head"]
 
@@ -492,7 +494,7 @@ def test_build_yolox_quad_train_and_eval_forward_contract() -> None:
 
     m = build_yolox_quad("yolox-nano", num_classes=3).train()
     assert m.head.quad_giou_weight == 0.0
-    assert m.head.per_level_quad_loss is True
+    assert m.head.per_level_quad_loss is False
     assert m.head.stride_quad_weights == (1.0, 1.0, 1.0)
     assert m.head.square_aspect_thresh == pytest.approx(0.88)
 

@@ -5,10 +5,11 @@ Supports 3 classes (``face``, ``back``, ``hand``) with:
   - an 8-channel scale-invariant corner branch (``head.quad_preds``) decoded in-graph to
     letterbox canvas pixels (``13 + C`` columns: ``cx, cy, w, h, x0..y3, obj, cls_*``);
   - permutation-invariant Smooth-L1 corner loss (2-way 0/180 deg for rectangular cards, 4-way
-    for hands and near-square cards gated by ``square_aspect_thresh``), per-FPN-level balanced
-    quad normalization across strides (8, 16, 32), convexity hinge loss, and optional
-    enclosing-AABB GIoU auxiliary loss (disabled by default at 0.0 to prevent argmin/argmax
-    corner pinning and parallelogram/keystone shear on rotation-ambiguous strata);
+    for hands and near-square cards gated by ``square_aspect_thresh``), global ``/ num_fg`` quad
+    normalization (with optional per-FPN-level balancing across strides 8, 16, 32), convexity
+    hinge loss, and optional enclosing-AABB GIoU auxiliary loss (disabled by default at 0.0 to
+    prevent argmin/argmax corner pinning and parallelogram/keystone shear on rotation-ambiguous
+    strata);
   - ignore-region objectness masking (unlabeled real cards on hand-bootstrap frames are never
     penalized while positive hands receive full supervision) and per-image ``hand_supervised``
     class-loss masking;
@@ -107,7 +108,7 @@ class QuadAugment:
     blur_prob: float = 0.18
     jpeg_prob: float = 0.25
     no_augment_share: float = 0.10
-    final_aug_intensity: float = 0.0
+    final_aug_intensity: float = 0.65
     max_targets: int = 120
 
     def __post_init__(self) -> None:
@@ -147,11 +148,13 @@ class QuadTrainConfig:
     # parallelogram/keystone shear. Keep configurable for explicit ablations.
     quad_giou_weight: float = 0.0
     quad_convex_weight: float = 4.0
-    per_level_quad_loss: bool = True
+    # Keep global / num_fg normalization by default to match loss_iou/loss_obj under SimOTA
+    # and avoid sparse-stride instability; per_level_quad_loss=True remains for explicit ablations.
+    per_level_quad_loss: bool = False
     stride_quad_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)
     four_way_corners: bool = True
     square_aspect_thresh: float = 0.88
-    head_lr_mult: float = 3.0
+    head_lr_mult: float = 1.0
     ignore_overlap: float = 0.5
     checkpoint_every: int = 500
     val_jsonl: str | None = None
@@ -342,7 +345,7 @@ def parse_quad_config(raw: Mapping[str, Any], *, base_dir: Path | None = None) -
         jpeg_prob=float(aug_raw.get("jpeg_prob", 0.25)),
         no_augment_share=float(aug_raw.get("no_augment_share", 0.10)),
         final_aug_intensity=_require_float(
-            aug_raw.get("final_aug_intensity", 0.0), "augment.final_aug_intensity", lo=0.0, hi=1.0
+            aug_raw.get("final_aug_intensity", 0.65), "augment.final_aug_intensity", lo=0.0, hi=1.0
         ),
         max_targets=int(aug_raw.get("max_targets", 120)),
     )
@@ -390,7 +393,7 @@ def parse_quad_config(raw: Mapping[str, Any], *, base_dir: Path | None = None) -
         quad_loss_weight=_require_float(raw.get("quad_loss_weight", 8.0), "quad_loss_weight", lo=0.0),
         quad_giou_weight=_require_float(raw.get("quad_giou_weight", 0.0), "quad_giou_weight", lo=0.0),
         quad_convex_weight=_require_float(raw.get("quad_convex_weight", 4.0), "quad_convex_weight", lo=0.0),
-        per_level_quad_loss=_require_bool(raw.get("per_level_quad_loss", True), "per_level_quad_loss"),
+        per_level_quad_loss=_require_bool(raw.get("per_level_quad_loss", False), "per_level_quad_loss"),
         stride_quad_weights=_require_stride_weights(
             raw.get("stride_quad_weights", (1.0, 1.0, 1.0)), "stride_quad_weights"
         ),
@@ -403,7 +406,7 @@ def parse_quad_config(raw: Mapping[str, Any], *, base_dir: Path | None = None) -
             lo_inclusive=False,
             hi_inclusive=True,
         ),
-        head_lr_mult=_require_float(raw.get("head_lr_mult", 3.0), "head_lr_mult", lo=0.0, lo_inclusive=False),
+        head_lr_mult=_require_float(raw.get("head_lr_mult", 1.0), "head_lr_mult", lo=0.0, lo_inclusive=False),
         ignore_overlap=_require_float(raw.get("ignore_overlap", 0.5), "ignore_overlap", lo=0.0, hi=1.0),
         checkpoint_every=max(0, int(raw.get("checkpoint_every", 500))),
         val_jsonl=_resolve(str(val_jsonl_raw)) if val_jsonl_raw else None,
@@ -503,7 +506,7 @@ def reduce_quad_loss_np(
     anchor_level_ids: np.ndarray,
     *,
     num_levels: int = 3,
-    per_level: bool = True,
+    per_level: bool = False,
     stride_weights: tuple[float, ...] = (1.0, 1.0, 1.0),
 ) -> float:
     """Reduce per-anchor quad losses with optional per-FPN-level balancing (pure NumPy mirror).
@@ -544,7 +547,7 @@ def reduce_quad_loss_np(
 def split_quad_param_groups(
     named_params: Iterable[tuple[str, Any]],
     *,
-    head_lr_mult: float = 3.0,
+    head_lr_mult: float = 1.0,
     base_lr: float | None = None,
     head_prefix: str = "head.",
 ) -> list[dict[str, Any]]:
@@ -920,7 +923,7 @@ def build_yolox_quad(
     quad_loss_weight: float = 8.0,
     quad_giou_weight: float = 0.0,
     quad_convex_weight: float = 4.0,
-    per_level_quad_loss: bool = True,
+    per_level_quad_loss: bool = False,
     stride_quad_weights: tuple[float, float, float] = (1.0, 1.0, 1.0),
     four_way_corners: bool = True,
     square_aspect_thresh: float = 0.88,
@@ -1665,8 +1668,8 @@ def train_quad(
                 s_idx = rng.choices(range(len(stream_rows)), weights=probs, k=1)[0]
                 _, rows = stream_rows[s_idx]
                 rec = rows[rng.randrange(len(rows))]
-                # In the final phase, disable Mosaic and default to clean upright frames
-                # (final_aug_intensity=0.0); positive values retain scaled augmentation.
+                # In the final phase, disable Mosaic and scale augmentation by
+                # final_aug_intensity (default 0.65; set 0.0 for clean upright frames).
                 intensity = self.aug.final_aug_intensity if in_final_phase else 1.0
                 canvas, targets, ign = self._project_sample(rec, rng, use_aug=intensity > 0.0, intensity=intensity)
                 hand_sup = bool(rec["_hand_supervised"])
