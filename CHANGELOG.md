@@ -9,6 +9,52 @@ break the public surface; this file names each break and how to migrate.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-31
+
+Upgrades the default universal detector to 4-corner `Quad-S v3.3` (`yolox_s_quad_v33_960x544-int8w.onnx`,
+fixing Stride-32 large-card corner shear while keeping `universal_dinov2_s_spatial.onnx` and all
+`universal-v0.24` banks fully compatible), adds track-gated CPU recognition skipping (`TrackGate`)
+across `tabletopcv events` and `tabletopcv bridge`, adds stacked-card top locking and 2-frame
+`face -> back` flip debouncing in both Python and TypeScript `BoardGraph`, adds the `2p_lr_upright`
+layout preset for left/right camera-upright broadcasts, ships the redesigned Chrome Mode A
+universal extension (`0.2.0`) with 1-click all-art Reference Packs and full runtime hardening, and
+completes the move to `TabletopCV/tabletopcv` with website files split out to `TabletopCV/site`.
+
+**Changes that may need action:** Default `tabletopcv fetch-weights` now downloads the `v0.25.0`
+universal weights bundle (`yolox_s_quad_v33_960x544-int8w.onnx` replacing
+`yolox_s_quad_v3_960x544-int8w.onnx`). `universal_dinov2_s_spatial.onnx` and
+`yolox_nano_quad_v3_640x384-fp16w.onnx` are unchanged, so existing `universal-v0.24` banks and
+Game Packs stay compatible with zero re-embedding; existing `v0.24.0` weights folders continue
+working on `Quad-S v3` until refreshed, and `tabletopcv fetch-weights --release v0.24.0` remains
+pinned.
+
+### Added
+
+- **Universal `Quad-S v3.3` detector weights (`cardvision/release_assets.py`, `cardvision/fetch_weights.py`, `docs/release-files.md`, `extension/`):**
+  - Promoted `yolox_s_quad_v33_960x544-int8w.onnx` (`9.1 MB`, `int8w`) as the default `v0.25.0` detector while preserving `--release v0.24.0`, `--release v0.20.0`, and `--release v0.1.0`. Cuts large-card tilt MAE on 260 px cards from `37.73°` to `3.09°` and on 340 px cards from `26.43°` to `4.31°`, reduces real large tabletop card (`>=195 px`) corner deviation from `7.55°` to `2.74°` (min IoU `0.863` vs `0.822`), lifts One Piece 7-session end-to-end accuracy from `87.50%` to `89.38%`, and keeps ship-bar evaluation (`1.37%`) and back false positives (`0/197`) tied.
+- **Track-gated CPU recognition skip and split detect/recognize (`cardvision/infer/track_gate.py`, `cardvision/infer/events_cli.py`, `cardvision/bridge/`):**
+  - Added `TrackGate` to skip redundant DINOv2 re-embedding on stationary locked and occluded tracks with periodic unconditional `all4` heartbeats, plus `--no-track-gate` and `--threads` flags on `tabletopcv events` and `tabletopcv bridge` (`~80%–85%` face-embedding skip rate on 2-player broadcast clips for multi-fps CPU runs), reconciled with stacked-card locking and demoted anchor refresh.
+- **Stacked-card top locking with neighbor-bleed guard (`cardvision/infer/board_graph.py`, `browser/src/board-graph.ts`):**
+  - Enabled clean top cards stacked over an underlying card to lock reliably in both Python and TypeScript `BoardGraph` while guarding against neighbor-bleed contamination on overlapped regions.
+- **`2p_lr_upright` layout preset and 2-frame `face -> back` flip debounce (`cardvision/infer/table_state.py`, `cardvision/infer/board_graph.py`, `browser/src/board-graph.ts`, `cardvision/bridge/`):**
+  - Added the `2p_lr_upright` layout preset (`Seat A = 0°` left, `Seat B = 0°` right) across `TableLayout`, `tabletopcv events`, `tabletopcv bridge` (`/desk` toolbar preset and vertical seat divider), and docs for left/right broadcasts where both players' cards sit camera-upright.
+  - Added `face_flip_confirm_frames = 2` (Python) and `faceFlipConfirmFrames = 2` (TypeScript) to debounce 1-frame dark-foil/glare `face -> back` flickers on locked face tracks while keeping `back -> face` reveals and unlocked flips immediate.
+- **Chrome Mode A Universal Extension `0.2.0` (`extension/`):**
+  - Redesigned the popup, Pack Manager, and in-player side drawer around 1-click all-art 6-game Reference Packs, a sticky global active pack (clearing legacy `0.1.0` per-channel `channelPrefs` overrides on upgrade while preserving installed packs), opt-in card art hovers with consent-card origin locking, full-bleed card art sizing (`320x448` / `448` landscape), a `70%–150%` hover size slider, synchronous popup/drawer state sync, multi-window `Manage / Add Packs` tab focus, an `Extension context invalidated` refresh banner, template art `namesOnly` fallback, and a raised `100k` bank cap, bundled with `Quad-S v3.3`.
+
+### Changed
+
+- **Repository transfer to `TabletopCV/tabletopcv` and docs/CI refresh (`.github/workflows/`, `pyproject.toml`, `CITATION.cff`, `docs/`, `playbooks/`, `tests/`):**
+  - Moved hosted website files out of the toolkit repository to `TabletopCV/site` (`https://tabletop.cv`) and updated package metadata, workflow guards, release URLs, `docs/start-here.md`, and `docs/serve.md` to `TabletopCV/tabletopcv`.
+  - Updated workflow action tests to validate 40-hex commit SHA pinning, rebalanced CI test shards (`tests/shard_seconds.json`), and refreshed pinned Python, npm, and GitHub Actions dependencies.
+
+### Fixed
+
+- **Quad detector training defaults and Stride-32 corner shear (`cardvision/train_detector/`):**
+  - Fixed Stride-32 large-box quad corner shear, added per-level loss balancing and head learning-rate scaling, and restored safe quad training defaults with 4-way corner orientation alignment.
+- **Chrome Mode A extension runtime resilience (`extension/src/`):**
+  - Hardened WebGPU GPU-loss `?exclude=webgpu` fallback, hung `session.run()` watchdogs, terminal remount suppression, fetch idle timeouts with abortable Cancel, cross-tab `navigator.locks` atomic IndexedDB pack commits, key-only `IDBKeyRange` listing, Twitch VOD/clip reset, and scoped YouTube/Twitch watch-page matching.
+
 ## [0.24.0] - 2026-12-29
 
 Upgrades the default universal recognizer weights to `v0.24.0` (`v4b_soup50`, `universal-v0.24`,
@@ -2726,7 +2772,8 @@ Initial public release.
 - The browser runtime, the labeling tool and a hosted demo.
 - Apache-2.0 code and weights, CC BY 4.0 labels.
 
-[Unreleased]: https://github.com/TabletopCV/tabletopcv/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/TabletopCV/tabletopcv/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/TabletopCV/tabletopcv/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/ryangswe/tabletopcv/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/ryangswe/tabletopcv/compare/v0.21.0...v0.22.0

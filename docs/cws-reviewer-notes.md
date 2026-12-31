@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Chrome Web Store Reviewer Notes: TabletopCV `v0.1.0` (Mode A)
+# Chrome Web Store Reviewer Notes: TabletopCV `v0.2.0` (Mode A)
 
-> Copy-pasteable reviewer walkthrough and pre-submission checklist for the **Unlisted** Mode A
-> `v0.1.0` Chrome Web Store submission.
+> Copy-pasteable reviewer walkthrough and pre-submission checklist for the Mode A
+> `v0.2.0` Chrome Web Store submission.
 
 ## 1. Reviewer Walkthrough (Works 100% Offline & Without GPU)
 
@@ -63,7 +63,7 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
 
 | Manifest Field | Value | Justification |
 |---|---|---|
-| `permissions` | `["storage"]` | Stores the user's per-channel YouTube/Twitch pack preferences locally (no sync, no `unlimitedStorage`, no `offscreen`, no `tabs`). |
+| `permissions` | `["storage"]` | Stores the user's sticky active pack, hover card size, and Twitch auto-match preferences locally (no sync, no `unlimitedStorage`, no `offscreen`, no `tabs`). |
 | `host_permissions` | `["https://www.youtube.com/*", "https://www.twitch.tv/*"]` | Allows the content script to read frames from the active `<video>` element locally and display the isolated hover card-name overlay on YouTube and Twitch watch pages. |
 | `externally_connectable` | `["https://tabletop.cv/*"]` | Enables the 1-click **"Add to TabletopCV"** button on the official pack directory (`https://tabletop.cv/packs/`), which opens `manager.html` with the pack's Consent Card and never installs silently. |
 | `content_security_policy` | `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'` | Required solely to compile the bundled `onnxruntime-web` WebAssembly runtime (`ort-wasm-simd-threaded.jsep.wasm`). No `'unsafe-eval'`, no remote code. |
