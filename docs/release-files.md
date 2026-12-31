@@ -18,12 +18,12 @@ The default released weights are the universal zero-shot models of
 
 | Benchmark / check | `v0.25.0` (Quad-S `v3.3`) | `v0.24.0` (Quad-S `v3`) |
 | --- | --- | --- |
-| `H=260` S32 tilt MAE | 3.09° | 37.73° |
-| `H=340` tilt MAE | 4.31° | 26.43° |
-| Real `>=195px` corner dev / min IoU | 2.74° / 0.863 | 7.55° / 0.822 |
-| One Piece held-out 7-session E2E | 89.38% | 87.50% |
-| Riftbound `hand_dev` F1 | +3.3–4.0% vs baseline | baseline |
-| `e47` ship-bar / back FP | 1.37% (tied), 0/197 back FP (tied) | 1.37% (tied), 0/197 back FP (tied) |
+| Large-card tilt MAE (260 px cards) | 3.09° | 37.73° |
+| Large-card tilt MAE (340 px cards) | 4.31° | 26.43° |
+| Real large tabletop cards (>=195 px, n=22) corner dev / min IoU | 2.74° / 0.863 | 7.55° / 0.822 |
+| One Piece held-out 7-session end-to-end | 89.38% | 87.50% |
+| Held-out physical hand detection F1 | +3.3–4.0% vs baseline | baseline |
+| Ship-bar evaluation set (n=1,635) / back FP | 1.37% (tied), 0/197 back FP (tied) | 1.37% (tied), 0/197 back FP (tied) |
 
 `universal_dinov2_s_spatial.onnx` and `yolox_nano_quad_v3_640x384-fp16w.onnx` are identical
 between `v0.24.0` and `v0.25.0`, so all existing `universal-v0.24` game packs and banks stay

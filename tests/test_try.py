@@ -937,3 +937,37 @@ def test_universal_v0_20_weights_build_quad_release_bank_bin_and_spatial_v2(demo
     assert nano_doc["detector"]["path"] == release_assets.UNIVERSAL_DETECTOR_NANO_NAME
     assert nano_doc["detector"]["weights"] == "fp16w"
     assert nano_doc["detector"]["input"] == {"width": 640, "height": 384}
+
+
+def test_resolve_weights_folder_keeps_prior_quad_s_before_nano_and_prefers_v33(tmp_path: Path) -> None:
+    """An existing v0.24.0/v0.20.0 weights folder keeps Quad-S v3 for detector_tier='quad-s' instead
+    of downgrading to Quad-Nano, while preferring v3.3 when both are present and respecting quad-nano."""
+    from cardvision import release_assets
+    from cardvision.try_game.run import resolve_weights_folder
+
+    v024_dir = tmp_path / "v024-weights"
+    v024_dir.mkdir()
+    (v024_dir / release_assets.UNIVERSAL_RECOGNIZER_NAME).write_bytes(b"rec")
+    (v024_dir / "yolox_s_quad_v3_960x544-int8w.onnx").write_bytes(b"det-s-v3")
+    (v024_dir / release_assets.UNIVERSAL_DETECTOR_NANO_NAME).write_bytes(b"det-nano")
+
+    resolved_s = resolve_weights_folder(v024_dir, detector_tier="quad-s")
+    assert resolved_s is not None and resolved_s.is_universal
+    assert resolved_s.detector.name == "yolox_s_quad_v3_960x544-int8w.onnx"
+    assert resolved_s.detector_weights_format == "int8w"
+
+    resolved_nano = resolve_weights_folder(v024_dir, detector_tier="quad-nano")
+    assert resolved_nano is not None and resolved_nano.is_universal
+    assert resolved_nano.detector.name == release_assets.UNIVERSAL_DETECTOR_NANO_NAME
+    assert resolved_nano.detector_weights_format == "fp16w"
+
+    both_dir = tmp_path / "both-weights"
+    both_dir.mkdir()
+    (both_dir / release_assets.UNIVERSAL_RECOGNIZER_NAME).write_bytes(b"rec")
+    (both_dir / "yolox_s_quad_v3_960x544-int8w.onnx").write_bytes(b"det-s-v3")
+    (both_dir / release_assets.UNIVERSAL_DETECTOR_NAME).write_bytes(b"det-s-v33")
+    (both_dir / release_assets.UNIVERSAL_DETECTOR_NANO_NAME).write_bytes(b"det-nano")
+
+    resolved_both = resolve_weights_folder(both_dir, detector_tier="quad-s")
+    assert resolved_both is not None and resolved_both.is_universal
+    assert resolved_both.detector.name == release_assets.UNIVERSAL_DETECTOR_NAME

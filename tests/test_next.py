@@ -1074,3 +1074,58 @@ def test_universal_v0_20_weights_folder_is_done_and_corrupted_file_gets_overwrit
     assert weights_check(bad)["state"] == "missing"
     assert release_assets.UNIVERSAL_DETECTOR_NAME in weights_check(bad)["detail"]
     assert bad["next"]["commands"] == [f"cardvision fetch-weights {folder} --overwrite"]
+
+
+def test_prior_universal_v024_and_v020_folders_are_recognized_as_released_and_suggest_overwrite(
+    tmp_path, capsys, monkeypatch
+):
+    """An intact v0.24.0 or v0.20.0 weights folder is recognized as a released bundle (via its
+    pinned SHA256SUMS) so ``cardvision next`` suggests ``fetch-weights --overwrite`` to upgrade."""
+    import hashlib
+
+    from cardvision import release_assets
+
+    cur_files = {
+        release_assets.UNIVERSAL_RECOGNIZER_NAME: b"v025-rec",
+        release_assets.UNIVERSAL_DETECTOR_NAME: b"v025-det-s",
+        release_assets.UNIVERSAL_DETECTOR_NANO_NAME: b"v025-det-n",
+    }
+    cur_sums = b"v025-sums"
+    monkeypatch.setattr(
+        release_assets,
+        "ASSETS",
+        tuple(
+            release_assets.Asset(name, len(data), hashlib.sha256(data).hexdigest())
+            for name, data in cur_files.items()
+        )
+        + (release_assets.Asset(release_assets.SUMS_NAME, len(cur_sums), hashlib.sha256(cur_sums).hexdigest()),),
+    )
+
+    for label, attr in (("v024", "V024_ASSETS"), ("v020", "V020_ASSETS")):
+        sums_bytes = f"{label}-sums".encode()
+        sums_asset = release_assets.Asset(
+            release_assets.SUMS_NAME, len(sums_bytes), hashlib.sha256(sums_bytes).hexdigest()
+        )
+        prior_files = {
+            release_assets.UNIVERSAL_RECOGNIZER_NAME: f"{label}-rec".encode(),
+            release_assets.PRIOR_UNIVERSAL_DETECTOR_NAME: f"{label}-det-s".encode(),
+            release_assets.UNIVERSAL_DETECTOR_NANO_NAME: f"{label}-det-n".encode(),
+        }
+        prior_pins = tuple(
+            release_assets.Asset(name, len(data), hashlib.sha256(data).hexdigest())
+            for name, data in prior_files.items()
+        ) + (sums_asset,)
+        monkeypatch.setattr(release_assets, attr, prior_pins)
+
+        folder = tmp_path / f"{label}-weights"
+        folder.mkdir()
+        for name, data in prior_files.items():
+            (folder / name).write_bytes(data)
+        (folder / release_assets.SUMS_NAME).write_bytes(sums_bytes)
+
+        assert next_step.release_kind(folder) == "released"
+        game = game_folder(tmp_path / f"{label}-game")
+        found = ask_json(capsys, game, "--weights", folder)
+        assert weights_check(found)["state"] == "missing"
+        assert release_assets.UNIVERSAL_DETECTOR_NAME in weights_check(found)["detail"]
+        assert found["next"]["commands"] == [f"cardvision fetch-weights {folder} --overwrite"]

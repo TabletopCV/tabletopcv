@@ -340,7 +340,12 @@ def release_kind(folder: Path) -> str:
         return "own" if isinstance(document, dict) and "schemaVersion" in document else "unknown"
     sums_path = folder / release_assets.SUMS_NAME
     if _safe(Path.is_file, sums_path):
-        sums_pins = [asset for asset in release_assets.ASSETS if asset.name == release_assets.SUMS_NAME]
+        # Recognize SHA256SUMS from prior universal bundles too so upgrades suggest --overwrite.
+        sums_pins = [
+            asset
+            for asset in (*release_assets.ASSETS, *release_assets.V024_ASSETS, *release_assets.V020_ASSETS)
+            if asset.name == release_assets.SUMS_NAME
+        ]
         try:
             size = sums_path.stat().st_size
             for pin in sums_pins:

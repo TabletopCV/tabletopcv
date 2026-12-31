@@ -31,6 +31,8 @@ _GAME_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 DETECTOR_CANDIDATES: tuple[str, ...] = (
     release_assets.UNIVERSAL_DETECTOR_NAME,
+    # Keep existing v0.24.0/v0.20.0 weights folders on Quad-S instead of falling back to Quad-Nano.
+    release_assets.PRIOR_UNIVERSAL_DETECTOR_NAME,
     release_assets.UNIVERSAL_DETECTOR_NANO_NAME,
     "detector.onnx",
 )

@@ -21,6 +21,7 @@ BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.25.0/"
 
 UNIVERSAL_RECOGNIZER_NAME = "universal_dinov2_s_spatial.onnx"
 UNIVERSAL_DETECTOR_NAME = "yolox_s_quad_v33_960x544-int8w.onnx"
+PRIOR_UNIVERSAL_DETECTOR_NAME = "yolox_s_quad_v3_960x544-int8w.onnx"
 UNIVERSAL_DETECTOR_NANO_NAME = "yolox_nano_quad_v3_640x384-fp16w.onnx"
 UNIVERSAL_ACCEPT: dict[str, object] = {"tau": 0.56, "delta": 0.05, "rotationRetry": True}
 
@@ -46,7 +47,7 @@ V024_MODEL_RELEASE_ID = "universal-v0.24.0"
 V024_BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.24.0/"
 V024_ASSETS: tuple[Asset, ...] = (
     Asset(UNIVERSAL_RECOGNIZER_NAME, 22331558, "705cf597f61d9723bd7d7271cd9834b684119fbf9d1bd318743b1eb6fe4391f8"),
-    Asset("yolox_s_quad_v3_960x544-int8w.onnx", 9117668, "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03"),
+    Asset(PRIOR_UNIVERSAL_DETECTOR_NAME, 9117668, "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03"),
     Asset(UNIVERSAL_DETECTOR_NANO_NAME, 1927509, "6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae"),
     Asset(SUMS_NAME, 303, "00e2b9fdf9a25d4f154b225fd5532303b094076d85e14a3da137e72ed660a4a1"),
 )
@@ -57,7 +58,7 @@ V020_MODEL_RELEASE_ID = "universal-v0.20.0"
 V020_BASE_URL = "https://github.com/TabletopCV/tabletopcv/releases/download/v0.20.0/"
 V020_ASSETS: tuple[Asset, ...] = (
     Asset(UNIVERSAL_RECOGNIZER_NAME, 22331558, "bd3415e78207d38d8144239aa5b9eb445e1c5d124a600b6f62618d4540ed2e06"),
-    Asset("yolox_s_quad_v3_960x544-int8w.onnx", 9117668, "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03"),
+    Asset(PRIOR_UNIVERSAL_DETECTOR_NAME, 9117668, "ff70a77cf4422baf2eff77f7d927f8315b116185003079d4ed58286451c32f03"),
     Asset(UNIVERSAL_DETECTOR_NANO_NAME, 1927509, "6964140bbabac250b97b87d1cd62c488749675505de6a0f70bc63bac09b797ae"),
     Asset(SUMS_NAME, 303, "f0f937afb7d295690b57ae21661a232715373b8a2e11c46fd956e90cbefc461f"),
 )

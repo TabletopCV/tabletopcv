@@ -195,7 +195,7 @@ from one frame to the next.
 Modules: `cardvision/detect/letterbox.py`, `decode.py`, `quad.py`, `detector.py` (browser:
 `browser/src/detector/quad.ts`, `decode.ts`).
 
-The shipped universal `v0.20`–`v0.22` stack ships two **4-corner quad YOLOX** detectors:
+The shipped universal `v0.25.0` stack ships two **4-corner quad YOLOX** detectors (`yolox_s_quad_v3` shipped in `v0.20`–`v0.24`):
 
 - **`yolox_s_quad_v33_960x544-int8w.onnx`** (9.1 MB, `960×544` canvas) — primary detector for
   Python and WebGPU browsers.

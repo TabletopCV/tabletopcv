@@ -704,3 +704,31 @@ def test_serve_minor_hardenings_cors_image_format_bounds_and_ambiguous_bank(caps
     assert _select_bank_for_session(single_custom, 256, preferred_profile=_preferred_profile_for_recognizer(v024_sha))["modelProfile"] == "custom-rec-v1"
 
 
+def test_resolve_weights_dir_keeps_prior_quad_s_before_nano_and_prefers_v33(tmp_path: Path) -> None:
+    """An existing v0.24.0/v0.20.0 weights folder keeps Quad-S v3 instead of downgrading to Quad-Nano,
+    while a folder containing both v3 and v3.3 prefers v3.3."""
+    from cardvision import release_assets
+    from cardvision.serve.loader import resolve_weights_dir
+
+    v024_dir = tmp_path / "v024-weights"
+    v024_dir.mkdir()
+    (v024_dir / release_assets.UNIVERSAL_RECOGNIZER_NAME).write_bytes(b"rec")
+    (v024_dir / "yolox_s_quad_v3_960x544-int8w.onnx").write_bytes(b"det-s-v3")
+    (v024_dir / release_assets.UNIVERSAL_DETECTOR_NANO_NAME).write_bytes(b"det-nano")
+
+    det, rec = resolve_weights_dir(v024_dir)
+    assert det.name == "yolox_s_quad_v3_960x544-int8w.onnx"
+    assert rec.name == release_assets.UNIVERSAL_RECOGNIZER_NAME
+
+    both_dir = tmp_path / "both-weights"
+    both_dir.mkdir()
+    (both_dir / release_assets.UNIVERSAL_RECOGNIZER_NAME).write_bytes(b"rec")
+    (both_dir / "yolox_s_quad_v3_960x544-int8w.onnx").write_bytes(b"det-s-v3")
+    (both_dir / release_assets.UNIVERSAL_DETECTOR_NAME).write_bytes(b"det-s-v33")
+    (both_dir / release_assets.UNIVERSAL_DETECTOR_NANO_NAME).write_bytes(b"det-nano")
+
+    det_both, rec_both = resolve_weights_dir(both_dir)
+    assert det_both.name == release_assets.UNIVERSAL_DETECTOR_NAME
+    assert rec_both.name == release_assets.UNIVERSAL_RECOGNIZER_NAME
+
+
