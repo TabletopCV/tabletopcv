@@ -838,12 +838,12 @@ class TrackGate:
                     else self.config.min_embeds_before_unlocked_cooldown,
                     board_config.min_consensus_obs,
                 )
-                progress_cap = min_tries + (3 if is_occ else 6)
+                progress_cap = (min_tries + 3) if is_occ else max(min_tries + 6, 12)
                 made_belief_progress = (
                     ue is not None
                     and ue.had_progress_signal
                     and tr.settled_obs_count > ue.last_settled_obs_count
-                    and ue.count < progress_cap
+                    and ue.progress_streak < progress_cap
                 )
                 if (
                     ue is not None
@@ -997,8 +997,13 @@ class TrackGate:
                 is_occ = snap.state == "OCCLUDED_BY"
                 effective_has_spatial = self._last_has_spatial or bool(obs.used_spatial_escalation)
                 had_progress_signal = bool(
-                    (obs.raw_accepted and (not is_occ or effective_has_spatial))
-                    or (is_occ and effective_has_spatial and obs.used_spatial_escalation and obs.top1_sim >= self._last_tau_consensus)
+                    obs.raw_accepted
+                    or (
+                        is_occ
+                        and effective_has_spatial
+                        and obs.used_spatial_escalation
+                        and obs.top1_sim >= self._last_tau_consensus
+                    )
                 )
                 last_settled_obs_count = self._pre_step_settled_obs.get(snap.track_id, 0)
                 cur_patch = _extract_patch_8x8(rgb, snap.box) if rgb is not None else None
