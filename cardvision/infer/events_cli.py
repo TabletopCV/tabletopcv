@@ -39,7 +39,7 @@ from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
 from cardvision.serve.loader import ServeLoadError, load_registry
 
 SUMMARY = "Extract deterministic TableEventV2 JSONL events from a video file."
-LAYOUT_CHOICES: tuple[str, ...] = ("2p_lr", "2p_tb", "solo", "unset")
+LAYOUT_CHOICES: tuple[str, ...] = ("2p_lr", "2p_lr_upright", "2p_tb", "solo", "unset")
 MAX_CPU_THREADS = 64
 
 

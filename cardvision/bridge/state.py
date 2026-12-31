@@ -133,7 +133,7 @@ def _fold_angle_deg(quad: Any, look: int) -> float:
 def _build_bridge_layout(layout: str, table_roi: NormalizedRect | None) -> TableLayout:
     validated_layout = validate_table_layout(layout)
     if validated_layout == "4p_quadrants":
-        raise ValueError("BridgeState layout must be one of ['2p_lr', '2p_tb', 'solo', 'unset']")
+        raise ValueError("BridgeState layout must be one of ['2p_lr', '2p_lr_upright', '2p_tb', 'solo', 'unset']")
     roi = validate_normalized_rect(table_roi, field_name="tableRoi") if table_roi is not None else None
     return TableLayout.preset(validated_layout, table_roi=roi)
 
@@ -1412,7 +1412,7 @@ class BridgeState:
         if layout is not None:
             parsed_layout_name = validate_table_layout(layout)
             if parsed_layout_name == "4p_quadrants":
-                raise ValueError("BridgeState layout must be one of ['2p_lr', '2p_tb', 'solo', 'unset']")
+                raise ValueError("BridgeState layout must be one of ['2p_lr', '2p_lr_upright', '2p_tb', 'solo', 'unset']")
         parsed_table_roi: NormalizedRect | None | object = _UNSET
         if table_roi is not _UNSET:
             parsed_table_roi = (

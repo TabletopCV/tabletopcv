@@ -1525,6 +1525,7 @@ def test_desk_layout_roi_controls_and_strict_csp_markup() -> None:
 
     for token in (
         'data-layout="2p_lr"',
+        'data-layout="2p_lr_upright"',
         'data-layout="2p_tb"',
         'data-layout="solo"',
         'data-layout="unset"',
@@ -1534,7 +1535,7 @@ def test_desk_layout_roi_controls_and_strict_csp_markup() -> None:
         'id="apply-suggestion-btn"',
     ):
         assert token in desk_html, token
-    for js_token in ("Hide instance", "SUSPECT HUD", "tableRoi", "layoutSuggestion"):
+    for js_token in ("Hide instance", "SUSPECT HUD", "tableRoi", "layoutSuggestion", 'activeLayout === "2p_lr" || activeLayout === "2p_lr_upright"'):
         assert js_token in DESK_JS, js_token
     assert "z-index: 5;" in DESK_CSS
     assert "ev.button !== 0" in DESK_JS
@@ -1573,3 +1574,28 @@ def test_update_config_layout_and_exclude_rects_sync_v1_and_v2() -> None:
             emitted.append(ev)
     assert any(ev.kind == "card.left" and ev.payload["cardId"] == "C-002" for ev in emitted)
     state.unsubscribe(sub_q)
+
+
+def test_bridge_2p_lr_upright_layout_flips_pose_axis() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0, layout="2p_lr"))
+    rgb = _sharp_frame()
+    pipe.next_cards = (
+        _make_card(0, "C-001", "Amber Kite", box=(80.0, 100.0, 140.0, 100.0), look=0),
+        _make_card(1, "C-002", "Cobalt Ridge", box=(480.0, 100.0, 100.0, 140.0), look=0),
+    )
+    state.process_frame(rgb, t_sec=0.0)
+    state.process_frame(rgb, t_sec=0.5)
+    by_id_lr = {c["cardId"]: c for c in state.v2_snapshot_event()["payload"]["cards"]}
+    assert by_id_lr["C-001"]["seat"] == "A" and by_id_lr["C-001"]["pose"] == "parallel"
+    assert by_id_lr["C-002"]["seat"] == "B" and by_id_lr["C-002"]["pose"] == "sideways"
+
+    # Switching to 2p_lr_upright immediately flips V1 tapped flags and re-settles V2 with vertical upright axis.
+    v1_lru = state.update_config(layout="2p_lr_upright")
+    v1_by_id = {c["cardId"]: c for c in v1_lru.payload["cards"]}
+    assert v1_by_id["C-001"]["tapped"] is True and v1_by_id["C-002"]["tapped"] is False
+    state.process_frame(rgb, t_sec=1.0)
+    state.process_frame(rgb, t_sec=1.5)
+    by_id_lru = {c["cardId"]: c for c in state.v2_snapshot_event()["payload"]["cards"]}
+    assert by_id_lru["C-001"]["seat"] == "A" and by_id_lru["C-001"]["pose"] == "sideways" and by_id_lru["C-001"]["tapped"] is True
+    assert by_id_lru["C-002"]["seat"] == "B" and by_id_lru["C-002"]["pose"] == "parallel" and by_id_lru["C-002"]["tapped"] is False

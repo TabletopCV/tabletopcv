@@ -327,21 +327,47 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
 
   it("handles face<->back flips, twin wrong-lock healing, boost caps, replacement grace, and MISSING provenance", () => {
     expect(() => new BoardGraph({ maxRemovedTracks: -1 })).toThrow(/maxRemovedTracks/);
+    expect(() => new BoardGraph({ faceFlipConfirmFrames: 0 })).toThrow(/faceFlipConfirmFrames/);
     const slot: readonly [number, number, number, number] = [100, 100, 100, 140];
 
-    // G3: face <-> back flip resets face identity and never leaks backward across cls=1
+    // Single-frame cls=back flicker on a locked face track holds lock as OCCLUDED_BY and recovers cleanly.
+    const gFlicker = new BoardGraph({ includeBacks: false });
+    const fl0 = gFlicker.step(0.0, [makeObs(0, slot, { cardId: "CARD-A", name: "Alpha", sim: 0.82, margin: 0.2, axis: 0, cls: 0 })]);
+    expect(fl0.tracks[0]!.lockedCardId).toBe("CARD-A");
+    const fl1 = gFlicker.step(0.2, [{ detIndex: 0, box: slot, detScore: 0.95, cls: 1 }]);
+    expect(fl1.tracks[0]!.trackId).toBe("T1");
+    expect(fl1.tracks[0]!.cls).toBe(0);
+    expect(fl1.tracks[0]!.lockedCardId).toBe("CARD-A");
+    expect(fl1.tracks[0]!.state).toBe("OCCLUDED_BY");
+    expect(fl1.tracks[0]!.occlusionReasons).toEqual(["BACK_FLICKER"]);
+    const fl2 = gFlicker.step(0.4, [makeObs(0, slot, { cardId: "CARD-A", name: "Alpha", sim: 0.82, margin: 0.2, axis: 0, cls: 0 })]);
+    expect(fl2.tracks[0]!.trackId).toBe("T1");
+    expect(fl2.tracks[0]!.lockedCardId).toBe("CARD-A");
+    // Another isolated single cls=back frame immediately after face return still holds lock (streak reset on cls===0).
+    const fl2b = gFlicker.step(0.6, [{ detIndex: 0, box: slot, detScore: 0.95, cls: 1 }]);
+    expect(fl2b.tracks[0]!.cls).toBe(0);
+    expect(fl2b.tracks[0]!.lockedCardId).toBe("CARD-A");
+    // Missing frame resets pendingFlipStreak so a later single cls=back frame still holds lock.
+    gFlicker.step(0.8, []);
+    const fl3 = gFlicker.step(1.0, [{ detIndex: 0, box: slot, detScore: 0.95, cls: 1 }]);
+    expect(fl3.tracks[0]!.lockedCardId).toBe("CARD-A");
+
+    // G3: confirmed face <-> back flip (2 consecutive cls=1 frames) resets face identity and never leaks backward across cls=1
     const gFlip = new BoardGraph({ includeBacks: true, recordHistory: true });
     const f0 = gFlip.step(0.0, [makeObs(0, slot, { cardId: "CARD-A", name: "Alpha", sim: 0.82, margin: 0.2, axis: 0, cls: 0 })]);
     expect(f0.tracks[0]!.cls).toBe(0);
     expect(f0.tracks[0]!.lockedCardId).toBe("CARD-A");
-    const f1 = gFlip.step(0.2, [{ detIndex: 0, box: slot, detScore: 0.95, cls: 1 }]);
+    const f1Hold = gFlip.step(0.2, [{ detIndex: 0, box: slot, detScore: 0.95, cls: 1 }]);
+    expect(f1Hold.tracks[0]!.cls).toBe(0);
+    expect(f1Hold.tracks[0]!.lockedCardId).toBe("CARD-A");
+    const f1 = gFlip.step(0.4, [{ detIndex: 0, box: slot, detScore: 0.95, cls: 1 }]);
     expect(f1.tracks[0]!.trackId).toBe("T1");
     expect(f1.tracks[0]!.cls).toBe(1);
     expect(f1.tracks[0]!.lockedCardId).toBeNull();
-    const f2 = gFlip.step(0.4, [makeObs(0, slot, { cardId: "CARD-B", name: "Beta", sim: 0.85, margin: 0.22, axis: 2, cls: 0 })]);
+    const f2 = gFlip.step(0.6, [makeObs(0, slot, { cardId: "CARD-B", name: "Beta", sim: 0.85, margin: 0.22, axis: 2, cls: 0 })]);
     expect(f2.tracks[0]!.trackId).toBe("T1");
     expect(f2.tracks[0]!.lockedCardId).toBe("CARD-B");
-    expect(gFlip.consolidateBidirectional().get(1)![0]!.lockedCardId).toBeNull();
+    expect(gFlip.consolidateBidirectional().get(2)![0]!.lockedCardId).toBeNull();
 
     // Regression: default includeBacks=false must ALSO block backward fill across face->back->face flip
     const gFlipDef = new BoardGraph({ includeBacks: false, recordHistory: true });

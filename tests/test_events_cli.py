@@ -217,7 +217,7 @@ def test_events_cli_deterministic_jsonl_roi_decklist_summary_and_stdout(monkeypa
     # Frame 0: left seat C-001 (+90 deg upright for 2p_lr), right seat C-002 (-90 deg upright),
     #          plus HUD card C-003 at x_center=0.92 (outside ROI 0.14..0.86) and one hand box.
     # Frame 1: same cards to settle pose.
-    # Frame 2: C-002 flips face-down (with --include-backs, closes its instance cleanly).
+    # Frame 2..3: C-002 flips face-down for 2 consecutive frames (confirming face_hidden cleanly).
     scripted_frames = [
         (
             _make_card(0, "C-001", "Amber Kite", box=(110.0, 110.0, 120.0, 80.0), look=0),
@@ -229,6 +229,10 @@ def test_events_cli_deterministic_jsonl_roi_decklist_summary_and_stdout(monkeypa
             _make_card(0, "C-001", "Amber Kite", box=(110.0, 110.0, 120.0, 80.0), look=0),
             _make_card(1, "C-002", "Cobalt Ridge", box=(360.0, 110.0, 120.0, 80.0), look=2),
             _make_card(2, "C-003", "HUD Preview", box=(555.0, 120.0, 70.0, 100.0), look=0),
+        ),
+        (
+            _make_card(0, "C-001", "Amber Kite", box=(110.0, 110.0, 120.0, 80.0), look=0),
+            _make_back(1, (360.0, 110.0, 120.0, 80.0)),
         ),
         (
             _make_card(0, "C-001", "Amber Kite", box=(110.0, 110.0, 120.0, 80.0), look=0),
@@ -293,7 +297,13 @@ def test_events_cli_deterministic_jsonl_roi_decklist_summary_and_stdout(monkeypa
     assert set(entered_ids) == {"C-001", "C-002"}
     assert "C-003" not in entered_ids
     left_events = [ev for ev in events if ev["kind"] == "card.left"]
-    assert any(ev["payload"]["cardId"] == "C-002" and ev["payload"]["reason"] == "face_hidden" for ev in left_events)
+    assert any(
+        ev["payload"]["cardId"] == "C-002"
+        and ev["payload"]["reason"] == "face_hidden"
+        and ev["frame"] == 3
+        for ev in left_events
+    )
+    assert not any(ev["payload"]["cardId"] == "C-002" and ev["frame"] == 2 for ev in left_events)
 
     # Verify decklist prior and exclude_rects were passed to pipeline.analyze.
     call0 = pipes[0].calls[0]
@@ -305,7 +315,7 @@ def test_events_cli_deterministic_jsonl_roi_decklist_summary_and_stdout(monkeypa
     summary = json.loads(sum1.read_text(encoding="utf-8"))
     assert summary == stderr_summary
     assert summary["video"] == "sample.mp4"
-    assert summary["frames"] == 3
+    assert summary["frames"] == 4
     assert summary["events"] == len(events)
     assert summary["uniqueCards"] == 2
     assert summary["layout"] == "2p_lr"

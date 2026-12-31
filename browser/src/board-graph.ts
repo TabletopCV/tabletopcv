@@ -117,6 +117,8 @@ export interface BoardGraphConfig {
   maxTotalPriorBoost?: number;
   minRawSimForLock?: number;
   includeBacks?: boolean;
+  /** Consecutive cls=back frames required before wiping a locked face track. Default 2. */
+  faceFlipConfirmFrames?: number;
   clearMatchSeenOnDiscontinuity?: boolean;
   discontinuityForwardSec?: number;
   /** Strictly opt-in VOD history buffering; false (default) keeps bounded O(active) memory. */
@@ -162,6 +164,7 @@ export const DEFAULT_BOARD_GRAPH_CONFIG: Readonly<Required<Omit<BoardGraphConfig
   maxTotalPriorBoost: 0.06,
   minRawSimForLock: 0.54,
   includeBacks: false,
+  faceFlipConfirmFrames: 2,
   clearMatchSeenOnDiscontinuity: true,
   discontinuityForwardSec: DISCONTINUITY_FORWARD_SEC,
   recordHistory: false,
@@ -628,6 +631,7 @@ interface InternalTrack {
   challengerStreak: number;
   challengerSinceT: number | null;
   flipEpoch: number;
+  pendingFlipStreak: number;
   unstackedAbove: Set<string>;
   history: TrackSnapshot[];
   historyEpochs: number[];
@@ -748,6 +752,9 @@ export class BoardGraph {
     }
     if (merged.poolQualityPower < 0) {
       throw new RangeError(`poolQualityPower must be >= 0, got ${merged.poolQualityPower}`);
+    }
+    if (!Number.isInteger(merged.faceFlipConfirmFrames) || merged.faceFlipConfirmFrames < 1) {
+      throw new RangeError(`faceFlipConfirmFrames must be an integer >= 1, got ${merged.faceFlipConfirmFrames}`);
     }
     this.config = Object.freeze(merged);
     this.decklistIdentities = this.config.decklistIdentities
@@ -1531,6 +1538,7 @@ export class BoardGraph {
         challengerStreak: 0,
         challengerSinceT: null,
         flipEpoch: 0,
+        pendingFlipStreak: 0,
         unstackedAbove: new Set(),
         history: [],
         historyEpochs: [],
@@ -1614,11 +1622,27 @@ export class BoardGraph {
       tr.emptySinceT = null;
       tr.lastSeenFrame = fIdx;
       tr.lastSeenT = tSec;
-      tr.occludedSinceT = null;
-      tr.quad = obs.quad ?? null;
 
-      // Handle in-place face <-> back flip cleanly: reset face identity & belief.
+      // Debounce single-frame cls=back detector flickers on locked face tracks so dark foils
+      // or transient glare do not wipe locked identities.
       if (tr.cls !== ro.cls) {
+        if (
+          tr.cls === 0 &&
+          ro.cls === 1 &&
+          tr.lockedCardId !== null &&
+          tr.pendingFlipStreak + 1 < this.config.faceFlipConfirmFrames
+        ) {
+          tr.pendingFlipStreak += 1;
+          tr.state = "OCCLUDED_BY";
+          tr.settledStreak = 0;
+          tr.occludedBy = ["BACK_FLICKER"];
+          tr.occludedByTrackIds = [];
+          tr.occlusionReasons = ["BACK_FLICKER"];
+          continue;
+        }
+        tr.pendingFlipStreak = 0;
+        tr.occludedSinceT = null;
+        tr.quad = obs.quad ?? null;
         tr.cls = ro.cls;
         tr.flipEpoch += 1;
         tr.lockedIdentity = null;
@@ -1637,9 +1661,15 @@ export class BoardGraph {
         tr.challengerSinceT = null;
         tr.state = "TENTATIVE";
         tr.settledStreak = 0;
+        tr.settledBox = [obs.box[0], obs.box[1], obs.box[2], obs.box[3]];
+        tr.settledQuad = obs.quad ?? null;
         tr.occludedBy = [];
         tr.occludedByTrackIds = [];
         tr.occlusionReasons = [];
+      } else {
+        tr.pendingFlipStreak = 0;
+        tr.occludedSinceT = null;
+        tr.quad = obs.quad ?? null;
       }
 
       const [tcx, tcy] = boxCenter(tr.box);
@@ -1733,6 +1763,7 @@ export class BoardGraph {
     for (const tid of activeIds) {
       if (tidToRo.has(tid)) continue;
       const tr = this.tracks.get(tid)!;
+      tr.pendingFlipStreak = 0;
       tr.ageFrames += 1;
       tr.missFrames += 1;
       if (tr.state === "TENTATIVE" && tr.missFrames >= 2) {
