@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from cardvision.pack.build import PACK_MANIFEST_NAME
 from cardvision.pack.schema import (
@@ -110,6 +110,7 @@ def _is_strictly_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) ->
         and not ip.is_multicast
         and not ip.is_reserved
         and not ip.is_unspecified
+        and not getattr(ip, "is_site_local", False)
     )
 
 
@@ -137,13 +138,34 @@ def _is_global_public_ip(raw_ip: str) -> bool:
 
 
 def _normalize_ascii_host(host: str, *, path: str) -> str:
-    stripped = host.strip().rstrip(".")
+    stripped = host.strip()
     if not stripped:
         raise _FetchFailure(PackIssue("UNSAFE_URL", path, "URL hostname is empty"))
     try:
-        return stripped.encode("idna").decode("ascii").lower()
+        ascii_host = stripped.encode("idna").decode("ascii").rstrip(".").lower()
     except UnicodeError as exc:
         raise _FetchFailure(PackIssue("UNSAFE_URL", path, f"malformed hostname {host!r}: {exc}")) from None
+    if not ascii_host:
+        raise _FetchFailure(PackIssue("UNSAFE_URL", path, "URL hostname is empty"))
+    return ascii_host
+
+
+def _normalize_https_request_url(url: str, *, path: str, forbid_onnx: bool) -> str:
+    """Normalize an HTTPS URL's host to ASCII A-label so HTTP Host, DNS, and TLS SNI stay identical."""
+    err = validate_pack_https_url(url, path=path, forbid_onnx=forbid_onnx)
+    if err is not None:
+        raise _FetchFailure(err)
+    parsed = urlsplit(url)
+    if not parsed.hostname:
+        raise _FetchFailure(PackIssue("UNSAFE_URL", path, "URL must include a hostname"))
+    ascii_host = _normalize_ascii_host(parsed.hostname, path=path)
+    port = parsed.port
+    netloc = ascii_host if port is None else f"{ascii_host}:{port}"
+    normalized = urlunsplit(("https", netloc, parsed.path, parsed.query, parsed.fragment))
+    norm_err = validate_pack_https_url(normalized, path=path, forbid_onnx=forbid_onnx)
+    if norm_err is not None:
+        raise _FetchFailure(norm_err)
+    return normalized
 
 
 def _resolve_pinned_global_addrs(
@@ -221,6 +243,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
                 last_err = exc
                 if sock is not None:
                     sock.close()
+            except BaseException:
+                if sock is not None:
+                    sock.close()
+                raise
         if raw_sock is None:
             if last_err is not None:
                 raise last_err
@@ -313,16 +339,13 @@ def fetch_https_verified(
     timeout: float = 30.0,
 ) -> FetchedResource:
     """Fetch an HTTPS URL, validating redirects, open CORS (``*`` or echoed probe Origin), and decoded caps."""
-    err = validate_pack_https_url(url, path=path, forbid_onnx=forbid_onnx)
-    if err is not None:
-        raise _FetchFailure(err)
+    current = _normalize_https_request_url(url, path=path, forbid_onnx=forbid_onnx)
 
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _PinnedHTTPSHandler(context=_ssl_context(), path=path),
         _NoRedirectHandler(),
     )
-    current = url
     for hop in range(MAX_HTTPS_REDIRECTS + 1):
         req_headers = {
             "User-Agent": "tabletopcv-pack-verify/1",
@@ -342,16 +365,18 @@ def fetch_https_verified(
                 if hop >= MAX_HTTPS_REDIRECTS:
                     raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"exceeded {MAX_HTTPS_REDIRECTS} redirects")) from None
                 next_url = urljoin(current, location)
-                hop_err = validate_pack_https_url(next_url, path=path, forbid_onnx=forbid_onnx)
-                if hop_err is not None:
+                try:
+                    current = _normalize_https_request_url(next_url, path=path, forbid_onnx=forbid_onnx)
+                except _FetchFailure as hop_fail:
                     raise _FetchFailure(
-                        PackIssue(hop_err.code, path, f"unsafe redirect target {next_url!r}: {hop_err.message}")
+                        PackIssue(hop_fail.issue.code, path, f"unsafe redirect target {next_url!r}: {hop_fail.issue.message}")
                     ) from None
-                current = next_url
                 continue
             code = exc.code
             exc.close()
             raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"HTTP {code}")) from None
+        except UnicodeEncodeError as exc:
+            raise _FetchFailure(PackIssue("UNSAFE_URL", path, f"non-ASCII URL component: {exc}")) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"network error: {exc}")) from None
 

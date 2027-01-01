@@ -362,6 +362,44 @@ describe("background: focusOrOpenExtensionPage preserves active manager download
     await expect(succeedingCall).resolves.toBeUndefined();
     expect(createdCount).toBe(1);
   });
+
+  it("serializes per basePath so an in-flight manager open does not stall toy-table opens", async () => {
+    let releaseManagerCreate!: () => void;
+    const managerGate = new Promise<void>((res) => {
+      releaseManagerCreate = res;
+    });
+    const order: string[] = [];
+
+    const managerCall = focusOrOpenExtensionPage("manager.html", "", {
+      getUrl: (p) => `chrome-extension://abc/${p}`,
+      queryTabs: async () => [],
+      updateTab: async () => undefined,
+      createTab: async () => {
+        order.push("manager:start");
+        await managerGate;
+        order.push("manager:end");
+        return { windowId: 1 };
+      },
+      sendTabMessage: async () => ({ ok: true }),
+    });
+
+    const toyCall = focusOrOpenExtensionPage("toy-table.html", "", {
+      getUrl: (p) => `chrome-extension://abc/${p}`,
+      queryTabs: async () => [],
+      updateTab: async () => undefined,
+      createTab: async () => {
+        order.push("toy:done");
+        return { windowId: 1 };
+      },
+      sendTabMessage: async () => ({ ok: true }),
+    });
+
+    await toyCall;
+    expect(order).toEqual(["manager:start", "toy:done"]);
+    releaseManagerCreate();
+    await managerCall;
+    expect(order).toEqual(["manager:start", "toy:done", "manager:end"]);
+  });
 });
 
 describe("background: H10 externally_connectable origin enforcement", () => {
