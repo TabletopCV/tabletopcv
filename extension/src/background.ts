@@ -36,6 +36,7 @@ export interface StorageLike {
 }
 
 const enqueueStorageMutation = createMutationQueue();
+const enqueuePageOpen = createMutationQueue();
 
 export interface OpenPageDeps {
   getUrl(path: string): string;
@@ -46,9 +47,7 @@ export interface OpenPageDeps {
   focusWindow?: (windowId: number) => Promise<unknown>;
 }
 
-/** Focus an existing extension page tab (delivering `?install=...` via in-page message so active
- *  downloads are never aborted by a forced reload), or create a new tab if none exists. */
-export async function focusOrOpenExtensionPage(
+async function focusOrOpenExtensionPageNow(
   basePath: string,
   query: string,
   deps: OpenPageDeps,
@@ -89,6 +88,17 @@ export async function focusOrOpenExtensionPage(
   if (created.windowId !== undefined && deps.focusWindow) {
     await deps.focusWindow(created.windowId).catch(() => undefined);
   }
+}
+
+/** Focus an existing extension page tab (delivering `?install=...` via in-page message so active
+ *  downloads are never aborted by a forced reload), or create a new tab if none exists.
+ *  Serialized across concurrent callers so rapid IPC messages never race to open duplicate tabs. */
+export function focusOrOpenExtensionPage(
+  basePath: string,
+  query: string,
+  deps: OpenPageDeps,
+): Promise<void> {
+  return enqueuePageOpen(() => focusOrOpenExtensionPageNow(basePath, query, deps));
 }
 
 /** Open an extension page tab, or focus an existing one (and its browser window) matching `basePath`. */

@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
+import socket
 import ssl
 import urllib.error
 import urllib.request
@@ -95,6 +98,157 @@ def _ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def _is_strictly_global_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _is_global_public_ip(raw_ip: str) -> bool:
+    """Return True only for globally routable public unicast IPv4/IPv6 addresses."""
+    if not raw_ip or "%" in raw_ip:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_strictly_global_ip(ip.ipv4_mapped)
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return _is_strictly_global_ip(embedded)
+        if ip.sixtofour is not None and not _is_strictly_global_ip(ip.sixtofour):
+            return False
+        if ip.teredo is not None:
+            server, client = ip.teredo
+            if not (_is_strictly_global_ip(server) and _is_strictly_global_ip(client)):
+                return False
+    return _is_strictly_global_ip(ip)
+
+
+def _normalize_ascii_host(host: str, *, path: str) -> str:
+    stripped = host.strip().rstrip(".")
+    if not stripped:
+        raise _FetchFailure(PackIssue("UNSAFE_URL", path, "URL hostname is empty"))
+    try:
+        return stripped.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise _FetchFailure(PackIssue("UNSAFE_URL", path, f"malformed hostname {host!r}: {exc}")) from None
+
+
+def _resolve_pinned_global_addrs(
+    host: str,
+    port: int,
+    *,
+    path: str,
+) -> tuple[str, list[tuple[int, int, int, tuple[Any, ...]]]]:
+    """Resolve ``host`` once and require every returned IP to be globally routable public unicast."""
+    ascii_host = _normalize_ascii_host(host, path=path)
+    try:
+        infos = socket.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"DNS resolution failed for {host!r}: {exc}")) from None
+    except OSError as exc:
+        raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"DNS resolution error for {host!r}: {exc}")) from None
+
+    if not infos:
+        raise _FetchFailure(PackIssue("FETCH_ERROR", path, f"DNS resolution returned no addresses for {host!r}"))
+
+    pinned: list[tuple[int, int, int, tuple[Any, ...]]] = []
+    seen: set[tuple[int, tuple[Any, ...]]] = set()
+    for family, socktype, proto, _canonname, sockaddr in infos:
+        if family not in (socket.AF_INET, socket.AF_INET6) or not isinstance(sockaddr, tuple) or len(sockaddr) < 2:
+            raise _FetchFailure(
+                PackIssue("UNSAFE_URL", path, f"unsupported resolved address family {family} for {host!r}")
+            )
+        if family == socket.AF_INET6 and len(sockaddr) >= 4 and sockaddr[3] != 0:
+            raise _FetchFailure(PackIssue("UNSAFE_URL", path, f"host {host!r} resolved to scoped IPv6 address"))
+        ip_str = str(sockaddr[0])
+        if not _is_global_public_ip(ip_str):
+            raise _FetchFailure(
+                PackIssue("UNSAFE_URL", path, f"host {host!r} resolved to non-public IP address {ip_str!r}")
+            )
+        dedupe_key = (family, sockaddr)
+        if dedupe_key not in seen:
+            seen.add(dedupe_key)
+            pinned.append((family, socktype, proto, sockaddr))
+    return ascii_host, pinned
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that pins each connection to a single validated global-IP DNS lookup."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        context: ssl.SSLContext | None = None,
+        verify_path: str = "manifest",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, context=context, **kwargs)
+        self._verify_path = verify_path
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            raise _FetchFailure(PackIssue("UNSAFE_URL", self._verify_path, "proxied HTTPS tunnels are forbidden"))
+        ascii_host, pinned_addrs = _resolve_pinned_global_addrs(self.host, self.port, path=self._verify_path)
+        last_err: OSError | None = None
+        raw_sock: socket.socket | None = None
+        for family, socktype, proto, sockaddr in pinned_addrs:
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sockaddr)
+                raw_sock = sock
+                break
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    sock.close()
+        if raw_sock is None:
+            if last_err is not None:
+                raise last_err
+            raise OSError(f"unable to connect to {ascii_host}:{self.port}")
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=ascii_host)
+        except BaseException:
+            raw_sock.close()
+            raise
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that opens every hop through ``_PinnedHTTPSConnection``."""
+
+    def __init__(self, *, context: ssl.SSLContext, path: str, debuglevel: int = 0) -> None:
+        super().__init__(debuglevel=debuglevel, context=context)
+        self._tls_context = context
+        self._verify_path = path
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(
+            _PinnedHTTPSConnection,
+            req,
+            context=self._tls_context,
+            verify_path=self._verify_path,
+        )
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         return None
@@ -164,7 +318,8 @@ def fetch_https_verified(
         raise _FetchFailure(err)
 
     opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=_ssl_context()),
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPSHandler(context=_ssl_context(), path=path),
         _NoRedirectHandler(),
     )
     current = url

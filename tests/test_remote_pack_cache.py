@@ -304,6 +304,18 @@ def test_remote_cache_blocks_ssrf_redirects_oversize_bad_hashes_traversal_and_sy
             )
     assert not cache_dir.exists()
 
+    # 2b. DNS-to-private-IP host (e.g. 127.0.0.1.nip.io) rejected before opening any socket or creating cache dir.
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+    )
+    with pytest.raises(PackError, match="UNSAFE_URL"):
+        fetch_and_cache_remote_pack("https://127.0.0.1.nip.io/arcane/tabletopcv-pack.json", cache_dir=cache_dir)
+    assert not cache_dir.exists()
+
     # 3. Live redirect loop enforces >5 redirect cap and rejects redirect downgrade via _NoRedirectHandler.
     class _FakeResp:
         def __init__(self, body: bytes) -> None:

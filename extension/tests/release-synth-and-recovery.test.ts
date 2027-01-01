@@ -277,6 +277,91 @@ describe("background: focusOrOpenExtensionPage preserves active manager download
     });
     expect(fallbackUpdated.at(-1)?.props.url).toBe("chrome-extension://abc/manager.html?install=https%3A%2F%2Fcdn.example.com%2Fp.json");
   });
+
+  it("serializes concurrent calls so rapid install-pack IPC never opens duplicate manager tabs", async () => {
+    const tabs: Array<{ id: number; windowId: number; url: string; active: boolean }> = [];
+    const events: string[] = [];
+    const sent: Array<{ tabId: number; msg: Record<string, unknown> }> = [];
+    let nextTabId = 40;
+    let createCalls = 0;
+
+    const deps = {
+      getUrl: (p: string) => `chrome-extension://abc/${p}`,
+      queryTabs: async () => {
+        events.push(`query:${tabs.length}`);
+        await new Promise((r) => setTimeout(r, 5));
+        return tabs.map((t) => ({ id: t.id, windowId: t.windowId }));
+      },
+      updateTab: async (tabId: number, props: { url?: string; active?: boolean }) => {
+        events.push(`update:${tabId}`);
+        const found = tabs.find((t) => t.id === tabId);
+        if (found) {
+          if (props.url !== undefined) found.url = props.url;
+          if (props.active !== undefined) found.active = props.active;
+        }
+      },
+      createTab: async (props: { url: string; active: boolean }) => {
+        createCalls += 1;
+        events.push(`create:start:${createCalls}`);
+        await new Promise((r) => setTimeout(r, 15));
+        const tab = { id: ++nextTabId, windowId: 3, url: props.url, active: props.active };
+        tabs.push(tab);
+        events.push(`create:end:${tab.id}`);
+        return { windowId: tab.windowId };
+      },
+      sendTabMessage: async (tabId: number, msg: Record<string, unknown>) => {
+        events.push(`msg:${tabId}:${String(msg.url ?? "")}`);
+        sent.push({ tabId, msg });
+        return { ok: true };
+      },
+      focusWindow: async (windowId: number) => {
+        events.push(`focus:${windowId}`);
+      },
+    };
+
+    await Promise.all([
+      focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fa.json", deps),
+      focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fb.json", deps),
+      focusOrOpenExtensionPage("manager.html", "", deps),
+    ]);
+
+    expect(createCalls).toBe(1);
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0]?.url).toBe("chrome-extension://abc/manager.html?install=https%3A%2F%2Fcdn.example.com%2Fa.json");
+    expect(sent).toEqual([
+      { tabId: 41, msg: { type: "open-install-url", url: "https://cdn.example.com/b.json" } },
+    ]);
+    // Verify call 2 queried only after call 1 finished creating the tab.
+    expect(events.indexOf("create:end:41")).toBeLessThan(events.indexOf("query:1"));
+  });
+
+  it("keeps the page-open queue healthy when an earlier call rejects", async () => {
+    let createdCount = 0;
+    const failingCall = focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Ffail.json", {
+      getUrl: (p) => `chrome-extension://abc/${p}`,
+      queryTabs: async () => [],
+      updateTab: async () => undefined,
+      createTab: async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        throw new Error("tab creation failed");
+      },
+      sendTabMessage: async () => ({ ok: true }),
+    });
+    const succeedingCall = focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fok.json", {
+      getUrl: (p) => `chrome-extension://abc/${p}`,
+      queryTabs: async () => [],
+      updateTab: async () => undefined,
+      createTab: async () => {
+        createdCount += 1;
+        return { windowId: 1 };
+      },
+      sendTabMessage: async () => ({ ok: true }),
+    });
+
+    await expect(failingCall).rejects.toThrow("tab creation failed");
+    await expect(succeedingCall).resolves.toBeUndefined();
+    expect(createdCount).toBe(1);
+  });
 });
 
 describe("background: H10 externally_connectable origin enforcement", () => {

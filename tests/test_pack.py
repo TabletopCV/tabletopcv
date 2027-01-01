@@ -40,6 +40,8 @@ from cardvision.pack.verify import (
     CORS_PROBE_ORIGIN,
     FetchedResource,
     _FetchFailure,
+    _is_global_public_ip,
+    _PinnedHTTPSConnection,
     _read_decoded_capped,
     fetch_https_verified,
     verify_local_pack,
@@ -554,6 +556,249 @@ def test_fetch_https_verified_sends_cors_probe_origin_and_checks_echo(monkeypatc
 
     # 8. CLI rejects --fetch-remote combined with --manifest-only.
     assert cli.main(["pack", "verify", str(staged_file), "--fetch-remote", "--manifest-only"]) == 2
+
+
+def test_is_global_public_ip_blocks_private_loopback_metadata_multicast_and_mapped_ips() -> None:
+    for public_ip in (
+        "1.1.1.1",
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+        "::ffff:93.184.216.34",
+        "64:ff9b::5db8:d822",
+    ):
+        assert _is_global_public_ip(public_ip) is True, public_ip
+
+    for blocked_ip in (
+        "",
+        "not-an-ip",
+        "0.0.0.0",
+        "127.0.0.1",
+        "127.255.255.254",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "192.0.2.1",
+        "198.18.0.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fe80::1",
+        "fe80::1%en0",
+        "fc00::1",
+        "fd12:3456::1",
+        "ff02::1",
+        "ff0e::1",
+        "2001:db8::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:100.64.0.1",
+        "::ffff:224.0.0.1",
+        "64:ff9b::7f00:1",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b::6440:1",
+        "64:ff9b:1::1",
+        "2002:7f00:1::1",
+        "2002:0101:0101::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    ):
+        assert _is_global_public_ip(blocked_ip) is False, blocked_ip
+
+
+def test_fetch_https_verified_pins_global_ips_blocks_rebinding_redirects_and_proxies(monkeypatch) -> None:
+    import socket
+    import ssl
+    from cardvision.pack import verify as pack_verify
+
+    # 1. Hostnames resolving to private/loopback/mixed/scoped IPs fail before any socket is created.
+    socket_calls: list[Any] = []
+
+    def _forbid_socket(*args: Any, **kwargs: Any) -> Any:
+        socket_calls.append((args, kwargs))
+        raise AssertionError("socket.socket must not be called for non-public DNS results")
+
+    monkeypatch.setattr(socket, "socket", _forbid_socket)
+
+    bad_resolutions: list[tuple[str, list[Any]]] = [
+        ("127.0.0.1.nip.io", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]),
+        ("meta.example.com", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]),
+        ("cgnat.example.com", [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))]),
+        (
+            "mixed.example.com",
+            [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+            ],
+        ),
+        (
+            "scoped.example.com",
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", 443, 0, 5))],
+        ),
+    ]
+    for hostname, infos in bad_resolutions:
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, _infos=infos, **_kw: _infos)
+        with pytest.raises(_FetchFailure) as exc_info:
+            fetch_https_verified(f"https://{hostname}/tabletopcv-pack.json", max_bytes=1024, path="manifest")
+        assert exc_info.value.issue.code == "UNSAFE_URL", hostname
+        rep = verify_remote_pack(f"https://{hostname}/tabletopcv-pack.json")
+        assert rep.ok is False and rep.issues[0].code == "UNSAFE_URL", hostname
+    assert socket_calls == []
+
+    # Proxied tunnel attempt on _PinnedHTTPSConnection is rejected directly.
+    tunneled = _PinnedHTTPSConnection("packs.example.com", 443, context=ssl.create_default_context(), verify_path="manifest")
+    tunneled.set_tunnel("127.0.0.1.nip.io", 443)
+    with pytest.raises(_FetchFailure) as exc_tunnel:
+        tunneled.connect()
+    assert exc_tunnel.value.issue.code == "UNSAFE_URL"
+
+    # 2. Single-lookup pinning defeats DNS rebinding, enforces SNI/hostname, ignores ambient HTTPS_PROXY,
+    #    falls back across validated public IPs, and blocks redirects to private-IP hosts.
+    class _FakeWrappedSocket:
+        def __init__(self, raw_response: bytes) -> None:
+            self._response = raw_response
+            self.sent = bytearray()
+            self.closed = False
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.extend(data)
+
+        def send(self, data: bytes) -> int:
+            self.sent.extend(data)
+            return len(data)
+
+        def makefile(self, mode: str = "rb", *_args: Any, **_kwargs: Any) -> io.BytesIO:
+            return io.BytesIO(self._response)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeRawSocket:
+        def __init__(self, family: int, fail_addrs: set[str], connect_log: list[tuple[int, Any]], closed_log: list[str]) -> None:
+            self.family = family
+            self.timeout: float | None = None
+            self.connected_to: Any = None
+            self._fail_addrs = fail_addrs
+            self._connect_log = connect_log
+            self._closed_log = closed_log
+
+        def settimeout(self, timeout: float | None) -> None:
+            self.timeout = timeout
+
+        def bind(self, _addr: Any) -> None:
+            return None
+
+        def connect(self, sockaddr: Any) -> None:
+            self._connect_log.append((self.family, sockaddr))
+            if str(sockaddr[0]) in self._fail_addrs:
+                raise OSError(f"unreachable: {sockaddr[0]}")
+            self.connected_to = sockaddr
+
+        def close(self) -> None:
+            self._closed_log.append(str(self.connected_to[0] if self.connected_to else self.family))
+
+    dns_calls: list[tuple[str, int]] = []
+    connect_log: list[tuple[int, Any]] = []
+    closed_log: list[str] = []
+    sni_hosts: list[str] = []
+    responses_by_host: dict[str, bytes] = {
+        "packs.example.com": (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Access-Control-Allow-Origin: *\r\n"
+            b"Content-Length: 11\r\n"
+            b"\r\n"
+            b'{"ok":true}'
+        ),
+        "redirect.example.com": (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://127.0.0.1.nip.io/secret.json\r\n"
+            b"Content-Length: 0\r\n"
+            b"\r\n"
+        ),
+        "xn--bcher-kva.example": (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Access-Control-Allow-Origin: *\r\n"
+            b"Content-Length: 2\r\n"
+            b"\r\n"
+            b"{}"
+        ),
+    }
+    fail_ips: set[str] = {"2606:4700:4700::1111"}
+    rebind_count = 0
+
+    def _fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any) -> list[Any]:
+        nonlocal rebind_count
+        dns_calls.append((host, int(port)))
+        if host == "packs.example.com":
+            rebind_count += 1
+            if rebind_count == 1:
+                return [
+                    (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", int(port), 0, 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port))),
+                ]
+            # Simulate DNS rebinding on any second lookup.
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+        if host == "redirect.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+        if host == "127.0.0.1.nip.io":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+        if host == "xn--bcher-kva.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+        raise socket.gaierror(f"unknown host {host}")
+
+    class _FakeSSLContext:
+        def __init__(self, *, fail_tls: bool = False) -> None:
+            self._fail_tls = fail_tls
+
+        def wrap_socket(self, sock: _FakeRawSocket, *, server_hostname: str) -> _FakeWrappedSocket:
+            sni_hosts.append(server_hostname)
+            if self._fail_tls:
+                raise ssl.SSLError("certificate verify failed")
+            return _FakeWrappedSocket(responses_by_host[server_hostname])
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:8888")
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(
+        socket,
+        "socket",
+        lambda family, _type, _proto: _FakeRawSocket(family, fail_ips, connect_log, closed_log),
+    )
+    monkeypatch.setattr(pack_verify, "_ssl_context", lambda: _FakeSSLContext())
+
+    # Single lookup + IPv6->IPv4 public fallback + pinned numeric IP connect + SNI = hostname + proxy ignored.
+    ok_res = fetch_https_verified("https://packs.example.com/tabletopcv-pack.json", max_bytes=1024, path="manifest")
+    assert ok_res.body == b'{"ok":true}'
+    assert dns_calls == [("packs.example.com", 443)]
+    assert connect_log == [
+        (socket.AF_INET6, ("2606:4700:4700::1111", 443, 0, 0)),
+        (socket.AF_INET, ("93.184.216.34", 443)),
+    ]
+    assert sni_hosts == ["packs.example.com"]
+    assert len(closed_log) == 1  # Failed IPv6 socket was closed before IPv4 fallback.
+
+    # Redirect hop to a DNS-to-private-IP host fails with UNSAFE_URL before creating a socket for hop 1.
+    connect_before = len(connect_log)
+    with pytest.raises(_FetchFailure) as exc_redir:
+        fetch_https_verified("https://redirect.example.com/tabletopcv-pack.json", max_bytes=1024, path="manifest")
+    assert exc_redir.value.issue.code == "UNSAFE_URL"
+    assert len(connect_log) == connect_before + 1  # Connected only to redirect.example.com, never 127.0.0.1.
+
+    # IDN + trailing dot normalizes to punycode A-label for both DNS and TLS SNI.
+    idn_res = fetch_https_verified("https://xn--bcher-kva.example./pack.json", max_bytes=1024, path="manifest")
+    assert idn_res.body == b"{}"
+    assert dns_calls[-1] == ("xn--bcher-kva.example", 443)
+    assert sni_hosts[-1] == "xn--bcher-kva.example"
+
+    # TLS handshake error closes the raw TCP socket cleanly and surfaces FETCH_ERROR.
+    closed_before = len(closed_log)
+    monkeypatch.setattr(pack_verify, "_ssl_context", lambda: _FakeSSLContext(fail_tls=True))
+    with pytest.raises(_FetchFailure) as exc_tls:
+        fetch_https_verified("https://xn--bcher-kva.example/pack.json", max_bytes=1024, path="manifest")
+    assert exc_tls.value.issue.code == "FETCH_ERROR"
+    assert len(closed_log) == closed_before + 1
 
 
 def test_pack_art_templates_resolution_origins_and_cli_providers(tmp_path: Path, capsys) -> None:
