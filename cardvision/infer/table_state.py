@@ -2,8 +2,9 @@
 """Pure causal Level 2 tabletop state reducer (``TableStateV2``).
 
 Transforms per-frame ``BoardGraph`` snapshots into deterministic, settled, per-seat
-``TableEventV2`` events and ``CardStateV2`` projections without wall-clock calls,
-automatic cross-track re-linking, or hidden-card inference.
+``TableEventV2`` events and ``CardStateV2`` projections with optional unambiguous
+cross-track re-linking and geometric hand/discard transition context, without wall-clock
+calls or hidden-card inference.
 """
 
 from __future__ import annotations
@@ -30,6 +31,19 @@ DEFAULT_HUD_BORDER_FRAC = 0.18
 DEFAULT_HUD_BORDER_AREA_MULT = 2.6
 DEFAULT_HUD_GLOBAL_AREA_MULT = 3.5
 DEFAULT_HUD_MIN_TRACKS = 4
+DEFAULT_REID_MAX_AGE_SEC = 6.0
+DEFAULT_REID_MAX_RETIRED = 128
+DEFAULT_HAND_PROXIMITY_MARGIN = 0.06
+DEFAULT_HAND_PROXIMITY_WINDOW_SEC = 2.0
+DEFAULT_DISCARD_SPOT_RADIUS_SHORT_EDGES = 0.75
+DEFAULT_DISCARD_MIN_REPLACEMENTS = 2
+DEFAULT_DISCARD_CONFIRM_WINDOW_SEC = 90.0
+DEFAULT_DISCARD_STALE_SEC = 300.0
+_REID_ELIGIBLE_REASONS: frozenset[str] = frozenset({"clear", "timeout"})
+_REID_DISAMBIG_RATIO = 0.5
+_REID_DISAMBIG_MIN_MARGIN_NORM = 0.05
+_MAX_DISCARD_SPOTS = 32
+_MAX_DISCARD_SPOT_CARDS = 32
 
 LayoutKind = Literal["2p_lr", "2p_lr_upright", "2p_tb", "solo", "4p_quadrants", "unset"]
 PoseKind = Literal["parallel", "sideways", "unknown"]
@@ -202,6 +216,43 @@ def _clamp01(value: float) -> float:
     return float(value)
 
 
+def _pixel_dist_short(
+    center_a: tuple[float, float],
+    center_b: tuple[float, float],
+    fw: float,
+    fh: float,
+    short_px: float,
+) -> float:
+    dx = (center_a[0] - center_b[0]) * fw
+    dy = (center_a[1] - center_b[1]) * fh
+    return math.hypot(dx, dy) / max(1e-6, short_px)
+
+
+def _box_near_any_hand(
+    box: NormalizedRect,
+    hands: Sequence[NormalizedRect],
+    margin: float,
+) -> bool:
+    if not hands:
+        return False
+    bx0, by0, bw, bh = box
+    if bw <= 0.0 or bh <= 0.0:
+        return False
+    bx1 = bx0 + bw
+    by1 = by0 + bh
+    for hx0, hy0, hw, hh in hands:
+        if hw <= 0.0 or hh <= 0.0:
+            continue
+        if (
+            bx0 <= (hx0 + hw + margin)
+            and bx1 >= (hx0 - margin)
+            and by0 <= (hy0 + hh + margin)
+            and by1 >= (hy0 - margin)
+        ):
+            return True
+    return False
+
+
 def _instance_sort_key(instance_id: str) -> int:
     return int(instance_id.split(":", 1)[1])
 
@@ -367,6 +418,15 @@ class TableStateConfig:
     hud_border_area_mult: float = DEFAULT_HUD_BORDER_AREA_MULT
     hud_global_area_mult: float = DEFAULT_HUD_GLOBAL_AREA_MULT
     hud_min_tracks: int = DEFAULT_HUD_MIN_TRACKS
+    reid_enabled: bool = True
+    reid_max_age_sec: float = DEFAULT_REID_MAX_AGE_SEC
+    reid_max_retired: int = DEFAULT_REID_MAX_RETIRED
+    hand_proximity_margin: float = DEFAULT_HAND_PROXIMITY_MARGIN
+    hand_proximity_window_sec: float = DEFAULT_HAND_PROXIMITY_WINDOW_SEC
+    discard_spot_radius_short_edges: float = DEFAULT_DISCARD_SPOT_RADIUS_SHORT_EDGES
+    discard_min_replacements: int = DEFAULT_DISCARD_MIN_REPLACEMENTS
+    discard_confirm_window_sec: float = DEFAULT_DISCARD_CONFIRM_WINDOW_SEC
+    discard_stale_sec: float = DEFAULT_DISCARD_STALE_SEC
     emit_snapshots: bool = True
 
     def __post_init__(self) -> None:
@@ -381,10 +441,18 @@ class TableStateConfig:
             "hud_border_frac",
             "hud_border_area_mult",
             "hud_global_area_mult",
+            "reid_max_age_sec",
+            "hand_proximity_margin",
+            "hand_proximity_window_sec",
+            "discard_spot_radius_short_edges",
+            "discard_confirm_window_sec",
+            "discard_stale_sec",
         ):
             val = getattr(self, fname)
             if isinstance(val, bool) or not math.isfinite(float(val)):
                 raise ValueError(f"{fname} must be finite, got {val!r}")
+        if not isinstance(self.reid_enabled, bool):
+            raise ValueError(f"reid_enabled must be a bool, got {self.reid_enabled!r}")
         if not (0.0 <= self.untap_fold_deg < self.tap_fold_deg <= 90.0):
             raise ValueError("must satisfy 0 <= untap_fold_deg < tap_fold_deg <= 90")
         if self.settle_frames_needed < 2:
@@ -401,6 +469,34 @@ class TableStateConfig:
             raise ValueError("HUD area multipliers must be > 1.0")
         if self.hud_min_tracks < 1:
             raise ValueError(f"hud_min_tracks must be >= 1, got {self.hud_min_tracks}")
+        if self.reid_max_age_sec < 0.0:
+            raise ValueError(f"reid_max_age_sec must be >= 0, got {self.reid_max_age_sec}")
+        if (
+            isinstance(self.reid_max_retired, bool)
+            or not isinstance(self.reid_max_retired, int)
+            or self.reid_max_retired < 0
+        ):
+            raise ValueError(f"reid_max_retired must be an int >= 0, got {self.reid_max_retired!r}")
+        if not (0.0 <= self.hand_proximity_margin <= 0.5):
+            raise ValueError(f"hand_proximity_margin must be in [0, 0.5], got {self.hand_proximity_margin}")
+        if self.hand_proximity_window_sec < 0.0:
+            raise ValueError(f"hand_proximity_window_sec must be >= 0, got {self.hand_proximity_window_sec}")
+        if self.discard_spot_radius_short_edges <= 0.0:
+            raise ValueError(
+                f"discard_spot_radius_short_edges must be > 0, got {self.discard_spot_radius_short_edges}"
+            )
+        if (
+            isinstance(self.discard_min_replacements, bool)
+            or not isinstance(self.discard_min_replacements, int)
+            or self.discard_min_replacements < 2
+        ):
+            raise ValueError(f"discard_min_replacements must be an int >= 2, got {self.discard_min_replacements!r}")
+        if self.discard_confirm_window_sec <= 0.0:
+            raise ValueError(
+                f"discard_confirm_window_sec must be > 0, got {self.discard_confirm_window_sec}"
+            )
+        if self.discard_stale_sec <= 0.0:
+            raise ValueError(f"discard_stale_sec must be > 0, got {self.discard_stale_sec}")
 
 
 @dataclass(frozen=True)
@@ -652,11 +748,38 @@ class _InstanceState:
     anchor_short_edge_px: float = 0.0
     anchor_seat: str | None = None
     pending_move_centers_px: list[tuple[float, float]] = field(default_factory=list)
+    last_short_edge_px: float = 0.0
+    last_hand_near_t_ms: int | None = None
     last_card_state: CardStateV2 | None = None
 
 
+@dataclass(frozen=True)
+class _RetiredTrackRecord:
+    instance_id: str
+    track_id: str
+    card_id: str
+    seat: str | None
+    box: NormalizedRect
+    center: tuple[float, float]
+    short_edge_px: float
+    removed_at_ms: int
+
+
+@dataclass
+class _DiscardSpot:
+    center: tuple[float, float]
+    short_px: float
+    card_ids: set[str]
+    confirmed: bool
+    last_t_ms: int
+
+
 class TableStateV2:
-    """Deterministic causal reducer producing ``TableEventV2`` from ``BoardStepResult``."""
+    """Deterministic causal reducer producing ``TableEventV2`` from ``BoardStepResult``.
+
+    Cross-track re-ID runs once when a newly confirmed track first enters, matching
+    unambiguously against eligible retired records within ``reid_max_age_sec``.
+    """
 
     def __init__(
         self,
@@ -673,6 +796,8 @@ class TableStateV2:
         self._last_t_ms = 0
         self._layout_emitted = False
         self._instances: dict[str, _InstanceState] = {}
+        self._retired: list[_RetiredTrackRecord] = []
+        self._discard_spots: list[_DiscardSpot] = []
         self._current_cards: tuple[CardStateV2, ...] = ()
         self._recent_hands: tuple[NormalizedRect, ...] = ()
 
@@ -806,12 +931,149 @@ class TableStateV2:
         refreshed.sort(key=lambda c: _instance_sort_key(c.instance_id))
         self._current_cards = tuple(refreshed)
 
+    def _prune_retired(self, t_ms: int) -> None:
+        max_age_ms = int(round(self.config.reid_max_age_sec * 1000.0))
+        if not self.config.reid_enabled or max_age_ms <= 0 or self.config.reid_max_retired <= 0:
+            self._retired.clear()
+            return
+        self._retired = [
+            rec for rec in self._retired if 0 <= (t_ms - rec.removed_at_ms) <= max_age_ms
+        ]
+        if len(self._retired) > self.config.reid_max_retired:
+            self._retired.sort(key=lambda r: (r.removed_at_ms, _instance_sort_key(r.instance_id)))
+            self._retired = self._retired[-self.config.reid_max_retired :]
+
+    def _prune_discard_spots(self, t_ms: int) -> None:
+        confirm_window_ms = int(round(self.config.discard_confirm_window_sec * 1000.0))
+        stale_ms = int(round(self.config.discard_stale_sec * 1000.0))
+        kept: list[_DiscardSpot] = []
+        for spot in self._discard_spots:
+            age_ms = t_ms - spot.last_t_ms
+            limit_ms = stale_ms if spot.confirmed else confirm_window_ms
+            if 0 <= age_ms <= limit_ms:
+                kept.append(spot)
+        self._discard_spots = kept
+
+    def _record_discard_replacement(
+        self,
+        card_id: str,
+        center: tuple[float, float],
+        short_px: float,
+        fw: float,
+        fh: float,
+        t_ms: int,
+    ) -> bool:
+        best_spot: _DiscardSpot | None = None
+        best_dist = float("inf")
+        for spot in self._discard_spots:
+            ref_short = 0.5 * (spot.short_px + short_px)
+            dist = _pixel_dist_short(center, spot.center, fw, fh, ref_short)
+            if dist <= self.config.discard_spot_radius_short_edges and dist < best_dist:
+                best_dist = dist
+                best_spot = spot
+        if best_spot is not None:
+            if len(best_spot.card_ids) < _MAX_DISCARD_SPOT_CARDS:
+                best_spot.card_ids.add(card_id)
+            best_spot.last_t_ms = t_ms
+            if len(best_spot.card_ids) >= self.config.discard_min_replacements:
+                best_spot.confirmed = True
+            return best_spot.confirmed
+        spot = _DiscardSpot(
+            center=center,
+            short_px=short_px,
+            card_ids={card_id},
+            confirmed=False,
+            last_t_ms=t_ms,
+        )
+        if len(self._discard_spots) >= _MAX_DISCARD_SPOTS:
+            evict_idx = min(
+                range(len(self._discard_spots)),
+                key=lambda i: (1 if self._discard_spots[i].confirmed else 0, self._discard_spots[i].last_t_ms),
+            )
+            self._discard_spots.pop(evict_idx)
+        self._discard_spots.append(spot)
+        return False
+
+    def _is_discard_spot(
+        self,
+        center: tuple[float, float],
+        short_px: float,
+        fw: float,
+        fh: float,
+    ) -> bool:
+        for spot in self._discard_spots:
+            if not spot.confirmed:
+                continue
+            ref_short = 0.5 * (spot.short_px + short_px)
+            if _pixel_dist_short(center, spot.center, fw, fh, ref_short) <= self.config.discard_spot_radius_short_edges:
+                return True
+        return False
+
+    def _match_relinks(
+        self,
+        new_snaps: Sequence[TrackSnapshot],
+        fw: float,
+        fh: float,
+        t_ms: int,
+    ) -> dict[str, _RetiredTrackRecord]:
+        if not self.config.reid_enabled or not new_snaps or not self._retired:
+            return {}
+        live_instance_ids = {inst.instance_id for inst in self._instances.values()}
+        retired_by_cid: dict[str, list[_RetiredTrackRecord]] = {}
+        for rec in self._retired:
+            if rec.instance_id in live_instance_ids:
+                continue
+            retired_by_cid.setdefault(rec.card_id, []).append(rec)
+
+        proposed: dict[str, _RetiredTrackRecord] = {}
+        claim_counts: dict[str, int] = {}
+        for snap in new_snaps:
+            assert snap.locked_card_id is not None
+            cands = retired_by_cid.get(snap.locked_card_id)
+            if not cands:
+                continue
+            if len(cands) == 1:
+                pick = cands[0]
+            else:
+                cx_px, cy_px = _center_px(snap.box, snap.quad)
+                to_center = (_clamp01(cx_px / fw), _clamp01(cy_px / fh))
+                ranked = sorted(
+                    (
+                        (
+                            math.hypot(to_center[0] - r.center[0], to_center[1] - r.center[1]),
+                            t_ms - r.removed_at_ms,
+                            _instance_sort_key(r.instance_id),
+                            r,
+                        )
+                        for r in cands
+                    ),
+                    key=lambda item: (item[0], item[1], item[2]),
+                )
+                d_best, _, _, best_rec = ranked[0]
+                d_second = ranked[1][0]
+                if not (
+                    d_best <= d_second * _REID_DISAMBIG_RATIO
+                    and (d_second - d_best) >= _REID_DISAMBIG_MIN_MARGIN_NORM
+                ):
+                    continue
+                pick = best_rec
+            proposed[snap.track_id] = pick
+            claim_counts[pick.instance_id] = claim_counts.get(pick.instance_id, 0) + 1
+
+        matched = {tid: rec for tid, rec in proposed.items() if claim_counts.get(rec.instance_id, 0) == 1}
+        if matched:
+            consumed_ids = {rec.instance_id for rec in matched.values()}
+            self._retired = [rec for rec in self._retired if rec.instance_id not in consumed_ids]
+        return matched
+
     def set_layout(self, layout: TableLayout, *, t_sec: float | None = None) -> TableEventV2:
         """Update the active table layout; increments ``epoch`` when the layout changes."""
         t_ms = self._last_t_ms if t_sec is None else int(round(float(t_sec) * 1000.0))
         if layout != self._layout:
             self._epoch += 1
             self._layout = layout
+            self._retired.clear()
+            self._discard_spots.clear()
             self._reset_pose_for_layout_change()
             self._refresh_current_cards_for_layout()
         self._layout_emitted = True
@@ -846,6 +1108,9 @@ class TableStateV2:
                 )
             )
         self._instances.clear()
+        self._retired.clear()
+        self._discard_spots.clear()
+        self._recent_hands = ()
         self._current_cards = ()
         self._epoch += 1
         events.append(
@@ -967,6 +1232,8 @@ class TableStateV2:
                     )
                 )
             self._instances.clear()
+            self._retired.clear()
+            self._discard_spots.clear()
             self._epoch += 1
             prelude_events.append(
                 self._emit(
@@ -998,10 +1265,22 @@ class TableStateV2:
         all_by_tid = {s.track_id: s for s in board_step.tracks}
         overlay_flags = self._compute_overlay_flags(admitted_snaps, fw, fh)
 
+        # Prune expired retired records and stale discard spots before processing departures/arrivals.
+        self._prune_retired(t_ms)
+        self._prune_discard_spots(t_ms)
+        hand_margin = self.config.hand_proximity_margin
+        hand_window_ms = int(round(self.config.hand_proximity_window_sec * 1000.0))
+        max_age_ms = int(round(self.config.reid_max_age_sec * 1000.0))
+        reid_pool_active = (
+            self.config.reid_enabled and max_age_ms > 0 and self.config.reid_max_retired > 0
+        )
+
         # Departures (removed by BoardGraph, flipped face-down/unconfirmed, or excluded by ROI).
-        for tid in list(self._instances):
-            if tid in confirmed_by_tid:
-                continue
+        departing_tids = sorted(
+            (tid for tid in self._instances if tid not in confirmed_by_tid),
+            key=lambda tid: _instance_sort_key(self._instances[tid].instance_id),
+        )
+        for tid in departing_tids:
             inst = self._instances.pop(tid)
             if inst.entered_emitted:
                 if tid in removed_reasons:
@@ -1012,18 +1291,63 @@ class TableStateV2:
                     reason = "roi_excluded"
                 else:
                     reason = "clear"
-                left_bucket.append(
-                    (
-                        _instance_sort_key(inst.instance_id),
-                        {
-                            "instanceId": inst.instance_id,
-                            "trackId": inst.track_id,
-                            "cardId": inst.card_id,
-                            "name": inst.name,
-                            "reason": reason,
-                        },
+                last_state = inst.last_card_state
+                depart_payload: dict[str, Any] = {
+                    "instanceId": inst.instance_id,
+                    "trackId": inst.track_id,
+                    "cardId": inst.card_id,
+                    "name": inst.name,
+                    "reason": reason,
+                }
+                if reason == "replaced" and last_state is not None:
+                    short_px = inst.last_short_edge_px if inst.last_short_edge_px > 0.0 else (
+                        inst.anchor_short_edge_px
+                        if inst.anchor_short_edge_px > 0.0
+                        else max(1e-6, min(last_state.box[2] * fw, last_state.box[3] * fh))
                     )
-                )
+                    if self._record_discard_replacement(
+                        inst.card_id, last_state.center, short_px, fw, fh, t_ms
+                    ):
+                        depart_payload["transition"] = "board_to_discard"
+                elif reason in _REID_ELIGIBLE_REASONS and last_state is not None:
+                    hand_near_dep = _box_near_any_hand(last_state.box, hands, hand_margin) or (
+                        inst.last_hand_near_t_ms is not None
+                        and 0 <= (t_ms - inst.last_hand_near_t_ms) <= hand_window_ms
+                    )
+                    if hand_near_dep:
+                        depart_payload["transition"] = "hand_pickup"
+                    if reid_pool_active:
+                        short_px = inst.last_short_edge_px if inst.last_short_edge_px > 0.0 else (
+                            inst.anchor_short_edge_px
+                            if inst.anchor_short_edge_px > 0.0
+                            else max(1e-6, min(last_state.box[2] * fw, last_state.box[3] * fh))
+                        )
+                        dep_seat = inst.seat
+                        if dep_seat is None:
+                            seat_spec = self._layout.seat_for(last_state.center[0], last_state.center[1])
+                            dep_seat = seat_spec.seat_id if seat_spec is not None else None
+                        self._retired.append(
+                            _RetiredTrackRecord(
+                                instance_id=inst.instance_id,
+                                track_id=inst.track_id,
+                                card_id=inst.card_id,
+                                seat=dep_seat,
+                                box=last_state.box,
+                                center=last_state.center,
+                                short_edge_px=short_px,
+                                removed_at_ms=t_ms,
+                            )
+                        )
+                        if len(self._retired) > self.config.reid_max_retired:
+                            self._retired.sort(
+                                key=lambda r: (r.removed_at_ms, _instance_sort_key(r.instance_id))
+                            )
+                            self._retired = self._retired[-self.config.reid_max_retired :]
+                left_bucket.append((_instance_sort_key(inst.instance_id), depart_payload))
+
+        # Match newly arrived confirmed tracks unambiguously against the retired pool.
+        new_snaps = [s for s in confirmed_snaps if s.track_id not in self._instances]
+        relink_matches = self._match_relinks(new_snaps, fw, fh, t_ms)
 
         settle_n = self.config.settle_frames_needed
         cards_list: list[CardStateV2] = []
@@ -1032,8 +1356,10 @@ class TableStateV2:
             ident = snap.locked_identity or snap.locked_card_id
             name = snap.locked_name or snap.locked_card_id
             is_new = False
+            relink_rec: _RetiredTrackRecord | None = None
             inst = self._instances.get(snap.track_id)
             if inst is None:
+                relink_rec = relink_matches.get(snap.track_id)
                 inst = _InstanceState(
                     instance_id=self._alloc_instance_id(),
                     track_id=snap.track_id,
@@ -1193,22 +1519,23 @@ class TableStateV2:
                         moved_seat = self._layout.seat_for(mean_norm[0], mean_norm[1])
                         to_seat = moved_seat.seat_id if moved_seat is not None else None
                         inst.seat = to_seat
-                        moved_bucket.append(
-                            (
-                                _instance_sort_key(inst.instance_id),
-                                {
-                                    "instanceId": inst.instance_id,
-                                    "trackId": inst.track_id,
-                                    "cardId": inst.card_id,
-                                    "name": inst.name,
-                                    "fromCenter": [round(from_center[0], 4), round(from_center[1], 4)],
-                                    "toCenter": [round(mean_norm[0], 4), round(mean_norm[1], 4)],
-                                    "fromSeat": from_seat,
-                                    "toSeat": to_seat,
-                                    "distShortEdges": round(final_dist, 3),
-                                },
-                            )
-                        )
+                        move_payload: dict[str, Any] = {
+                            "instanceId": inst.instance_id,
+                            "trackId": inst.track_id,
+                            "cardId": inst.card_id,
+                            "name": inst.name,
+                            "fromCenter": [round(from_center[0], 4), round(from_center[1], 4)],
+                            "toCenter": [round(mean_norm[0], 4), round(mean_norm[1], 4)],
+                            "fromSeat": from_seat,
+                            "toSeat": to_seat,
+                            "distShortEdges": round(final_dist, 3),
+                            "transition": (
+                                "board_to_discard"
+                                if self._is_discard_spot(mean_norm, cur_short_px, fw, fh)
+                                else "board_to_board"
+                            ),
+                        }
+                        moved_bucket.append((_instance_sort_key(inst.instance_id), move_payload))
                         inst.anchor_center_px = (mean_x, mean_y)
                         inst.anchor_center_norm = mean_norm
                         inst.anchor_short_edge_px = cur_short_px
@@ -1255,12 +1582,65 @@ class TableStateV2:
                     inst.settled = False
 
             card_state = self._card_state_from_snap(inst, snap, fw, fh)
+            inst.last_short_edge_px = _quad_short_edge_px(snap.quad, snap.box)
+            hand_near_now = _box_near_any_hand(card_state.box, hands, hand_margin)
+            if hand_near_now or ("HAND" in snap.occluded_by):
+                inst.last_hand_near_t_ms = t_ms
             inst.last_card_state = card_state
             cards_list.append(card_state)
 
             if is_new or not inst.entered_emitted:
                 inst.entered_emitted = True
-                entered_bucket.append((_instance_sort_key(inst.instance_id), card_state.to_json()))
+                entered_payload = card_state.to_json()
+                on_discard_spot = self._is_discard_spot(
+                    card_state.center, inst.last_short_edge_px, fw, fh
+                )
+                if relink_rec is not None:
+                    gap_ms = max(0, t_ms - relink_rec.removed_at_ms)
+                    dist_short = _pixel_dist_short(
+                        card_state.center, relink_rec.center, fw, fh, relink_rec.short_edge_px
+                    )
+                    # Relink card.moved.toSeat uses the instantaneous geometric seat because
+                    # card.entered is emitted before angle/seat settling completes.
+                    to_seat_spec = self._layout.seat_for(card_state.center[0], card_state.center[1])
+                    to_seat = to_seat_spec.seat_id if to_seat_spec is not None else None
+                    from_discard_spot = self._is_discard_spot(
+                        relink_rec.center, relink_rec.short_edge_px, fw, fh
+                    )
+                    relink_transition: str | None
+                    if dist_short < self.config.move_dist_short_edges:
+                        relink_transition = None
+                    elif on_discard_spot and not from_discard_spot:
+                        relink_transition = "board_to_discard"
+                    else:
+                        relink_transition = "board_to_board"
+                    entered_payload["relinked"] = True
+                    entered_payload["fromTrackId"] = relink_rec.track_id
+                    entered_payload["previousInstanceId"] = relink_rec.instance_id
+                    entered_payload["gapMs"] = gap_ms
+                    if relink_transition is not None:
+                        entered_payload["transition"] = relink_transition
+                    relink_move_payload: dict[str, Any] = {
+                        "instanceId": inst.instance_id,
+                        "trackId": inst.track_id,
+                        "cardId": inst.card_id,
+                        "name": inst.name,
+                        "fromCenter": [round(relink_rec.center[0], 4), round(relink_rec.center[1], 4)],
+                        "toCenter": [round(card_state.center[0], 4), round(card_state.center[1], 4)],
+                        "fromSeat": relink_rec.seat,
+                        "toSeat": to_seat,
+                        "distShortEdges": round(dist_short, 3),
+                        "relinked": True,
+                        "fromTrackId": relink_rec.track_id,
+                        "previousInstanceId": relink_rec.instance_id,
+                        "gapMs": gap_ms,
+                    }
+                    if relink_transition is not None:
+                        relink_move_payload["transition"] = relink_transition
+                    moved_bucket.append((_instance_sort_key(inst.instance_id), relink_move_payload))
+                elif hand_near_now and not on_discard_spot:
+                    entered_payload["transition"] = "hand_to_board"
+                entered_bucket.append((_instance_sort_key(inst.instance_id), entered_payload))
 
         cards_list.sort(key=lambda c: _instance_sort_key(c.instance_id))
         self._current_cards = tuple(cards_list)

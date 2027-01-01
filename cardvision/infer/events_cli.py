@@ -408,11 +408,15 @@ def run(args: argparse.Namespace) -> int:
                 if ev.kind == "card.entered" and ev.payload.get("cardId")
             }
         )
+        relinked_moves = sum(
+            1 for ev in all_events if ev.kind == "card.moved" and ev.payload.get("relinked") is True
+        )
         summary_doc: dict[str, Any] = {
             "video": video_path.name,
             "frames": frames_processed,
             "events": len(all_events),
             "uniqueCards": unique_cards,
+            "relinkedMoves": relinked_moves,
             "layout": state.layout.layout,
             "tableRoi": [round(v, 4) for v in table_roi] if table_roi is not None else None,
             "excludeRects": [[round(v, 4) for v in r] for r in exclude_rects],

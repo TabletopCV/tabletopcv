@@ -318,6 +318,7 @@ def test_events_cli_deterministic_jsonl_roi_decklist_summary_and_stdout(monkeypa
     assert summary["frames"] == 4
     assert summary["events"] == len(events)
     assert summary["uniqueCards"] == 2
+    assert summary["relinkedMoves"] == 0
     assert summary["layout"] == "2p_lr"
     assert summary["tableRoi"] == [0.14, 0.02, 0.72, 0.96]
     assert summary["excludeRects"] == [[0.0, 0.0, 0.1, 0.15]]
@@ -329,3 +330,54 @@ def test_events_cli_deterministic_jsonl_roi_decklist_summary_and_stdout(monkeypa
     sum_cap = tmp_path / "cap-summary.json"
     assert cli.main([*base_args, "--max-frames", "1", "--out", str(out_cap), "--summary", str(sum_cap)]) == 0
     assert json.loads(sum_cap.read_text(encoding="utf-8"))["frames"] == 1
+
+
+def test_events_cli_summary_counts_relinked_moves(monkeypatch, tmp_path: Path) -> None:
+    video = tmp_path / "relink.mp4"
+    video.write_bytes(b"")
+    rgb = _sharp_frame(640, 360)
+    rgb_blank = np.zeros_like(rgb)
+    # C-001 appears on left, clears across empty_remove_sec (t=1.0..2.5), then reappears and locks on right.
+    frame_specs: list[tuple[float, np.ndarray, tuple[DetectedCard, ...]]] = [
+        (0.0, rgb, (_make_card(0, "C-001", "Amber Kite", box=(100.0, 120.0, 63.0, 88.0), look=0),)),
+        (0.5, rgb_blank, ()),
+        (1.0, rgb_blank, ()),
+        (2.5, rgb_blank, ()),
+        (3.0, rgb, (_make_card(0, "C-001", "Amber Kite", box=(460.0, 120.0, 63.0, 88.0), look=0),)),
+        (3.5, rgb, (_make_card(0, "C-001", "Amber Kite", box=(460.0, 120.0, 63.0, 88.0), look=0),)),
+    ]
+
+    def _fake_read_video(path, every=1.0, image_format="jpg"):
+        for idx, (t_sec, frame_rgb, _) in enumerate(frame_specs):
+            yield Frame(name=f"relink-f{idx + 1:05d}.jpg", source=str(path), t=t_sec, rgb=frame_rgb)
+
+    pipe = _ScriptedEventsPipeline([cards for _, _, cards in frame_specs])
+    monkeypatch.setattr(events_cli, "read_video", _fake_read_video)
+    monkeypatch.setattr(events_cli, "load_registry", lambda **kwargs: _make_registry(pipe))
+
+    out_path = tmp_path / "relink.jsonl"
+    sum_path = tmp_path / "relink-summary.json"
+    assert (
+        cli.main(
+            [
+                "events",
+                str(video),
+                "--release",
+                "demo",
+                "--layout",
+                "2p_lr",
+                "--no-track-gate",
+                "--out",
+                str(out_path),
+                "--summary",
+                str(sum_path),
+            ]
+        )
+        == 0
+    )
+    summary = json.loads(sum_path.read_text(encoding="utf-8"))
+    assert summary["relinkedMoves"] == 1
+    events = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+    moved = [ev for ev in events if ev["kind"] == "card.moved"]
+    assert len(moved) == 1 and moved[0]["payload"]["relinked"] is True
+    assert moved[0]["payload"]["transition"] == "board_to_board"
