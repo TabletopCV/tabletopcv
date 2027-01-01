@@ -45,7 +45,7 @@
     </section>
 
     <section class="panel add-panel">
-      <h2>Custom URL &amp; Local Folder</h2>
+      <h2>Custom URL &amp; Local Pack</h2>
       <div class="add-grid">
         <div class="add-box">
           <h3>Add Pack by HTTPS URL</h3>
@@ -60,12 +60,21 @@
         </div>
 
         <div class="add-box">
-          <h3>Load Local Folder</h3>
-          <p class="help">Choose an unzipped Pack v1 folder (from Browser Studio or CLI) containing <code>tabletopcv-pack.json</code>, <code>catalog.json</code>, and <code>bank.bin</code>.</p>
-          <label class="file-btn">
-            <span>Choose Local Pack Folder</span>
-            <input id="local-folder-input" type="file" webkitdirectory multiple />
-          </label>
+          <h3>Load Local Pack (.zip or Folder)</h3>
+          <p id="local-pack-help" class="help">Import a Pack v1 <code>.zip</code> archive or unzipped folder (from Browser Studio or CLI) containing <code>tabletopcv-pack.json</code>, <code>catalog.json</code>, and <code>bank.bin</code>.</p>
+          <div id="local-dropzone" class="dropzone">
+            <p id="local-dropzone-label" class="dropzone-label">Drop a <code>.zip</code> pack or pack files here</p>
+            <div class="file-actions">
+              <label class="file-btn file-btn-primary">
+                <span>Choose Pack .zip</span>
+                <input id="local-zip-input" class="visually-hidden" type="file" accept=".zip,application/zip" aria-describedby="local-pack-help" />
+              </label>
+              <label class="file-btn file-btn-secondary">
+                <span>Choose Local Pack Folder</span>
+                <input id="local-folder-input" class="visually-hidden" type="file" webkitdirectory multiple aria-describedby="local-pack-help" />
+              </label>
+            </div>
+          </div>
         </div>
       </div>
     </section>
