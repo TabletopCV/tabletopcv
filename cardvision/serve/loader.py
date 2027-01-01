@@ -83,13 +83,29 @@ def parse_game_pack_target(spec: str) -> tuple[str | None, Path | str]:
     return None, Path(raw)
 
 
+def parse_pack_cache_dir(value: str) -> Path:
+    """Parse ``--pack-cache-dir``, rejecting empty or whitespace-only values before ``Path()``."""
+    if not isinstance(value, str) or not value.strip():
+        import argparse
+
+        raise argparse.ArgumentTypeError("cache directory path must not be empty or whitespace")
+    return Path(value)
+
+
 def parse_game_target(spec: str) -> tuple[str | None, Path]:
     """Parse ``PATH`` or ``GAME=PATH`` into ``(optional_game_slug, Path)`` (local paths only)."""
-    game, target = parse_game_pack_target(spec)
+    if not isinstance(spec, str) or not spec.strip():
+        raise ServeLoadError("empty pack/release argument")
+    raw = spec.strip()
+    if _URL_SCHEME_RE.match(raw):
+        raise ServeLoadError(f"remote URL {raw!r} is not supported here; pass a local path")
+    if "=" in raw and not Path(raw).exists():
+        _game, _, target_str = raw.partition("=")
+        if _URL_SCHEME_RE.match(target_str.strip()):
+            raise ServeLoadError(f"remote URL {target_str.strip()!r} is not supported here; pass a local path")
+    game, target = parse_game_pack_target(raw)
     if isinstance(target, str):
-        raise ServeLoadError(
-            f"remote URL {target!r} is not supported here; pass a local path (remote https:// URLs are supported only on --pack)"
-        )
+        raise ServeLoadError(f"remote URL {target!r} is not supported here; pass a local path")
     return game, target
 
 

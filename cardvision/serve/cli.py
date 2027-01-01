@@ -7,7 +7,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from cardvision.serve.loader import ServeLoadError, load_registry
+from cardvision.serve.loader import ServeLoadError, load_registry, parse_pack_cache_dir
 from cardvision.serve.server import DEFAULT_HOST, DEFAULT_PORT, create_server, validate_cors_origin
 
 SUMMARY = "Run a local HTTP and OpenAPI 3.1 server for image and video card recognition."
@@ -24,7 +24,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--pack-cache-dir",
-        type=Path,
+        type=parse_pack_cache_dir,
         default=None,
         metavar="DIR",
         help="cache directory for verified remote HTTPS --pack downloads (default: $TABLETOPCV_PACK_CACHE_DIR, $XDG_CACHE_HOME/tabletopcv/packs, or ~/.cache/tabletopcv/packs)",

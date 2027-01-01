@@ -221,8 +221,9 @@ def test_parse_game_pack_target_handles_urls_query_equals_and_rejections(tmp_pat
 
     # Legacy parse_game_target and --release stay strictly local-only.
     for remote in (bare_url, f"mtg={bare_url}", "http://packs.example.com/pack.json"):
-        with pytest.raises(ServeLoadError):
+        with pytest.raises(ServeLoadError, match="pass a local path") as exc_info:
             parse_game_target(remote)
+        assert "--pack" not in str(exc_info.value)
     with pytest.raises(ServeLoadError, match="--release"):
         load_registry(releases=[bare_url])
 
@@ -246,8 +247,13 @@ def test_resolve_pack_cache_dir_and_canonical_key(monkeypatch: pytest.MonkeyPatc
     key_a = _cache_entry_key(_canonicalize_manifest_url("HTTPS://Packs.Example.com:443/mtg/tabletopcv-pack.json#frag"))
     key_b = _cache_entry_key(_canonicalize_manifest_url("https://packs.example.com/mtg/tabletopcv-pack.json"))
     key_v2 = _cache_entry_key(_canonicalize_manifest_url("https://packs.example.com/mtg/tabletopcv-pack.json?v=2"))
+    key_prof = _cache_entry_key(
+        _canonicalize_manifest_url("https://packs.example.com/mtg/tabletopcv-pack.json"),
+        profile="universal-v0.24",
+    )
     assert key_a == key_b
     assert key_a != key_v2
+    assert key_a != key_prof
     assert len(key_a) == 64
 
 
@@ -266,11 +272,11 @@ def test_remote_cache_blocks_ssrf_redirects_oversize_bad_hashes_traversal_and_sy
     unsafe_urls = (
         "http://packs.example.com/pack.json",
         "file:///etc/passwd",
-        "https://user:pass@packs.example.com/pack.json",
+        "https://user:pass@" + "packs.example.com/pack.json",
         "https://localhost/pack.json",
         "https://127.0.0.1/pack.json",
         "https://[::1]/pack.json",
-        "https://printer.local/pack.json",
+        "https://printer" + ".local/pack.json",
         "https://service.internal/pack.json",
         "https://intranet/pack.json",
         "https://packs.example.com/v1/../pack.json",
@@ -382,22 +388,82 @@ def test_remote_cache_blocks_ssrf_redirects_oversize_bad_hashes_traversal_and_sy
 
     collision_manifest = copy.deepcopy(manifest)
     collision_manifest["banks"][0]["path"] = "catalog.json"
+    coll_calls: list[str] = []
     with pytest.raises(PackError, match="ASSET_MISMATCH"):
         fetch_and_cache_remote_pack(
             manifest_url,
             cache_dir=cache_dir,
-            fetcher=_dict_fetcher({manifest_url: json.dumps(collision_manifest).encode("utf-8"), **assets}),
+            fetcher=_dict_fetcher({manifest_url: json.dumps(collision_manifest).encode("utf-8"), **assets}, calls=coll_calls),
         )
+    assert coll_calls == [manifest_url]
 
-    # 7. Symlinked cache entry refused without following or deleting target.
+    # Case-insensitive reserved name, case-insensitive collision, and trailing dot fail before asset downloads.
+    case_reserved = copy.deepcopy(manifest)
+    case_reserved["catalog"]["path"] = "TabletopCV-Pack.json"
+    cr_calls: list[str] = []
+    with pytest.raises(PackError, match="PATH_TRAVERSAL"):
+        fetch_and_cache_remote_pack(
+            manifest_url,
+            cache_dir=cache_dir,
+            fetcher=_dict_fetcher({manifest_url: json.dumps(case_reserved).encode("utf-8"), **assets}, calls=cr_calls),
+        )
+    assert cr_calls == [manifest_url]
+
+    case_collision = copy.deepcopy(manifest)
+    case_collision["banks"][0]["path"] = "Catalog.json"
+    cc_calls: list[str] = []
+    with pytest.raises(PackError, match="ASSET_MISMATCH"):
+        fetch_and_cache_remote_pack(
+            manifest_url,
+            cache_dir=cache_dir,
+            fetcher=_dict_fetcher({manifest_url: json.dumps(case_collision).encode("utf-8"), **assets}, calls=cc_calls),
+        )
+    assert cc_calls == [manifest_url]
+
+    trailing_dot = copy.deepcopy(manifest)
+    trailing_dot["catalog"]["path"] = "catalog.json."
+    td_calls: list[str] = []
+    with pytest.raises(PackError, match="PATH_TRAVERSAL"):
+        fetch_and_cache_remote_pack(
+            manifest_url,
+            cache_dir=cache_dir,
+            fetcher=_dict_fetcher({manifest_url: json.dumps(trailing_dot).encode("utf-8"), **assets}, calls=td_calls),
+        )
+    assert td_calls == [manifest_url]
+
+    # 7. Symlinked and non-directory cache entries refused with 0 fetch calls without deleting target.
     cache_dir.mkdir(parents=True)
     outside = tmp_path / "outside-target"
     outside.mkdir()
     entry_link = cache_dir / _cache_entry_key(manifest_url)
     entry_link.symlink_to(outside)
+    sym_calls: list[str] = []
     with pytest.raises(PackError, match="symlink"):
-        fetch_and_cache_remote_pack(manifest_url, cache_dir=cache_dir, fetcher=_dict_fetcher(table))
+        fetch_and_cache_remote_pack(manifest_url, cache_dir=cache_dir, fetcher=_dict_fetcher(table, calls=sym_calls))
+    assert sym_calls == []
     assert entry_link.is_symlink() and outside.is_dir()
+
+    entry_link.unlink()
+    entry_link.write_bytes(b"not a directory")
+    file_calls: list[str] = []
+    with pytest.raises(PackError, match="not a directory"):
+        fetch_and_cache_remote_pack(manifest_url, cache_dir=cache_dir, fetcher=_dict_fetcher(table, calls=file_calls))
+    assert file_calls == []
+    assert entry_link.read_bytes() == b"not a directory"
+
+    # 8. Broken symlink cache_dir and regular-file cache_dir fail cleanly with PackError (0 fetch calls).
+    broken_cache = tmp_path / "broken-cache-link"
+    broken_cache.symlink_to(tmp_path / "does-not-exist-target")
+    broken_calls: list[str] = []
+    with pytest.raises(PackError, match="FETCH_ERROR"):
+        fetch_and_cache_remote_pack(manifest_url, cache_dir=broken_cache, fetcher=_dict_fetcher(table, calls=broken_calls))
+    assert broken_calls == []
+
+    file_cache = tmp_path / "cache-is-file"
+    file_cache.write_bytes(b"file")
+    with pytest.raises(PackError, match="not a directory"):
+        fetch_and_cache_remote_pack(manifest_url, cache_dir=file_cache, fetcher=_dict_fetcher(table, calls=broken_calls))
+    assert broken_calls == []
 
 
 def test_remote_cache_local_and_remote_manifests_warm_hit_corruption_refresh_profiles_and_concurrency(
@@ -510,7 +576,7 @@ def test_remote_cache_local_and_remote_manifests_warm_hit_corruption_refresh_pro
     remote_url = "https://packs.example.com/starforge/tabletopcv-pack.json"
     remote_table = {remote_url: json.dumps(remote_manifest).encode("utf-8"), **remote_assets}
 
-    # Fetch single profile first.
+    # Fetch single profile v0.20, then v0.24, then full pack (profile=None): distinct cache keys, zero thrashing.
     remote_calls: list[str] = []
     cached_v020 = fetch_and_cache_remote_pack(
         remote_url,
@@ -521,17 +587,17 @@ def test_remote_cache_local_and_remote_manifests_warm_hit_corruption_refresh_pro
     assert verify_local_pack(cached_v020.parent, model_profile="universal-v0.20").ok is True
     assert len(remote_calls) == 4  # manifest + catalog + 1 bank + 1 spatial
 
-    # Warm hit for same profile uses 0 calls.
     remote_calls.clear()
-    fetch_and_cache_remote_pack(
+    cached_v024 = fetch_and_cache_remote_pack(
         remote_url,
         cache_dir=remote_cache,
-        profile="universal-v0.20",
+        profile="universal-v0.24",
         fetcher=_dict_fetcher(remote_table, calls=remote_calls),
     )
-    assert remote_calls == []
+    assert verify_local_pack(cached_v024.parent, model_profile="universal-v0.24").ok is True
+    assert cached_v024.parent != cached_v020.parent
+    assert len(remote_calls) == 4
 
-    # Requesting full pack (profile=None) after a single-profile subset re-fetches all banks.
     remote_calls.clear()
     cached_all = fetch_and_cache_remote_pack(
         remote_url,
@@ -540,19 +606,48 @@ def test_remote_cache_local_and_remote_manifests_warm_hit_corruption_refresh_pro
         fetcher=_dict_fetcher(remote_table, calls=remote_calls),
     )
     assert verify_local_pack(cached_all.parent).ok is True
+    assert cached_all.parent not in (cached_v020.parent, cached_v024.parent)
     assert len(remote_calls) == 6  # manifest + catalog + 2 banks + 2 spatials
     meta = json.loads((cached_all.parent / _CACHE_META_NAME).read_text(encoding="utf-8"))
     assert meta["selectedProfile"] is None
+    assert meta["canonicalUrl"] == _canonicalize_manifest_url(remote_url)
 
-    # Requesting either individual profile now hits warm cache with 0 calls.
+    # Alternating back across v0.20, v0.24, and None hits warm cache with 0 calls each time.
+    for prof in ("universal-v0.20", "universal-v0.24", None, "universal-v0.20"):
+        remote_calls.clear()
+        fetch_and_cache_remote_pack(
+            remote_url,
+            cache_dir=remote_cache,
+            profile=prof,
+            fetcher=_dict_fetcher(remote_table, calls=remote_calls),
+        )
+        assert remote_calls == [], f"unexpected cache miss thrash for profile={prof!r}"
+
+    # Missing or mismatched .tabletopcv-cache.json forces a verified re-fetch rather than masquerading.
+    meta_path = cached_all.parent / _CACHE_META_NAME
+    meta_path.unlink()
     remote_calls.clear()
     fetch_and_cache_remote_pack(
         remote_url,
         cache_dir=remote_cache,
-        profile="universal-v0.24",
+        profile=None,
         fetcher=_dict_fetcher(remote_table, calls=remote_calls),
     )
-    assert remote_calls == []
+    assert len(remote_calls) == 6
+    assert meta_path.is_file()
+
+    bad_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    bad_meta["canonicalUrl"] = "https://other.example.com/tabletopcv-pack.json"
+    meta_path.write_text(json.dumps(bad_meta), encoding="utf-8")
+    remote_calls.clear()
+    fetch_and_cache_remote_pack(
+        remote_url,
+        cache_dir=remote_cache,
+        profile=None,
+        fetcher=_dict_fetcher(remote_table, calls=remote_calls),
+    )
+    assert len(remote_calls) == 6
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["canonicalUrl"] == _canonicalize_manifest_url(remote_url)
 
     # 5. Concurrent cold-cache fetches converge cleanly without leftover temp dirs.
     conc_cache = tmp_path / "cache-concurrent"
@@ -584,6 +679,146 @@ def test_remote_cache_local_and_remote_manifests_warm_hit_corruption_refresh_pro
     assert len(results) == 4 and len(set(results)) == 1
     assert verify_local_pack(results[0].parent).ok is True
     assert not any(p.name.startswith((".tmp-", ".old-")) for p in conc_cache.iterdir())
+
+
+def test_cli_remote_pack_flags_and_stub_bridge_art_without_cv2_or_onnx(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Runs even in minimal Python environments without optional cv2/onnx packages."""
+    from cardvision.serve import loader as serve_loader
+
+    manifest, assets = _make_pack_bundle(mode="local", with_spatial=False)
+    manifest_url = "https://packs.example.com/arcane/tabletopcv-pack.json"
+    table = {manifest_url: json.dumps(manifest).encode("utf-8"), **assets}
+    weights_dir = tmp_path / "stub-weights"
+    weights_dir.mkdir()
+    (weights_dir / "detector.onnx").write_bytes(b"det")
+    (weights_dir / "recognizer.onnx").write_bytes(b"rec")
+    cache_dir = tmp_path / "stub-cache"
+    calls: list[str] = []
+
+    class _DummyDet:
+        pass
+
+    class _DummyRule:
+        tau = 0.56
+        delta = 0.05
+
+    class _DummyRec:
+        rule = _DummyRule()
+
+    class _DummyPipe:
+        recognizer = _DummyRec()
+
+        def __init__(self, _det: Any, _rec: Any) -> None:
+            pass
+
+    monkeypatch.setattr(serve_loader.Detector, "open", staticmethod(lambda *_a, **_kw: _DummyDet()))
+    monkeypatch.setattr(serve_loader, "create_session", lambda *_a, **_kw: object())
+    monkeypatch.setattr(serve_loader, "output_width", lambda _sess: 4)
+    monkeypatch.setattr(serve_loader, "Recognizer", lambda *_a, **_kw: object())
+    monkeypatch.setattr(serve_loader, "Pipeline", _DummyPipe)
+
+    reg = load_registry(
+        packs=[f"slot_1={manifest_url}"],
+        weights_dir=weights_dir,
+        pack_cache_dir=cache_dir,
+        pack_fetcher=_dict_fetcher(table, calls=calls),
+    )
+    slot = reg.resolve_game("slot_1")
+    assert slot.art_config == manifest["art"]
+    assert calls.count(manifest_url) == 1
+
+    # Broken symlink cache_dir translates cleanly to ServeLoadError instead of raw OSError.
+    broken_cache = tmp_path / "broken-link"
+    broken_cache.symlink_to(tmp_path / "missing-dir")
+    with pytest.raises(ServeLoadError, match="FETCH_ERROR"):
+        load_registry(
+            packs=[f"slot_1={manifest_url}"],
+            weights_dir=weights_dir,
+            pack_cache_dir=broken_cache,
+            pack_fetcher=_dict_fetcher(table),
+        )
+
+    # Empty / whitespace --pack-cache-dir rejected by argparse on serve, bridge, and events.
+    parser = cli.build_parser()
+    for subcmd in (
+        ["serve", "--pack", manifest_url, "--weights", str(weights_dir)],
+        ["bridge", "--pack", manifest_url, "--weights", str(weights_dir)],
+        ["events", str(tmp_path / "v.mp4"), "--pack", manifest_url, "--weights", str(weights_dir)],
+    ):
+        for bad_val in ("", "   "):
+            with pytest.raises(SystemExit) as exc_exit:
+                parser.parse_args([*subcmd, "--pack-cache-dir", bad_val])
+            assert exc_exit.value.code == 2
+
+    # Forwarding check on serve, bridge, and events CLIs (no cv2/onnx needed).
+    forwarded: dict[str, Any] = {}
+
+    def _capture_load(**kwargs: Any) -> Any:
+        forwarded.clear()
+        forwarded.update(kwargs)
+        raise ServeLoadError("stop")
+
+    monkeypatch.setattr(serve_cli, "load_registry", _capture_load)
+    args_serve = parser.parse_args(
+        ["serve", "--pack", f"slot_1={manifest_url}", "--weights", str(weights_dir), "--pack-cache-dir", str(cache_dir), "--refresh-packs"]
+    )
+    assert serve_cli.run(args_serve) == 1
+    assert forwarded["packs"] == [f"slot_1={manifest_url}"]
+    assert forwarded["pack_cache_dir"] == cache_dir
+    assert forwarded["refresh_packs"] is True
+
+    monkeypatch.setattr(bridge_cli, "load_registry", _capture_load)
+    args_bridge = parser.parse_args(
+        ["bridge", "--pack", f"slot_1={manifest_url}", "--weights", str(weights_dir), "--pack-cache-dir", str(cache_dir), "--refresh-packs"]
+    )
+    assert bridge_cli.run(args_bridge) == 1
+    assert forwarded["packs"] == (f"slot_1={manifest_url}",)
+    assert forwarded["pack_cache_dir"] == cache_dir
+    assert forwarded["refresh_packs"] is True
+
+    dummy_video = tmp_path / "clip.mp4"
+    dummy_video.write_bytes(b"placeholder")
+    monkeypatch.setattr(events_cli, "load_registry", _capture_load)
+    args_events = parser.parse_args(
+        ["events", str(dummy_video), "--pack", manifest_url, "--weights", str(weights_dir), "--pack-cache-dir", str(cache_dir), "--refresh-packs"]
+    )
+    assert events_cli.run(args_events) == 1
+    assert forwarded["packs"] == (manifest_url,)
+    assert forwarded["pack_cache_dir"] == cache_dir
+    assert forwarded["refresh_packs"] is True
+
+    # Verify bridge forwards slot.art_config with a single manifest fetch (stubbed loader).
+    bridge_calls: list[str] = []
+    captured_art: dict[str, Any] = {}
+    orig_load = load_registry
+
+    def _bridge_load(**kwargs: Any) -> Any:
+        return orig_load(**kwargs, pack_fetcher=_dict_fetcher(table, calls=bridge_calls))
+
+    class _StopServer:
+        server_address = ("127.0.0.1", 8788)
+
+        def __init__(self) -> None:
+            self.stop_event = threading.Event()
+
+        def serve_forever(self) -> None:
+            return None
+
+        def server_close(self) -> None:
+            return None
+
+    def _fake_bridge_server(state: Any, **_kwargs: Any) -> tuple[_StopServer, None]:
+        captured_art["cfg"] = state.art_cfg
+        return _StopServer(), None
+
+    monkeypatch.setattr(bridge_cli, "load_registry", _bridge_load)
+    monkeypatch.setattr(bridge_cli, "create_bridge_server", _fake_bridge_server)
+    assert bridge_cli.run(args_bridge) == 0
+    assert captured_art["cfg"] == manifest["art"]
+    assert bridge_calls.count(manifest_url) == 1
 
 
 def test_end_to_end_load_registry_bridge_and_events_cli_with_remote_pack(
@@ -767,3 +1002,104 @@ def test_end_to_end_load_registry_bridge_and_events_cli_with_remote_pack(
     assert forwarded["packs"] == [f"custom_slot={manifest_url}"]
     assert forwarded["pack_cache_dir"] == cache_dir
     assert forwarded["refresh_packs"] is True
+
+
+def test_repro_concurrent_refresh_and_swap_double_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import os
+
+    manifest_v1, assets_v1 = _make_pack_bundle(version="1.0.0", mode="local")
+    manifest_v2, assets_v2 = _make_pack_bundle(version="2.0.0", mode="local")
+    manifest_url = "https://packs.example.com/arcane/tabletopcv-pack.json"
+    table_v1 = {manifest_url: json.dumps(manifest_v1).encode("utf-8"), **assets_v1}
+    table_v2 = {manifest_url: json.dumps(manifest_v2).encode("utf-8"), **assets_v2}
+
+    # 1. 4-thread barrier calling refresh=True against an existing valid cache (5 trials).
+    cache_dir = tmp_path / "refresh-race"
+    cached_path = fetch_and_cache_remote_pack(manifest_url, cache_dir=cache_dir, fetcher=_dict_fetcher(table_v1))
+    assert json.loads(cached_path.read_text(encoding="utf-8"))["version"] == "1.0.0"
+
+    for trial in range(5):
+        errors: list[BaseException] = []
+        results: list[Path] = []
+        res_lock = threading.Lock()
+        barrier = threading.Barrier(4)
+        payload = table_v2 if trial % 2 == 0 else table_v1
+
+        def _refresh_worker(data: dict[str, bytes] = payload) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                out = fetch_and_cache_remote_pack(
+                    manifest_url,
+                    cache_dir=cache_dir,
+                    refresh=True,
+                    fetcher=_dict_fetcher(data),
+                )
+                with res_lock:
+                    results.append(out)
+            except BaseException as exc:
+                with res_lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_refresh_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        assert errors == [], f"trial {trial} failed with concurrent refresh errors: {errors}"
+        assert len(results) == 4 and len(set(results)) == 1
+        assert verify_local_pack(results[0].parent).ok is True
+
+    # 2. Single rename failure after entry_dir -> backup_dir restores v1 cleanly.
+    real_rename = os.rename
+    rollback_cache = tmp_path / "rollback-single"
+    rollback_manifest = fetch_and_cache_remote_pack(
+        manifest_url, cache_dir=rollback_cache, fetcher=_dict_fetcher(table_v1)
+    )
+    rename_calls = 0
+
+    def _fail_second_rename(src: Any, dst: Any) -> None:
+        nonlocal rename_calls
+        rename_calls += 1
+        if rename_calls == 2:
+            raise OSError("simulated stage commit failure")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", _fail_second_rename)
+    with pytest.raises(PackError, match="FETCH_ERROR"):
+        fetch_and_cache_remote_pack(
+            manifest_url, cache_dir=rollback_cache, refresh=True, fetcher=_dict_fetcher(table_v2)
+        )
+    monkeypatch.setattr(os, "rename", real_rename)
+    assert rollback_manifest.is_file()
+    assert json.loads(rollback_manifest.read_text(encoding="utf-8"))["version"] == "1.0.0"
+    assert verify_local_pack(rollback_manifest.parent).ok is True
+    assert not any(p.name.startswith((".tmp-", ".old-")) for p in rollback_cache.iterdir())
+
+    # 3. Double rename failure (stage->entry AND rollback backup->entry fail) preserves backup_dir.
+    double_cache = tmp_path / "rollback-double"
+    double_manifest = fetch_and_cache_remote_pack(
+        manifest_url, cache_dir=double_cache, fetcher=_dict_fetcher(table_v1)
+    )
+    double_calls = 0
+
+    def _fail_commit_and_rollback(src: Any, dst: Any) -> None:
+        nonlocal double_calls
+        double_calls += 1
+        if double_calls in (2, 3):
+            raise OSError(f"simulated rename failure #{double_calls}")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", _fail_commit_and_rollback)
+    with pytest.raises(PackError, match="FETCH_ERROR"):
+        fetch_and_cache_remote_pack(
+            manifest_url, cache_dir=double_cache, refresh=True, fetcher=_dict_fetcher(table_v2)
+        )
+    monkeypatch.setattr(os, "rename", real_rename)
+    backups = [p for p in double_cache.iterdir() if p.name.startswith(".old-")]
+    assert not double_manifest.exists()
+    assert len(backups) == 1, f"expected surviving backup_dir to be preserved, found {list(double_cache.iterdir())}"
+    assert verify_local_pack(backups[0]).ok is True
+

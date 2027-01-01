@@ -36,7 +36,7 @@ from cardvision.infer.table_state import (
 )
 from cardvision.infer.track_gate import TrackGate, TrackGateConfig, analyze_tracked_frame
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
-from cardvision.serve.loader import ServeLoadError, load_registry
+from cardvision.serve.loader import ServeLoadError, load_registry, parse_pack_cache_dir
 
 SUMMARY = "Extract deterministic TableEventV2 JSONL events from a video file."
 LAYOUT_CHOICES: tuple[str, ...] = ("2p_lr", "2p_lr_upright", "2p_tb", "solo", "unset")
@@ -122,7 +122,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--pack-cache-dir",
-        type=Path,
+        type=parse_pack_cache_dir,
         default=None,
         metavar="DIR",
         help="cache directory for verified remote HTTPS --pack downloads (default: $TABLETOPCV_PACK_CACHE_DIR, $XDG_CACHE_HOME/tabletopcv/packs, or ~/.cache/tabletopcv/packs)",

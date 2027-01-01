@@ -22,7 +22,7 @@ from cardvision.bridge.state import (
 from cardvision.infer.events_cli import LAYOUT_CHOICES, MAX_CPU_THREADS, default_cpu_threads, parse_xywh_rect
 from cardvision.infer.frames import VideoSupportMissing
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
-from cardvision.serve.loader import ServeLoadError, load_registry
+from cardvision.serve.loader import ServeLoadError, load_registry, parse_pack_cache_dir
 
 SUMMARY = "Run a live broadcast bridge with SSE events, OBS /overlay, and /desk producer UI."
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -52,7 +52,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--pack-cache-dir",
-        type=Path,
+        type=parse_pack_cache_dir,
         default=None,
         metavar="DIR",
         help="cache directory for verified remote HTTPS --pack downloads (default: $TABLETOPCV_PACK_CACHE_DIR, $XDG_CACHE_HOME/tabletopcv/packs, or ~/.cache/tabletopcv/packs)",
