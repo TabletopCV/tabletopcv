@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pull-request store check for the TabletopCV Chrome Mode A extension.
+# Follows browser/templates/store-check.yml (docs/store-uploads.md, "Checking a pull request").
+# Uses `--standin` so PR runs verify manifest permissions, release files, changelog, and
+# workflow guards without downloading 33 MB weights on every commit.
+
+name: Store check
+
+on:
+  pull_request:
+    paths:
+      - "extension/**"
+      - "browser/**"
+      - "pyproject.toml"
+      - "cardvision/release_assets.py"
+      - "tests/fixtures/packs/**"
+      - ".github/workflows/extension-release.yml"
+      - ".github/workflows/store-release.yml"
+      - ".github/workflows/store-check.yml"
+      - ".github/workflows/store-status.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TAG_PREFIX: ext-v
+  BEFORE_ON_PULL_REQUEST: warn
+  TOOL_RUNNER: extension/scripts/run-store-tool.mjs
+
+jobs:
+  store-check:
+    name: Store packages and check (no store access)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            browser/package-lock.json
+            extension/package-lock.json
+      - name: Build browser runtime
+        working-directory: browser
+        run: |
+          npm ci
+          npm run build
+      - name: The would-be tag, and whether this pull request is its release
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./extension/package.json').version")"
+          tag="${TAG_PREFIX}${version}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          if ! git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
+            mode=release
+            echo "$tag is not tagged yet: the release checks."
+          else
+            changed=0
+            git diff --quiet "$BASE_SHA" HEAD -- "extension/store/releases/$version.json" "extension/store/releases/$version" || changed=$?
+            case "$changed" in
+              0) mode=released
+                 echo "$tag is released: the packages are checked; what describes $tag is not." ;;
+              1) mode=release
+                 echo "$tag exists, but this pull request changes its release file: the release checks." ;;
+              *) echo "::error::git diff against the pull request's base failed (exit $changed)"
+                 exit 1 ;;
+            esac
+          fi
+          echo "STORE_CHECK_MODE=$mode" >> "$GITHUB_ENV"
+      - name: Build stand-in extension zip and release metadata
+        working-directory: extension
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:standin
+          node scripts/package-zip.mjs --allow-standin
+          version="${TAG#"$TAG_PREFIX"}"
+          mkdir -p ../out
+          cp "dist-cache/tabletopcv-mode-a-${version}-store.zip" ../out/chrome.zip
+          node scripts/write-release-meta.mjs --commit "$GITHUB_SHA" --out ../out/vendor-manifest.json
+      - name: The permissions to compare with
+        run: |
+          set -euo pipefail
+          if [ "$STORE_CHECK_MODE" = released ]; then
+            prev="$TAG"
+          else
+            prev=$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname --merged HEAD | while read -r t; do
+              case "${t#"$TAG_PREFIX"}" in (*-*) continue ;; esac
+              if [ "$t" != "$TAG" ]; then echo "$t"; break; fi
+            done || true)
+          fi
+          if [ -n "$prev" ] && git cat-file -e "$prev:extension/store/permissions.json" 2>/dev/null; then
+            git show "$prev:extension/store/permissions.json" > out/previous-permissions.json
+            echo "PREVIOUS=--previous-permissions out/previous-permissions.json" >> "$GITHUB_ENV"
+          fi
+      - name: Check the packages and the release
+        run: |
+          set -euo pipefail
+          version="${TAG#"$TAG_PREFIX"}"
+          workflows="--workflow .github/workflows/store-release.yml --workflow .github/workflows/store-check.yml"
+          for wf in .github/workflows/extension-release.yml .github/workflows/store-status.yml; do
+            [ -f "$wf" ] && workflows="$workflows --workflow $wf"
+          done
+          case "$BEFORE_ON_PULL_REQUEST" in
+            warn) pr="--pull-request $STORE_CHECK_MODE" ;;
+            fail) pr="--pull-request $STORE_CHECK_MODE"; [ "$STORE_CHECK_MODE" = release ] && pr="" ;;
+            *) echo "::error::BEFORE_ON_PULL_REQUEST is warn or fail, not '$BEFORE_ON_PULL_REQUEST'"; exit 1 ;;
+          esac
+          node "$TOOL_RUNNER" store-upload check $pr --config extension/store/store.config.json \
+            --release "extension/store/releases/$version.json" --tag "$TAG" --tag-prefix "$TAG_PREFIX" \
+            --permissions extension/store/permissions.json ${PREVIOUS:-} \
+            --chrome-zip out/chrome.zip $workflows \
+            --record-out out/record.json --vendor-manifest out/vendor-manifest.json \
+            --summary "$GITHUB_STEP_SUMMARY"

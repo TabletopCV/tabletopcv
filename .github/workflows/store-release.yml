@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Uploading the TabletopCV Chrome Mode A extension release to the Chrome Web Store.
+# Follows browser/templates/store-release.yml (docs/store-uploads.md).
+#
+# `build` runs with no store access: it fetches the pinned universal weights, verifies SHA-256,
+# builds the `--store` Chrome package, runs extension tests/lint and `store-upload check`,
+# and uploads data-only artifacts (chrome.zip, hashes.json, record.json, record.md).
+# `upload` runs in the `store` environment after the required reviewer approves it, executing
+# checked-in `browser/node/store-upload.ts` via Node 24 directly from the immutable tag checkout
+# (zero `npm ci`, zero artifact code execution) and exchanging GitHub's OIDC token via Workload
+# Identity Federation to upload (and submit per the release file) to the Chrome Web Store.
+# `release-assets` runs with contents:write and no store access to attach chrome.zip,
+# release-record.{json,md}, and SHA256SUMS to the ext-v* GitHub release.
+
+name: Store release
+
+on:
+  push:
+    tags: ["ext-v*"]
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Also run the upload job (off: build and check only)"
+        type: boolean
+        default: false
+      precheck_only:
+        description: "With upload: sign in and read the store, upload nothing"
+        type: boolean
+        default: false
+      attach:
+        description: "Also run the release-assets job (a tag push always does; a dispatch does not unless ticked)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
+  TAG_PREFIX: ext-v
+  TOOL_RUNNER: extension/scripts/run-store-tool.mjs
+
+jobs:
+  build:
+    name: Build and check (no store access)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - name: Only from a release tag
+        if: github.ref_type != 'tag'
+        run: |
+          echo "Run this workflow from a release tag, not from ${GITHUB_REF}." >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            browser/package-lock.json
+            extension/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - name: Install Python toolkit for real Toy Game pack generation
+        run: |
+          python -m pip install --require-hashes -r requirements-lock.txt
+          python -m pip install --no-deps -e .
+      - name: Build browser runtime
+        working-directory: browser
+        run: |
+          npm ci
+          npm run build
+      - name: Build, test, lint, and package store extension
+        working-directory: extension
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run fetch-weights
+          npm run build:store
+          npm test
+          npm run lint
+          npm run package
+          version="${TAG#"$TAG_PREFIX"}"
+          mkdir -p ../out
+          cp "dist-cache/tabletopcv-mode-a-${version}-store.zip" ../out/chrome.zip
+          node scripts/write-release-meta.mjs --commit "$GITHUB_SHA" --out ../out/vendor-manifest.json
+      - name: The previous release's permissions
+        run: |
+          prev=$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname --merged HEAD | while read -r t; do
+            case "${t#"$TAG_PREFIX"}" in (*-*) continue ;; esac
+            if [ "$t" != "$TAG" ]; then echo "$t"; break; fi
+          done || true)
+          if [ -n "$prev" ] && git cat-file -e "$prev:extension/store/permissions.json" 2>/dev/null; then
+            git show "$prev:extension/store/permissions.json" > out/previous-permissions.json
+            echo "PREVIOUS=--previous-permissions out/previous-permissions.json" >> "$GITHUB_ENV"
+          fi
+      - name: The commit's check runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" --paginate --jq '.check_runs[]' > out/ci.jsonl; then
+            echo "CI_RESULTS=--ci-results out/ci.jsonl" >> "$GITHUB_ENV"
+          else
+            echo "::warning::could not read the commit's check runs; the release record leaves them out"
+          fi
+      - name: Check the release
+        run: |
+          set -euo pipefail
+          version="${TAG#"$TAG_PREFIX"}"
+          workflows="--workflow .github/workflows/store-release.yml"
+          for wf in .github/workflows/extension-release.yml .github/workflows/store-check.yml .github/workflows/store-status.yml; do
+            [ -f "$wf" ] && workflows="$workflows --workflow $wf"
+          done
+          node "$TOOL_RUNNER" store-upload check --config extension/store/store.config.json \
+            --release "extension/store/releases/$version.json" \
+            --tag "$TAG" --tag-prefix "$TAG_PREFIX" --permissions extension/store/permissions.json ${PREVIOUS:-} \
+            --chrome-zip out/chrome.zip $workflows \
+            --record-out out/record.json --vendor-manifest out/vendor-manifest.json \
+            ${CI_RESULTS:-} --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --hashes-out out/hashes.json --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-packages
+          path: |
+            out/chrome.zip
+            out/hashes.json
+            out/record.json
+            out/record.md
+          retention-days: 30
+          if-no-files-found: error
+
+  upload:
+    name: Upload (after approval)
+    needs: build
+    if: (github.event_name == 'push' || inputs.upload) && !github.event.repository.private
+    runs-on: ubuntu-latest
+    environment: store
+    timeout-minutes: 40
+    concurrency:
+      group: store-upload
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-packages
+          path: out
+      - id: google
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.CWS_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Check Chrome Web Store, then upload
+        env:
+          CWS_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
+          PRECHECK_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.precheck_only }}
+        run: |
+          set -euo pipefail
+          version="${TAG#"$TAG_PREFIX"}"
+          precheck=""; if [ "$PRECHECK_ONLY" = "true" ]; then precheck="--precheck-only"; fi
+          node "$TOOL_RUNNER" store-upload upload --config extension/store/store.config.json \
+            --release "extension/store/releases/$version.json" \
+            --targets chrome --hashes out/hashes.json \
+            --chrome-zip out/chrome.zip \
+            $precheck --summary "$GITHUB_STEP_SUMMARY"
+
+  release-assets:
+    name: Attach to the release (no store access)
+    needs: build
+    if: github.event_name == 'push' || inputs.attach
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-assets-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-packages
+          path: out
+      - name: Collect the release assets
+        run: |
+          set -euo pipefail
+          node "$TOOL_RUNNER" store-upload assets --record out/record.json --dir out --out-dir release-assets
+      - name: Attach them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! assets=$(gh release view "$TAG" --json assets --jq '.assets[].name'); then
+            echo "Could not list the release's assets. Not replacing anything." >&2
+            exit 1
+          fi
+          if printf '%s\n' "$assets" | grep -qx SHA256SUMS; then
+            if ! gh release download "$TAG" --pattern SHA256SUMS --output existing-sums; then
+              echo "Could not read the release's SHA256SUMS. Not replacing anything." >&2
+              exit 1
+            fi
+            if ! cmp -s existing-sums release-assets/SHA256SUMS; then
+              echo "The release already has different assets (SHA256SUMS differs). Not replacing them." >&2
+              exit 1
+            fi
+          fi
+          gh release upload "$TAG" release-assets/SHA256SUMS --clobber
+          files=()
+          for f in release-assets/*; do [ "$f" = "release-assets/SHA256SUMS" ] || files+=("$f"); done
+          gh release upload "$TAG" "${files[@]}" --clobber

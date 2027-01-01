@@ -3,9 +3,8 @@
 # Chrome Mode A extension CI (`extension/`).
 # Path-filtered to extension/ and its upstream browser/ & pack-fixture dependencies.
 # PRs and main builds use `--standin` (zero 33 MB weight downloads).
-# Tagging `ext-v*` (or manual workflow_dispatch with store_package=true) fetches the pinned
-# v0.25.0 weights, verifies SHA-256, builds `--store`, and uploads the unsigned store ZIP
-# artifact (never auto-uploads to Chrome Web Store).
+# Automated `ext-v*` store releases live in `extension-release.yml` and `store-release.yml`.
+# Manual workflow_dispatch with store_package=true remains available for ad-hoc unsigned store ZIPs.
 name: Chrome extension (Mode A)
 
 on:
@@ -17,8 +16,6 @@ on:
       - "cardvision/release_assets.py"
       - "tests/fixtures/packs/**"
       - ".github/workflows/extension.yml"
-    tags:
-      - "ext-v*"
   pull_request:
     paths:
       - "extension/**"
@@ -77,7 +74,7 @@ jobs:
   extension-store-package:
     name: Store package (pinned v0.25.0 weights)
     needs: extension-ci
-    if: startsWith(github.ref, 'refs/tags/ext-v') || inputs.store_package == true
+    if: inputs.store_package == true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
