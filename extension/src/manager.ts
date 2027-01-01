@@ -39,6 +39,7 @@ import {
   shouldActivateAfterInstall,
 } from "./pack-verify.js";
 import { parsePackInIsolatedWorker } from "./parse-client.js";
+import { extractPackZipAssets, extractPackZipManifest } from "./zip-reader.js";
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -89,7 +90,9 @@ interface PendingConsent {
 const urlInput = byId<HTMLInputElement>("pack-url-input");
 const clearUrlBtn = byId<HTMLButtonElement>("clear-url-btn");
 const inspectUrlBtn = byId<HTMLButtonElement>("inspect-url-btn");
+const zipInput = byId<HTMLInputElement>("local-zip-input");
 const folderInput = byId<HTMLInputElement>("local-folder-input");
+const localDropzone = byId<HTMLElement>("local-dropzone");
 const toyBtn = byId<HTMLButtonElement>("open-toy-btn");
 const browsePacksBtn = byId<HTMLButtonElement>("browse-packs-btn");
 const openStudioBtn = byId<HTMLButtonElement>("open-studio-btn");
@@ -149,7 +152,9 @@ function syncCancelControls(): void {
 function setBusy(next: boolean): void {
   busy = next;
   inspectUrlBtn.disabled = next;
+  zipInput.disabled = next;
   folderInput.disabled = next;
+  localDropzone.classList.toggle("is-busy", next);
   consentConfirmBtn.disabled = next;
   syncCancelControls();
   for (const btn of featuredGridEl.querySelectorAll<HTMLButtonElement>("button[data-featured-install], button[data-pack-mutate]")) {
@@ -184,7 +189,7 @@ function showConsent(pending: PendingConsent): void {
   };
   addRow("Pack ID", s.packId);
   addRow("Version", s.version);
-  addRow("Source", s.source === "local" ? "Local folder (offline)" : s.canonicalUrl ?? "Remote HTTPS");
+  addRow("Source", s.source === "local" ? "Local pack (offline)" : s.canonicalUrl ?? "Remote HTTPS");
   addRow("Card Count", s.cardCount !== null ? s.cardCount.toLocaleString() : "Verified on load");
   addRow("Download Size", `${formatBytes(s.declaredTotalBytes)}${s.hasSpatial ? " (includes spatial index)" : ""}`);
   addRow("License", s.license);
@@ -569,17 +574,195 @@ async function startRemoteInspect(
   }
 }
 
-async function handleLocalFolderSelected(files: FileList): Promise<void> {
+function parseAndSelectLocalManifest(
+  manifestBytes: Uint8Array,
+): { readonly ok: true; readonly manifest: PackManifestV1; readonly bank: PackBankEntry } | { readonly ok: false; readonly error: string } {
+  let rawDoc: unknown;
+  try {
+    rawDoc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
+  } catch (err) {
+    return { ok: false, error: `tabletopcv-pack.json is not valid UTF-8 JSON: ${String(err)}` };
+  }
+
+  const validated = validatePackManifest(rawDoc, {
+    expectedMode: "local",
+    modelProfile: SUPPORTED_MODEL_PROFILE,
+    allowOptInArt: false,
+  });
+  if (!validated.ok || !validated.manifest) {
+    return { ok: false, error: `Local pack manifest rejected: ${formatIssues(validated.issues)}` };
+  }
+  const bankRes = selectPackBank(validated.manifest, SUPPORTED_MODEL_PROFILE);
+  if (!bankRes.ok) {
+    return { ok: false, error: formatIssues([bankRes.issue]) };
+  }
+  return { ok: true, manifest: validated.manifest, bank: bankRes.bank };
+}
+
+async function validateAndPromptLocalPack(payload: {
+  readonly manifestBytes: Uint8Array;
+  readonly catalogBytes: Uint8Array;
+  readonly bankBytes: Uint8Array;
+  readonly spatialBytes: Uint8Array | null;
+}): Promise<void> {
+  setStatus("info", "Validating local pack binaries in isolated worker...");
+  const parsed = await parsePackInIsolatedWorker({
+    expectedMode: "local",
+    manifestBytes: payload.manifestBytes,
+    catalogBytes: payload.catalogBytes,
+    bankBytes: payload.bankBytes,
+    spatialBytes: payload.spatialBytes,
+  });
+  if (!parsed.ok) {
+    setStatus("error", `Local pack failed validation: ${formatIssues(parsed.issues)}`);
+    return;
+  }
+
+  const packKey = `local:${crypto.randomUUID()}`;
+  const summary = buildConsentSummary(parsed.manifest, parsed.bank, {
+    packKey,
+    source: "local",
+    canonicalUrl: null,
+  });
+
+  clearStatus();
+  setBusy(false);
+  showConsent({
+    summary,
+    diff: null,
+    isUpdate: false,
+    initialActivate: true,
+    onConfirm: async (confirmedActivate) => {
+      setBusy(true);
+      setModalProgress("Saving verified pack to local IndexedDB...");
+      try {
+        const parsedArtOrigin = packArtOrigin(parsed.manifest);
+        const allowArt = parsedArtOrigin !== null;
+        const db = await openPackDb();
+        let rec: InstalledPackRecord;
+        try {
+          rec = await stageAndCommitValidatedPack(db, {
+            packKey,
+            source: "local",
+            canonicalUrl: null,
+            manifest: parsed.manifest,
+            bank: parsed.bank,
+            cardCount: parsed.cardCount,
+            consentedOrigins: [],
+            consentedMatchers: summary.twitchCategories,
+            artEnabled: allowArt,
+            approvedArtOrigin: allowArt ? parsedArtOrigin : null,
+            manifestBytes: payload.manifestBytes,
+            catalogBytes: payload.catalogBytes,
+            bankBytes: payload.bankBytes,
+            spatialBytes: payload.spatialBytes,
+          });
+        } finally {
+          db.close();
+        }
+        const activated = shouldActivateAfterInstall({ activateAfter: confirmedActivate, enabled: rec.enabled });
+        if (activated) {
+          await setGlobalActivePackKey(rec.packKey);
+        }
+        hideConsent();
+        const isActiveNow = rec.enabled && (activated || currentActivePackKey === rec.packKey);
+        const activeNote = isActiveNow ? " Active now on YouTube & Twitch." : "";
+        setStatus(
+          "ok",
+          `Installed local pack "${rec.displayName}" (${rec.cardCount.toLocaleString()} cards, ${formatBytes(rec.totalBytes)}).${activeNote}`,
+        );
+        await renderAll();
+      } catch (err) {
+        hideConsent();
+        setStatus("error", `Local install failed: ${String(err)}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+  });
+}
+
+function isZipFile(file: File): boolean {
+  const lowerName = file.name.toLowerCase();
+  return lowerName.endsWith(".zip") || file.type === "application/zip" || file.type === "application/x-zip-compressed";
+}
+
+async function handleLocalZipSelected(file: File): Promise<void> {
+  if (busy) return;
+  hideConsent();
+  setBusy(true);
+  setStatus("info", `Inspecting local pack archive "${file.name}"...`);
+  try {
+    if (file.size > MODE_A_PARSE_CEILINGS.maxLocalFolderTotalBytes) {
+      setStatus(
+        "error",
+        `Selected ZIP (${formatBytes(file.size)}) exceeds maximum pack size (${formatBytes(MODE_A_PARSE_CEILINGS.maxLocalFolderTotalBytes)}).`,
+      );
+      return;
+    }
+
+    let zipBytes: Uint8Array;
+    try {
+      zipBytes = new Uint8Array(await file.arrayBuffer());
+    } catch (err) {
+      setStatus("error", `Failed to read ZIP archive "${file.name}": ${String(err)}`);
+      return;
+    }
+
+    const manifestRes = await extractPackZipManifest(zipBytes, {
+      maxZipBytes: MODE_A_PARSE_CEILINGS.maxLocalFolderTotalBytes,
+    });
+    if (!manifestRes.ok) {
+      setStatus("error", `ZIP pack rejected: ${formatIssues([manifestRes.issue])}`);
+      return;
+    }
+
+    const checked = parseAndSelectLocalManifest(manifestRes.manifestBytes);
+    if (!checked.ok) {
+      setStatus("error", checked.error);
+      return;
+    }
+
+    setStatus("info", `Extracting verified assets from "${file.name}"...`);
+    const assetsRes = await extractPackZipAssets(
+      zipBytes,
+      manifestRes.index,
+      {
+        catalogPath: checked.manifest.catalog.path,
+        bankPath: checked.bank.path,
+        ...(checked.bank.spatialPath ? { spatialPath: checked.bank.spatialPath } : {}),
+      },
+      {
+        manifestBytesConsumed: manifestRes.manifestBytes.byteLength,
+        maxTotalExtractedBytes: MODE_A_PARSE_CEILINGS.maxLocalFolderTotalBytes,
+      },
+    );
+    if (!assetsRes.ok) {
+      setStatus("error", `ZIP pack rejected: ${formatIssues([assetsRes.issue])}`);
+      return;
+    }
+
+    await validateAndPromptLocalPack({
+      manifestBytes: manifestRes.manifestBytes,
+      catalogBytes: assetsRes.catalogBytes,
+      bankBytes: assetsRes.bankBytes,
+      spatialBytes: assetsRes.spatialBytes,
+    });
+  } finally {
+    zipInput.value = "";
+    setBusy(false);
+  }
+}
+
+async function handleLocalFolderFiles(files: readonly File[]): Promise<void> {
   if (busy || files.length === 0) return;
   hideConsent();
   setBusy(true);
-  setStatus("info", "Reading selected local pack folder...");
+  setStatus("info", "Reading selected local pack files...");
   try {
     const fileMap = new Map<string, Blob>();
     let totalPickedBytes = 0;
-    for (let i = 0; i < files.length; i += 1) {
-      const f = files.item(i);
-      if (!f) continue;
+    for (const f of files) {
       const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
       const parts = rel.split("/").filter(Boolean);
       const key = parts.length >= 2 ? parts.slice(1).join("/") : parts[0] ?? f.name;
@@ -601,42 +784,25 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
     }
 
     const manifestBytes = new Uint8Array(await foundManifest.manifestBlob.arrayBuffer());
-    let rawDoc: unknown;
-    try {
-      rawDoc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
-    } catch (err) {
-      setStatus("error", `tabletopcv-pack.json is not valid UTF-8 JSON: ${String(err)}`);
+    const checked = parseAndSelectLocalManifest(manifestBytes);
+    if (!checked.ok) {
+      setStatus("error", checked.error);
       return;
     }
 
-    const validated = validatePackManifest(rawDoc, {
-      expectedMode: "local",
-      modelProfile: SUPPORTED_MODEL_PROFILE,
-      allowOptInArt: false,
-    });
-    if (!validated.ok || !validated.manifest) {
-      setStatus("error", `Local pack manifest rejected: ${formatIssues(validated.issues)}`);
-      return;
-    }
-    const bankRes = selectPackBank(validated.manifest, SUPPORTED_MODEL_PROFILE);
-    if (!bankRes.ok) {
-      setStatus("error", formatIssues([bankRes.issue]));
-      return;
-    }
-
-    const catBlobRes = getLocalAssetBlob(fileMap, validated.manifest.catalog.path, "catalog.path", PACK_LIMITS.catalogBytes);
+    const catBlobRes = getLocalAssetBlob(fileMap, checked.manifest.catalog.path, "catalog.path", PACK_LIMITS.catalogBytes);
     if (!catBlobRes.ok) {
       setStatus("error", formatIssues([catBlobRes.issue]));
       return;
     }
-    const bankBlobRes = getLocalAssetBlob(fileMap, bankRes.bank.path, "bank.path", PACK_LIMITS.bankBytes);
+    const bankBlobRes = getLocalAssetBlob(fileMap, checked.bank.path, "bank.path", PACK_LIMITS.bankBytes);
     if (!bankBlobRes.ok) {
       setStatus("error", formatIssues([bankBlobRes.issue]));
       return;
     }
     let spatialBytes: Uint8Array | null = null;
-    if (bankRes.bank.spatialPath) {
-      const spBlobRes = getLocalAssetBlob(fileMap, bankRes.bank.spatialPath, "bank.spatialPath", PACK_LIMITS.spatialBytes);
+    if (checked.bank.spatialPath) {
+      const spBlobRes = getLocalAssetBlob(fileMap, checked.bank.spatialPath, "bank.spatialPath", PACK_LIMITS.spatialBytes);
       if (!spBlobRes.ok) {
         setStatus("error", formatIssues([spBlobRes.issue]));
         return;
@@ -647,77 +813,11 @@ async function handleLocalFolderSelected(files: FileList): Promise<void> {
     const catalogBytes = new Uint8Array(await catBlobRes.blob.arrayBuffer());
     const bankBytes = new Uint8Array(await bankBlobRes.blob.arrayBuffer());
 
-    setStatus("info", "Validating local pack binaries in isolated worker...");
-    const parsed = await parsePackInIsolatedWorker({
-      expectedMode: "local",
+    await validateAndPromptLocalPack({
       manifestBytes,
       catalogBytes,
       bankBytes,
       spatialBytes,
-    });
-    if (!parsed.ok) {
-      setStatus("error", `Local pack failed validation: ${formatIssues(parsed.issues)}`);
-      return;
-    }
-
-    const packKey = `local:${crypto.randomUUID()}`;
-    const summary = buildConsentSummary(parsed.manifest, parsed.bank, {
-      packKey,
-      source: "local",
-      canonicalUrl: null,
-    });
-
-    clearStatus();
-    setBusy(false);
-    showConsent({
-      summary,
-      diff: null,
-      isUpdate: false,
-      initialActivate: true,
-      onConfirm: async (confirmedActivate) => {
-        setBusy(true);
-        setModalProgress("Saving verified pack to local IndexedDB...");
-        try {
-          const parsedArtOrigin = packArtOrigin(parsed.manifest);
-          const allowArt = parsedArtOrigin !== null;
-          const db = await openPackDb();
-          let rec: InstalledPackRecord;
-          try {
-            rec = await stageAndCommitValidatedPack(db, {
-              packKey,
-              source: "local",
-              canonicalUrl: null,
-              manifest: parsed.manifest,
-              bank: parsed.bank,
-              cardCount: parsed.cardCount,
-              consentedOrigins: [],
-              consentedMatchers: summary.twitchCategories,
-              artEnabled: allowArt,
-              approvedArtOrigin: allowArt ? parsedArtOrigin : null,
-              manifestBytes,
-              catalogBytes,
-              bankBytes,
-              spatialBytes,
-            });
-          } finally {
-            db.close();
-          }
-          const activated = shouldActivateAfterInstall({ activateAfter: confirmedActivate, enabled: rec.enabled });
-          if (activated) {
-            await setGlobalActivePackKey(rec.packKey);
-          }
-          hideConsent();
-          const isActiveNow = rec.enabled && (activated || currentActivePackKey === rec.packKey);
-          const activeNote = isActiveNow ? " Active now on YouTube & Twitch." : "";
-          setStatus("ok", `Installed local pack "${rec.displayName}" (${rec.cardCount.toLocaleString()} cards, ${formatBytes(rec.totalBytes)}).${activeNote}`);
-          await renderAll();
-        } catch (err) {
-          hideConsent();
-          setStatus("error", `Local install failed: ${String(err)}`);
-        } finally {
-          setBusy(false);
-        }
-      },
     });
   } finally {
     folderInput.value = "";
@@ -802,7 +902,7 @@ function renderPackCard(pack: InstalledPackRecord): HTMLElement {
   titleWrap.appendChild(
     makeEl("p", {
       className: "pack-sub",
-      text: `${pack.packId} · v${pack.version} · ${pack.cardCount.toLocaleString()} cards · ${formatBytes(pack.totalBytes)} · ${pack.source === "local" ? "Local folder" : "HTTPS"}`,
+      text: `${pack.packId} · v${pack.version} · ${pack.cardCount.toLocaleString()} cards · ${formatBytes(pack.totalBytes)} · ${pack.source === "local" ? "Local pack" : "HTTPS"}`,
     }),
   );
   top.appendChild(titleWrap);
@@ -986,7 +1086,7 @@ async function renderAll(): Promise<void> {
     packListEl.appendChild(
       makeEl("p", {
         className: "empty-note",
-        text: "No game packs installed yet. Pick any Reference Pack below to install in 1 click, or load a local folder.",
+        text: "No game packs installed yet. Pick any Reference Pack below to install in 1 click, or load a local .zip or folder.",
       }),
     );
   } else {
@@ -1025,10 +1125,71 @@ urlInput.addEventListener("keydown", (ev) => {
   }
 });
 
+zipInput.addEventListener("change", () => {
+  const file = zipInput.files?.item(0);
+  if (file) {
+    void handleLocalZipSelected(file);
+  }
+});
+
 folderInput.addEventListener("change", () => {
   if (folderInput.files) {
-    void handleLocalFolderSelected(folderInput.files);
+    void handleLocalFolderFiles(Array.from(folderInput.files));
   }
+});
+
+let dragDepth = 0;
+const hasDraggedFiles = (ev: DragEvent): boolean =>
+  ev.dataTransfer !== null && Array.from(ev.dataTransfer.types).includes("Files");
+
+localDropzone.addEventListener("dragenter", (ev) => {
+  if (!hasDraggedFiles(ev)) return;
+  ev.preventDefault();
+  dragDepth += 1;
+  if (!busy) localDropzone.classList.add("is-dragover");
+});
+
+localDropzone.addEventListener("dragover", (ev) => {
+  if (!hasDraggedFiles(ev)) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) {
+    ev.dataTransfer.dropEffect = busy ? "none" : "copy";
+  }
+  if (!busy) localDropzone.classList.add("is-dragover");
+});
+
+localDropzone.addEventListener("dragleave", (ev) => {
+  if (!hasDraggedFiles(ev)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    localDropzone.classList.remove("is-dragover");
+  }
+});
+
+localDropzone.addEventListener("drop", (ev) => {
+  if (!hasDraggedFiles(ev)) return;
+  ev.preventDefault();
+  dragDepth = 0;
+  localDropzone.classList.remove("is-dragover");
+  if (busy) return;
+  const dt = ev.dataTransfer;
+  if (!dt) return;
+  const droppedFiles = Array.from(dt.files);
+  if (droppedFiles.length === 0) return;
+  const firstItem = dt.items?.[0];
+  const entry =
+    droppedFiles.length === 1 && firstItem && typeof firstItem.webkitGetAsEntry === "function"
+      ? firstItem.webkitGetAsEntry()
+      : null;
+  if (entry?.isDirectory) {
+    setStatus("error", "To import a folder, drag the files inside it or use Choose Local Pack Folder.");
+    return;
+  }
+  if (droppedFiles.length === 1 && isZipFile(droppedFiles[0]!)) {
+    void handleLocalZipSelected(droppedFiles[0]!);
+    return;
+  }
+  void handleLocalFolderFiles(droppedFiles);
 });
 
 browsePacksBtn.addEventListener("click", () => {
