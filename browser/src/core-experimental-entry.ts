@@ -107,18 +107,30 @@ export {
   warpQuadRgba,
 } from "./detector/quad.js";
 export {
+  DEFAULT_DINOV2_Q2_THRESHOLD,
+  encodeSpatialV1,
+  encodeSpatialV2,
+  type EncodeSpatialV1Input,
+  type EncodeSpatialV2Input,
   isSpatialIndex,
   parseSpatialHeader,
   parseSpatialIndex,
+  type QuantizedSpatialCards,
+  quantizeSpatialCards,
+  type QuantizeSpatialCardsOptions,
   SPATIAL_FORMAT_VERSION,
   SPATIAL_FORMAT_VERSION_V2,
   SPATIAL_KIND,
   SPATIAL_MAGIC_PREFIX,
+  SPATIAL_PRESETS,
   type SpatialBits,
   type SpatialCardStore,
   type SpatialHeader,
   type SpatialIndex,
+  type SpatialPresetName,
   type SpatialScale,
+  type SpatialScaleCells,
+  type SpatialScaleSpec,
 } from "./spatial/index.js";
 export { LazyRangeSpatialIndex, type LazySpatialOptions } from "./spatial/range-index.js";
 export {
