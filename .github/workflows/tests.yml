@@ -4,9 +4,10 @@
 # unrelated suites are skipped:
 # - `Lint` (ruff at the pinned requirements-lint.txt version) runs once, immediately (~15 s),
 #   whenever Python or packaging files change, instead of waiting for a 3-minute test shard.
-# - `Tests` on a normal pull request runs Python 3.12 in three shards (`--shard K/3`,
+# - `Tests` on a normal pull request runs Python 3.11 and 3.14 (oldest and newest supported
+#   versions, covering both pinned onnxruntime builds) in three shards each (`--shard K/3`,
 #   tests/shards.py), with pip and static ffmpeg cached. Pull requests that touch packaging,
-#   lock files or this workflow — plus every push to main and a weekly schedule — run all four
+#   lock files or this workflow (plus every push to main and a weekly schedule) run all four
 #   supported Python versions (3.11 to 3.14).
 # - Docs-only, browser-only or data-only pull requests run a fast `Repository checks` job
 #   (SPDX headers, doc links, hover-map anchors) instead of the full Python suite.
@@ -125,7 +126,7 @@ jobs:
   tests-3-12:
     name: Python ${{ matrix.python }}, part ${{ matrix.part }} of 3
     needs: scope
-    if: needs.scope.outputs.python == 'true'
+    if: needs.scope.outputs.all_versions == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -187,7 +188,7 @@ jobs:
   tests-3-11:
     name: Python ${{ matrix.python }}, part ${{ matrix.part }} of 3
     needs: scope
-    if: needs.scope.outputs.all_versions == 'true'
+    if: needs.scope.outputs.python == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -211,7 +212,7 @@ jobs:
   tests-3-14:
     name: Python ${{ matrix.python }}, part ${{ matrix.part }} of 3
     needs: scope
-    if: needs.scope.outputs.all_versions == 'true'
+    if: needs.scope.outputs.python == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

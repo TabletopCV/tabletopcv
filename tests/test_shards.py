@@ -98,10 +98,10 @@ def test_a_shard_that_names_no_part_stops_the_run_before_any_test():
 
 @pytest.mark.maintainer
 def test_the_tests_workflow_runs_every_part_of_every_version_and_gates_on_one_check():
-    """Each version's parts are one job: Python 3.12 runs on Python PRs, and all four versions
-    run on pushes to main, weekly schedules, and packaging/lockfile PRs. One final `Tests` gate
-    job waits on every job with `if: always()` so skipped scoped jobs never block a merge while
-    any failed or cancelled job fails the check."""
+    """Each version's parts are one job: Python 3.11 and 3.14 run on Python PRs, and all four
+    versions run on pushes to main, weekly schedules, and packaging/lockfile PRs. One final
+    `Tests` gate job waits on every job with `if: always()` so skipped scoped jobs never block a
+    merge while any failed or cancelled job fails the check."""
     text = (ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
     counts = re.findall(r"--shard \$\{\{ matrix\.part \}\}/(\d+)\n", text)
     assert len(counts) == 1
@@ -112,7 +112,7 @@ def test_the_tests_workflow_runs_every_part_of_every_version_and_gates_on_one_ch
     listed = ", ".join(str(part) for part in range(1, parts + 1))
     for version in VERSIONS:
         job = "tests-" + version.replace(".", "-")
-        cond = "needs.scope.outputs.python == 'true'" if version == "3.12" else "needs.scope.outputs.all_versions == 'true'"
+        cond = "needs.scope.outputs.python == 'true'" if version in ("3.11", "3.14") else "needs.scope.outputs.all_versions == 'true'"
         assert (f"  {job}:\n    name: Python ${{{{ matrix.python }}}}, part ${{{{ matrix.part }}}} of {parts}\n"
                 f"    needs: scope\n    if: {cond}\n"
                 f"    runs-on: ubuntu-latest\n    strategy:\n      fail-fast: false\n      matrix:\n"

@@ -1248,11 +1248,15 @@ def test_the_scope_scripts_route_pr_changes_accurately(tmp_path, tools):
     assert run_scope("tests.yml", tests_step, ["docs/guide.md"]) == {
         "lint": "false", "python": "false", "training": "false", "all_versions": "false",
     }
-    # Non-training Python PR runs lint + Python 3.12 only (no PyTorch, no 3.11/3.13/3.14).
+    # Non-training Python PR runs lint + Python 3.11 and 3.14 (no PyTorch, no 3.12/3.13).
     assert run_scope("tests.yml", tests_step, ["cardvision/try_game/run.py"]) == {
         "lint": "true", "python": "true", "training": "false", "all_versions": "false",
     }
-    # Augmentation/training PR runs lint + Python 3.12 + Training tests.
+    # Test-only PR also runs lint + Python 3.11 and 3.14 so compatibility breaks in mocks fail before merge.
+    assert run_scope("tests.yml", tests_step, ["tests/test_pack.py"]) == {
+        "lint": "true", "python": "true", "training": "false", "all_versions": "false",
+    }
+    # Augmentation/training PR runs lint + Python 3.11 and 3.14 + Training tests.
     assert run_scope("tests.yml", tests_step, ["cardvision/augment/crop.py"]) == {
         "lint": "true", "python": "true", "training": "true", "all_versions": "false",
     }
@@ -1281,14 +1285,30 @@ def test_the_scope_scripts_route_pr_changes_accurately(tmp_path, tools):
 
 def test_the_gate_jobs_pass_on_skipped_and_fail_on_failure_or_cancelled(tmp_path, tools):
     """Gate jobs accept skipped scoped jobs, but fail on any failure, cancellation or failed scope."""
+    text = (WORKFLOWS / "tests.yml").read_text(encoding="utf-8")
+    gate = text.split("\n  gate:\n", 1)[1].split("\n  balance:\n", 1)[0]
+    needs_match = re.search(r"^\s+needs:\s*\[([^\]]+)\]", gate, re.MULTILINE)
+    assert needs_match
+    needs_jobs = [job.strip() for job in needs_match.group(1).split(",")]
+    result_jobs = re.findall(r"([a-z0-9-]+)=\$\{\{\s*needs\.\1\.result\s*\}\}", gate)
+    assert result_jobs == needs_jobs
+
     script = steps_of("tests.yml")["Every selected check passed"]["run"]
-    ok = run_step(script, tmp_path, {**tools, "RESULTS": "scope=success lint=success repo-checks=skipped tests-3-12=success training=skipped"})
-    assert ok.returncode == 0, ok.stdout + ok.stderr
+    for ok_results in (
+        # Normal Python PR: 3.11 and 3.14 run, 3.12 and 3.13 are skipped.
+        "scope=success lint=success repo-checks=skipped tests-3-12=skipped tests-3-11=success tests-3-13=skipped tests-3-14=success training=skipped",
+        # Docs-only PR: repo-checks runs, all Python version jobs are skipped.
+        "scope=success lint=skipped repo-checks=success tests-3-12=skipped tests-3-11=skipped tests-3-13=skipped tests-3-14=skipped training=skipped",
+    ):
+        ok = run_step(script, tmp_path, {**tools, "RESULTS": ok_results})
+        assert ok.returncode == 0, ok.stdout + ok.stderr
     for bad in (
-        "scope=success lint=failure tests-3-12=success",
-        "scope=success lint=success tests-3-12=cancelled",
-        "scope=skipped lint=skipped tests-3-12=skipped",
-        "scope=failure lint=skipped tests-3-12=skipped",
+        "scope=success lint=failure tests-3-11=success tests-3-14=success",
+        "scope=success lint=success tests-3-11=failure tests-3-14=success",
+        "scope=success lint=success tests-3-11=success tests-3-14=failure",
+        "scope=success lint=success tests-3-11=cancelled tests-3-14=success",
+        "scope=skipped lint=skipped tests-3-11=skipped tests-3-14=skipped",
+        "scope=failure lint=skipped tests-3-11=skipped tests-3-14=skipped",
     ):
         done = run_step(script, tmp_path, {**tools, "RESULTS": bad})
         assert done.returncode != 0, bad
