@@ -12,8 +12,17 @@ declare namespace chrome {
       readonly origin?: string;
       readonly tab?: { readonly id?: number; readonly url?: string };
     }
+    interface ExtensionContext {
+      readonly contextType?: string;
+      readonly documentUrl?: string;
+      readonly tabId?: number;
+      readonly windowId?: number;
+    }
     function getURL(path: string): string;
     function getManifest(): { readonly version: string; readonly name: string };
+    const getContexts:
+      | ((filter: { contextTypes?: string[]; documentUrls?: string[] }) => Promise<ExtensionContext[]>)
+      | undefined;
     function sendMessage<T = unknown>(message: unknown): Promise<T>;
     const onInstalled: {
       addListener(fn: (details: { reason: string }) => void): void;
@@ -51,7 +60,9 @@ declare namespace chrome {
       readonly url?: string;
       readonly active?: boolean;
       readonly windowId?: number;
+      readonly status?: string;
     }
+    function get(tabId: number): Promise<Tab>;
     function query(queryInfo: { active?: boolean; currentWindow?: boolean; url?: string | string[] }): Promise<Tab[]>;
     function create(createProperties: { url: string; active?: boolean }): Promise<Tab>;
     function update(tabId: number, updateProperties: { url?: string; active?: boolean }): Promise<Tab>;
