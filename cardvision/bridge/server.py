@@ -178,7 +178,7 @@ class BridgeApp:
         }
 
     def _html_csp(self, *, allow_media: bool, frame_ancestors: str) -> str:
-        img_src = "img-src 'self' data:"
+        img_src = "img-src 'self' data: blob:" if allow_media else "img-src 'self' data:"
         if self.state.allowed_art_origin:
             img_src += f" {self.state.allowed_art_origin}"
         parts = [
@@ -309,6 +309,17 @@ class BridgeApp:
                 if method_upper != "GET":
                     raise _ApiError(405, "METHOD_NOT_ALLOWED", "use GET /v2/state")
                 return _json_response(200, self.state.v2_snapshot_event(), headers=api_headers)
+
+            if path == "/v1/chapters":
+                if method_upper != "GET":
+                    raise _ApiError(405, "METHOD_NOT_ALLOWED", "use GET /v1/chapters")
+                return _json_response(200, self.state.chapters_payload(), headers=api_headers)
+
+            if path == "/v1/operator/chapters/reset":
+                if method_upper != "POST":
+                    raise _ApiError(405, "METHOD_NOT_ALLOWED", "use POST /v1/operator/chapters/reset")
+                _same_origin_check(headers)
+                return _json_response(200, self.state.reset_chapters(), headers=api_headers)
 
             if path == "/v1/frame":
                 if method_upper != "POST":

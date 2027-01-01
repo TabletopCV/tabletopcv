@@ -52,6 +52,7 @@ from cardvision.infer.table_state import (
 from cardvision.infer.track_gate import TrackGate, TrackGateConfig, TrackGateStats, analyze_tracked_frame
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
 from cardvision.serve.loader import GameSlot
+from cardvision.serve.server import _format_timestamp
 
 EVENT_SCHEMA_VERSION = 1
 DEFAULT_FPS = 2.0
@@ -62,6 +63,7 @@ MAX_DECK_PRIOR_ITEMS = 512
 MAX_DECK_PRIOR_ITEM_LENGTH = 128
 MAX_EXCLUDE_RECTS = 16
 MAX_SUPPRESSED_ITEMS = 500
+MAX_CHAPTER_ENTRIES = 500
 MAX_T_SEC = 1e8
 MAX_SSE_SUBSCRIBERS = 64
 MAX_V2_EVENT_HISTORY = 512
@@ -277,6 +279,57 @@ class BridgeEventV1:
 
 
 @dataclass
+class ChapterAppearance:
+    """Per-session first/last appearance record for one recognized card."""
+
+    card_id: str
+    name: str
+    t_first_sec: float
+    t_last_sec: float
+    sightings: int = 1
+    best_score: float = 0.0
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "cardId": self.card_id,
+            "name": self.name,
+            "tFirstSec": round(self.t_first_sec, 3),
+            "tLastSec": round(self.t_last_sec, 3),
+            "sightings": self.sightings,
+            "bestScore": round(self.best_score, 4),
+        }
+
+
+def format_bridge_chapters(appearances: Sequence[ChapterAppearance]) -> str:
+    """Format session card appearances as strictly ascending YouTube chapter lines.
+
+    Returns an empty string when there are no appearances. When appearances exist,
+    the output always begins with a single ``0:00`` line (folding cards rounded to
+    ``0:00`` into ``0:00 Match start, ...``) and merges cards sharing the same
+    rounded second with ``, ``.
+    """
+    if not appearances:
+        return ""
+    buckets: dict[int, list[str]] = {}
+    for app in sorted(appearances, key=lambda a: (a.t_first_sec, a.card_id)):
+        sec = max(0, int(round(app.t_first_sec)))
+        raw_label = (app.name or app.card_id).replace("\r", " ").replace("\n", " ").strip()
+        label = raw_label or app.card_id
+        bucket = buckets.setdefault(sec, [])
+        if label not in bucket:
+            bucket.append(label)
+
+    lines: list[str] = []
+    if 0 in buckets:
+        lines.append(f"0:00 Match start, {', '.join(buckets.pop(0))}")
+    else:
+        lines.append("0:00 Match start")
+    for sec in sorted(buckets):
+        lines.append(f"{_format_timestamp(sec)} {', '.join(buckets[sec])}")
+    return "\n".join(lines)
+
+
+@dataclass
 class _TrackMeta:
     card_id: str | None = None
     angle_deg: float = 0.0
@@ -355,6 +408,9 @@ class BridgeState:
         self._lock = threading.Lock()
         self._seq = 0
         self._started_mono = time.monotonic()
+        self._chapter_start_mono: float | None = None
+        self._chapter_generation: int = 0
+        self._chapter_entries: dict[str, ChapterAppearance] = {}
         self._last_t_sec: float | None = None
         self._frame_count = 0
         self._frame_width = 0
@@ -799,9 +855,14 @@ class BridgeState:
             with self._lock:
                 if t_sec is not None:
                     resolved_t = float(t_sec)
+                    chapter_t = resolved_t
                 else:
                     elapsed = max(0.0, frame_started_mono - self._started_mono)
                     resolved_t = elapsed if self._last_t_sec is None else max(elapsed, self._last_t_sec + 0.05)
+                    if self._chapter_start_mono is None:
+                        self._chapter_start_mono = frame_started_mono
+                    chapter_t = max(0.0, frame_started_mono - self._chapter_start_mono)
+                chapter_gen = self._chapter_generation
                 deck_prior = tuple(self._deck_prior) if self._deck_prior else None
                 allowlist_boost = self._allowlist_boost
                 exclude_rects = self._exclude_rects or None
@@ -948,6 +1009,7 @@ class BridgeState:
 
                 cards_out: list[dict[str, Any]] = []
                 newly_entered_for_spotlight: list[dict[str, Any]] = []
+                chapter_hits: list[tuple[str, str, float]] = []
 
                 for snap in admitted_tracks:
                     meta = self._track_meta.get(snap.track_id)
@@ -1099,6 +1161,10 @@ class BridgeState:
                         "artAttributionUrl": art_attr_url,
                     }
                     cards_out.append(card_entry)
+                    if not card_entry["held"] and obs_card is not None:
+                        chapter_hits.append(
+                            (str(card_entry["cardId"]), str(card_entry["name"]), float(card_entry["score"]))
+                        )
 
                     if not meta.entered_emitted:
                         meta.entered_emitted = True
@@ -1108,6 +1174,35 @@ class BridgeState:
                 cards_out.sort(key=lambda c: (-c["firstSeenSec"], -c["score"], c["cardId"]))
                 self._cards = cards_out
                 self._hands = hands_out
+
+                if self._chapter_generation == chapter_gen:
+                    seen_chapter_ids: set[str] = set()
+                    for cid, cname, cscore in chapter_hits:
+                        existing = self._chapter_entries.get(cid)
+                        if existing is None:
+                            if len(self._chapter_entries) >= MAX_CHAPTER_ENTRIES:
+                                continue
+                            self._chapter_entries[cid] = ChapterAppearance(
+                                card_id=cid,
+                                name=cname,
+                                t_first_sec=chapter_t,
+                                t_last_sec=chapter_t,
+                                sightings=1,
+                                best_score=cscore,
+                            )
+                            seen_chapter_ids.add(cid)
+                        else:
+                            if chapter_t < existing.t_first_sec:
+                                existing.t_first_sec = chapter_t
+                            if chapter_t > existing.t_last_sec:
+                                existing.t_last_sec = chapter_t
+                            if cscore > existing.best_score:
+                                existing.best_score = cscore
+                            if cname and existing.name == existing.card_id and cname != cid:
+                                existing.name = cname
+                            if cid not in seen_chapter_ids:
+                                existing.sightings += 1
+                                seen_chapter_ids.add(cid)
 
                 if self._auto_spotlight and newly_entered_for_spotlight:
                     eligible = [
@@ -1201,6 +1296,37 @@ class BridgeState:
                 v1_snap = self._next_event_locked("table.snapshot", self._snapshot_payload_locked(), now_wall)
                 self._publish_events_locked([v1_snap])
         return v1_snap, v2_snap
+
+    def chapters_payload(self) -> dict[str, Any]:
+        """Return session chapter appearances and YouTube chapter text, excluding suppressed cards."""
+        with self._lock:
+            visible = [
+                entry
+                for cid, entry in self._chapter_entries.items()
+                if cid not in self._suppressed
+            ]
+            visible.sort(key=lambda a: (a.t_first_sec, a.card_id))
+            return {
+                "schemaVersion": EVENT_SCHEMA_VERSION,
+                "game": self.slot.game,
+                "count": len(visible),
+                "chaptersText": format_bridge_chapters(visible),
+                "appearances": [entry.to_json() for entry in visible],
+            }
+
+    def reset_chapters(self) -> dict[str, Any]:
+        """Clear recorded session chapters and reset the live chapter elapsed clock."""
+        with self._lock:
+            self._chapter_generation += 1
+            self._chapter_entries.clear()
+            self._chapter_start_mono = None
+            return {
+                "schemaVersion": EVENT_SCHEMA_VERSION,
+                "reset": True,
+                "count": 0,
+                "chaptersText": "",
+                "appearances": [],
+            }
 
     def spotlight(
         self,
