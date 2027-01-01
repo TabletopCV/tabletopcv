@@ -22,7 +22,8 @@ weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v33_960x544-int8w.onnx
   zero-API Web Worker with a 15-second watchdog before touching IndexedDB.
 - **Zero-scroll Pack Manager (`manager.html`):** Places **Installed Packs** at the top with a 1-click
   **Active Game** selector, followed by a built-in **Reference Packs** 1-click grid and compact
-  **Custom URL** (with clear button and auto-clear) + **Load Local Folder** (`<input webkitdirectory>`).
+  **Custom URL** (with clear button and auto-clear) + **Load Local Pack (.zip or Folder)**
+  (direct `.zip` import with drag-and-drop and `<input webkitdirectory>` folder picker).
   Every remote or local install opens a centered native `<dialog>` Consent Card modal showing
   resolved origins, card art host opt-in, inline download/SHA-256 progress, and re-prompting on
   origin/matcher/art-host changes.
@@ -71,7 +72,7 @@ npm run fetch-weights
 ```
 
 2. Build the unpacked Chrome extension (`extension/dist/`) and optional Chrome Web Store ZIP
-   (`extension/dist-cache/tabletopcv-mode-a-0.2.0-store.zip`):
+   (`extension/dist-cache/tabletopcv-mode-a-0.3.0-store.zip`):
 
 ```bash
 cd extension

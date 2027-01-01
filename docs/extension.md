@@ -20,13 +20,14 @@ Viewers load any community or local game via a portable **`tabletopcv-pack.json`
 
 1. Build a pack either in the browser with no CLI at
    <https://tabletop.cv/studio/#build> (drop your card images, download a Hosted Pack `.zip` to
-   publish on free CORS-enabled HTTPS hosting such as GitHub Pages or Hugging Face, or unzip it
-   for a local folder), or from your `tabletopcv try` output with the CLI:
+   load directly into the extension or publish on free CORS-enabled HTTPS hosting such as GitHub
+   Pages or Hugging Face), or from your `tabletopcv try` output with the CLI:
    ```bash
    tabletopcv pack build --release "$GAME/cardvision-try" --out "$GAME/my-game-pack"
    tabletopcv pack verify "$GAME/my-game-pack"
    ```
-2. Open the extension's full-tab **Pack Manager**, choose **Load local folder** or **Add pack
+2. Open the extension's full-tab **Pack Manager**, choose **Load Local Pack (.zip or Folder)**
+   (or drag and drop a `.zip` archive) or **Add pack
    by HTTPS URL** (verified against SHA-256 hashes, byte caps, CORS `*`, and an origin consent
    card before saving to IndexedDB), and enable your game.
 3. Hover cards on YouTube or Twitch. The extension bundles zero publisher artwork and requests

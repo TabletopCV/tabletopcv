@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Chrome Web Store Reviewer Notes: TabletopCV `v0.2.0` (Mode A)
+# Chrome Web Store Reviewer Notes: TabletopCV `v0.3.0` (Mode A)
 
 > Copy-pasteable reviewer walkthrough and pre-submission checklist for the Mode A
-> `v0.2.0` Chrome Web Store submission.
+> `v0.3.0` Chrome Web Store submission.
 
 ## 1. Reviewer Walkthrough (Works 100% Offline & Without GPU)
 
@@ -38,19 +38,20 @@ URLs, browsing history, or analytics are ever transmitted to any server.**
      disclosed **Card Art Host** (fetched directly with `referrerpolicy="no-referrer"` once the pack
      is approved, and re-prompted if an update changes the art host), and inline download/SHA-256
      progress;
-   - **Custom URL & Local Folder**:
+   - **Custom URL & Local Pack (.zip or Folder)**:
      - **Add Pack by HTTPS URL** (fetches a user-supplied JSON manifest and binary embedding bank
        over HTTPS with CORS enforcement, streamed byte caps, SHA-256 verification, and the same
        centered Consent Card modal);
-     - **Load Local Folder** (loads an offline Pack v1 folder built in the browser studio or with
-       the open-source CLI `tabletopcv pack build`);
+     - **Load Local Pack (.zip or Folder)** (loads an offline Pack v1 `.zip` archive or unpacked
+       folder via file picker or drag-and-drop, built in the browser studio or with the open-source
+       CLI `tabletopcv pack build`);
    - a quiet **Offline self-test** link in the footer opening `toy-table.html`.
 
 ### Step C: YouTube Hover Test (Sticky Active Pack & In-Player Drawer)
 
 1. Install one of the built-in Reference Packs (such as **Riftbound**, **Magic: The Gathering**,
    **Pokémon TCG**, **Disney Lorcana**, **One Piece**, or **Yu-Gi-Oh!**) in Pack Manager (Step B),
-   or load your own local pack folder.
+   or load your own local `.zip` pack or folder.
 2. Open a matching gameplay video on YouTube, then click the **TabletopCV** toolbar icon (or click
    the collapsible right-edge handle on the video player / press `Alt+Shift+T`) to confirm your
    active pack is selected (TabletopCV never silently activates on YouTube videos from video titles;

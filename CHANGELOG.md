@@ -9,6 +9,55 @@ break the public surface; this file names each break and how to migrate.
 
 ## [Unreleased]
 
+## [0.26.0] - 2027-01-01
+
+Adds cross-track re-identification and hand/discard transitions to Level 2 `TableStateV2`, ports
+the full deterministic `TableStateV2` reducer and `BoardGraph` removal/snapshot parity to browser
+TypeScript under `@tabletopcv/core/experimental`, adds a browser-side single-pass `CVSPAT`
+`spatial.bin` binary writer and `buildBrowserPack` integration, adds cached SHA-256-verified
+remote HTTPS `--pack` URL support across `tabletopcv serve`, `tabletopcv bridge`, and
+`tabletopcv events`, adds local video clip and photo rehearsal plus monotonic YouTube chapters to
+the OBS `/desk` UI, ships Chrome Mode A Extension `0.3.0` with hardened zero-dependency `.zip`
+pack import and drag-and-drop in Pack Manager, and hardens HTTPS pack fetches with global IP
+pinning plus MV3 extension tab deduplication.
+
+**Changes that may need action:** None. Default `v0.25.0` universal weights and `universal-v0.24`
+banks and Game Packs remain unchanged and fully compatible with zero re-embedding or re-downloads.
+
+### Added
+
+- **Cross-track re-ID and hand/discard transitions in Level 2 `TableStateV2` (`cardvision/infer/table_state.py`, `cardvision/infer/events_cli.py`):**
+  - Added bounded retirement-pool cross-track identity re-linking (`DEFAULT_REID_MAX_AGE_SEC`, `DEFAULT_REID_MAX_RETIRED`), hand-proximity transition classification (`hand_to_board`, `hand_pickup`), and decaying discard-spot tracking (`discard_confirm_window_sec`, `discard_stale_sec`) to `TableStateV2` and `tabletopcv events`.
+- **Browser TypeScript `TableStateV2` reducer and `BoardGraph` parity (`browser/src/table-state.ts`, `browser/src/board-graph.ts`, `browser/src/detector/quad.ts`, `@tabletopcv/core/experimental`):**
+  - Ported the pure deterministic `TableStateV2` causal reducer (`TableStateV2`, `TableLayout`, `SeatSpec`, `suggestLayout`, `eventsToJsonl`, `tableEventV2ToJsonl`, and exact IEEE-754 half-to-even rounding), `BoardGraph` removal records and snapshots, and quad orientation helpers to TypeScript with cross-runtime Python/Node JSONL parity tests.
+- **Browser single-pass `spatial.bin` writer and pack builder integration (`browser/src/spatial/writer.ts`, `browser/src/bank-writer.ts`, `browser/src/embedder.ts`, `@tabletopcv/core`, `@tabletopcv/core/experimental`):**
+  - Added pure TypeScript `CVSPAT\0\x01` and multi-scale `CVSPAT\0\x02` binary spatial index encoders (`encodeSpatialV1`, `encodeSpatialV2`, `quantizeSpatialCards`) matching `cardvision/spatial/index.py` bit for bit, exposed spatial source layer names on `Embedder`, and integrated memory-safe single-pass `spatial.bin` generation into `buildBrowserPack` with finite-value, header-size, and byte-cap validation.
+- **Cached SHA-256-verified remote HTTPS `--pack` support (`cardvision/pack/remote_cache.py`, `cardvision/serve/`, `cardvision/bridge/`, `cardvision/infer/events_cli.py`, `docs/serve.md`, `docs/bridge.md`):**
+  - Enabled passing HTTPS Game Pack v1 manifest URLs directly to `tabletopcv serve --pack`, `tabletopcv bridge --pack`, and `tabletopcv events --pack`, backed by a lock-serialized local cache (`--pack-cache-dir`, `--refresh-packs`, `TABLETOPCV_PACK_CACHE_DIR`) with atomic commit/rollback, symlink refusal, schema and size validation of manifests, and SHA-256 verification of catalogs, banks, and optional spatial indexes.
+- **OBS `/desk` local clip/photo rehearsal and session YouTube chapters (`cardvision/bridge/ui.py`, `cardvision/bridge/state.py`, `cardvision/bridge/server.py`, `docs/bridge.md`):**
+  - Added local video clip and photo drag-and-drop and file-picker rehearsal directly inside the `tabletopcv bridge` `/desk` UI with off-DOM decode probing before touching active capture or chapters, Play/Pause/Loop/Stop controls, mutual exclusion with Browser Camera, and `/desk`-scoped `blob:` media CSP.
+  - Added monotonic session YouTube chapters (`GET /v1/chapters`, same-origin `POST /v1/operator/chapters/reset`, copy and JSON download in `/desk`) with generation-guarded reset concurrency.
+- **Chrome Mode A Extension `0.3.0` direct `.zip` pack import (`extension/src/zip-reader.ts`, `extension/src/manager.ts`, `extension/static/manager.html`, `extension/static/manager.css`, `extension/README.md`, `docs/cws-reviewer-notes.md`):**
+  - Added a zero-dependency streaming ZIP Pack v1 reader supporting STORE and `DecompressionStream("deflate-raw")` DEFLATE with streaming inflation caps, IEEE CRC-32 validation, traversal/symlink/encryption/ZIP64 rejection, macOS metadata skipping, single-folder unwrap, and manifest-first extraction.
+  - Upgraded Pack Manager to **Load Local Pack (.zip or Folder)** with a keyboard-accessible dropzone so viewers can load Studio or CLI `.zip` packs directly without unzipping first.
+
+### Changed
+
+- **Browser dev tooling (`browser/package.json`, `browser/package-lock.json`):**
+  - Bumped `oxlint` in `browser/` from `1.99.0` to `1.100.0`.
+
+### Fixed
+
+- **Level 2 Z-stack separation and corner hand-hold locking (`cardvision/infer/board_graph.py`, `cardvision/infer/track_gate.py`, `browser/src/board-graph.ts`):**
+  - Separated high-motion Z-stack card landings from underlying tracks and allowed light corner hand holds to lock cleanly across Python `BoardGraph` and `TrackGate` and TypeScript `BoardGraph`.
+- **MV3 extension tab deduplication (`extension/src/background.ts`):**
+  - Serialized `focusOrOpenExtensionPage` per target page and discovered open extension tabs through `chrome.runtime.getContexts` without requiring the `tabs` permission.
+
+### Security
+
+- **Global IP pinning for remote HTTPS pack fetches (`cardvision/pack/verify.py`):**
+  - Pinned resolved global unicast IPs when establishing HTTPS connections in `fetch_https_verified`, blocking DNS-to-private-IP, loopback, link-local, site-local IPv6, and DNS-rebinding SSRF targets while preserving normalized IDNA `Host` and TLS SNI verification.
+
 ## [0.25.0] - 2026-12-31
 
 Upgrades the default universal detector to 4-corner `Quad-S v3.3` (`yolox_s_quad_v33_960x544-int8w.onnx`,
@@ -2772,7 +2821,8 @@ Initial public release.
 - The browser runtime, the labeling tool and a hosted demo.
 - Apache-2.0 code and weights, CC BY 4.0 labels.
 
-[Unreleased]: https://github.com/TabletopCV/tabletopcv/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/TabletopCV/tabletopcv/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/TabletopCV/tabletopcv/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/TabletopCV/tabletopcv/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/ryangswe/tabletopcv/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...v0.23.0
