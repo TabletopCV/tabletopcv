@@ -420,6 +420,7 @@ def test_in_track_card_moved_vs_inplace_rotation_and_jitter() -> None:
     assert moved[0].payload["fromSeat"] == "A"
     assert moved[0].payload["toSeat"] == "B"
     assert moved[0].payload["distShortEdges"] >= 0.60
+    assert moved[0].payload["transition"] == "board_to_board"
 
 
 def test_suggest_layout_rejects_low_voter_rested_and_ambiguous() -> None:
@@ -696,3 +697,592 @@ def test_set_layout_refreshes_current_cards_and_drops_out_of_roi() -> None:
     assert in_card.seat is None
     assert in_card.relative_angle_deg is None
     assert in_card.settled is False
+
+
+def test_cross_track_reid_fast_drag_and_same_frame_break() -> None:
+    from cardvision.infer.board_graph import RemovedTrackRecord
+
+    fw, fh = 1920, 1080
+    reducer = TableStateV2(TableLayout.preset("2p_lr"))
+
+    # Settle T1 in Seat A.
+    reducer.step(
+        _step(0, 0.0, [_make_snap(0, 0.0, "T1", card_id="OGN-001", name="Alpha", cx=380.0, cy=540.0, angle_deg=90.0)]),
+        frame_size=(fw, fh),
+    )
+    reducer.step(
+        _step(1, 0.5, [_make_snap(1, 0.5, "T1", card_id="OGN-001", name="Alpha", cx=380.0, cy=540.0, angle_deg=90.0)]),
+        frame_size=(fw, fh),
+    )
+
+    # Fast drag breaks T1 (removed with reason="clear") and spawns T2 in Seat B on a later frame.
+    r_left = reducer.step(
+        _step(
+            2,
+            1.0,
+            [],
+            removed_tracks=(RemovedTrackRecord(track_id="T1", reason="clear", last_seen_t=0.5, locked_card_id="OGN-001"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    left_evs = [e for e in r_left.events if e.kind == "card.left"]
+    assert len(left_evs) == 1 and left_evs[0].payload["instanceId"] == "1:1"
+    assert "transition" not in left_evs[0].payload
+
+    r_relink = reducer.step(
+        _step(3, 2.5, [_make_snap(3, 2.5, "T2", card_id="OGN-001", name="Alpha", cx=1500.0, cy=540.0, angle_deg=-90.0)]),
+        frame_size=(fw, fh),
+    )
+    entered = [e for e in r_relink.events if e.kind == "card.entered"]
+    moved = [e for e in r_relink.events if e.kind == "card.moved"]
+    assert len(entered) == 1 and len(moved) == 1
+    assert entered[0].payload["instanceId"] == "1:2"
+    assert entered[0].payload["relinked"] is True
+    assert entered[0].payload["fromTrackId"] == "T1"
+    assert entered[0].payload["previousInstanceId"] == "1:1"
+    assert entered[0].payload["gapMs"] == 1500
+    assert entered[0].payload["transition"] == "board_to_board"
+    assert entered[0].seq < moved[0].seq
+    assert moved[0].payload["instanceId"] == "1:2"
+    assert moved[0].payload["trackId"] == "T2"
+    assert moved[0].payload["fromTrackId"] == "T1"
+    assert moved[0].payload["previousInstanceId"] == "1:1"
+    assert moved[0].payload["relinked"] is True
+    assert moved[0].payload["fromSeat"] == "A"
+    assert moved[0].payload["toSeat"] == "B"
+    assert moved[0].payload["gapMs"] == 1500
+    assert moved[0].payload["transition"] == "board_to_board"
+    assert moved[0].payload["distShortEdges"] > 10.0
+
+    # Settling T2 at its new location must not emit a duplicate intra-track card.moved.
+    r_settle = reducer.step(
+        _step(4, 3.0, [_make_snap(4, 3.0, "T2", card_id="OGN-001", name="Alpha", cx=1500.0, cy=540.0, angle_deg=-90.0)]),
+        frame_size=(fw, fh),
+    )
+    assert not any(e.kind == "card.moved" for e in r_settle.events)
+
+    # Same-frame break (T2 removed and T3 spawned on the same step) chains monotonically to 1:3.
+    r_same = reducer.step(
+        _step(
+            5,
+            3.5,
+            [_make_snap(5, 3.5, "T3", card_id="OGN-001", name="Alpha", cx=380.0, cy=300.0, angle_deg=90.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="T2", reason="clear", last_seen_t=3.0, locked_card_id="OGN-001"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    same_moved = [e for e in r_same.events if e.kind == "card.moved"]
+    assert len(same_moved) == 1
+    assert same_moved[0].payload["instanceId"] == "1:3"
+    assert same_moved[0].payload["previousInstanceId"] == "1:2"
+    assert same_moved[0].payload["fromTrackId"] == "T2"
+    assert same_moved[0].payload["gapMs"] == 0
+
+
+def test_cross_track_reid_hand_occlusion_timeout_in_place() -> None:
+    from cardvision.infer.board_graph import RemovedTrackRecord
+
+    fw, fh = 1920, 1080
+    reducer = TableStateV2(TableLayout.preset("solo"))
+    reducer.step(_step(0, 0.0, [_make_snap(0, 0.0, "T1", card_id="C1", cx=600.0, cy=500.0)]), frame_size=(fw, fh))
+    hand = (0.28, 0.40, 0.10, 0.15)
+    r_left = reducer.step(
+        _step(
+            1,
+            5.5,
+            [],
+            removed_tracks=(RemovedTrackRecord(track_id="T1", reason="timeout", last_seen_t=0.0, locked_card_id="C1"),),
+        ),
+        frame_size=(fw, fh),
+        hands=(hand,),
+    )
+    left = [e for e in r_left.events if e.kind == "card.left"][0]
+    assert left.payload["reason"] == "timeout"
+    assert left.payload["transition"] == "hand_pickup"
+
+    # Reappears at the same spot within reid_max_age_sec: relinks cleanly without claiming board_to_board.
+    r_back = reducer.step(
+        _step(2, 7.0, [_make_snap(2, 7.0, "T2", card_id="C1", cx=602.0, cy=501.0)]),
+        frame_size=(fw, fh),
+    )
+    entered = [e for e in r_back.events if e.kind == "card.entered"][0]
+    moved = [e for e in r_back.events if e.kind == "card.moved"][0]
+    assert entered.payload["relinked"] is True
+    assert entered.payload["previousInstanceId"] == "1:1"
+    assert "transition" not in entered.payload
+    assert moved.payload["relinked"] is True
+    assert moved.payload["distShortEdges"] < 0.60
+    assert "transition" not in moved.payload
+
+
+def test_cross_track_reid_duplicate_copies_and_ambiguity_safety() -> None:
+    from cardvision.infer.board_graph import RemovedTrackRecord
+
+    fw, fh = 1000, 1000
+    reducer = TableStateV2(TableLayout.preset("2p_lr"))
+
+    # Two live copies of the same card simultaneously.
+    reducer.step(
+        _step(
+            0,
+            0.0,
+            [
+                _make_snap(0, 0.0, "T1", card_id="DUP", name="Rune", cx=200.0, cy=300.0, angle_deg=90.0),
+                _make_snap(0, 0.0, "T2", card_id="DUP", name="Rune", cx=200.0, cy=700.0, angle_deg=90.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    # Only T2 departs; T1 remains live.
+    reducer.step(
+        _step(
+            1,
+            0.5,
+            [_make_snap(1, 0.5, "T1", card_id="DUP", name="Rune", cx=200.0, cy=300.0, angle_deg=90.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="T2", reason="clear", last_seen_t=0.0, locked_card_id="DUP"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    # T3 appears on the right: must relink ONLY to retired 1:2 (T2), never touching live 1:1 (T1).
+    r_dup = reducer.step(
+        _step(
+            2,
+            1.0,
+            [
+                _make_snap(2, 1.0, "T1", card_id="DUP", name="Rune", cx=200.0, cy=300.0, angle_deg=90.0),
+                _make_snap(2, 1.0, "T3", card_id="DUP", name="Rune", cx=800.0, cy=700.0, angle_deg=-90.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    by_tid = {c.track_id: c for c in r_dup.cards}
+    assert by_tid["T1"].instance_id == "1:1"
+    assert by_tid["T3"].instance_id == "1:3"
+    mv = [e for e in r_dup.events if e.kind == "card.moved"]
+    assert len(mv) == 1 and mv[0].payload["previousInstanceId"] == "1:2" and mv[0].payload["fromTrackId"] == "T2"
+
+    # Two retired copies at equidistant positions: arriving equidistant track must refuse to guess.
+    ambig = TableStateV2(TableLayout.preset("solo"))
+    ambig.step(
+        _step(
+            0,
+            0.0,
+            [
+                _make_snap(0, 0.0, "A1", card_id="DUP", cx=200.0, cy=500.0),
+                _make_snap(0, 0.0, "A2", card_id="DUP", cx=800.0, cy=500.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    ambig.step(
+        _step(
+            1,
+            0.5,
+            [],
+            removed_tracks=(
+                RemovedTrackRecord(track_id="A1", reason="clear", last_seen_t=0.0, locked_card_id="DUP"),
+                RemovedTrackRecord(track_id="A2", reason="clear", last_seen_t=0.0, locked_card_id="DUP"),
+            ),
+        ),
+        frame_size=(fw, fh),
+    )
+    r_tie = ambig.step(
+        _step(2, 1.0, [_make_snap(2, 1.0, "A3", card_id="DUP", cx=500.0, cy=500.0)]),
+        frame_size=(fw, fh),
+    )
+    assert not any(e.kind == "card.moved" for e in r_tie.events)
+    assert "relinked" not in [e for e in r_tie.events if e.kind == "card.entered"][0].payload
+
+    # Same two retired copies, unambiguous arrival right next to A1 (0.02 vs 0.58) relinks to A1.
+    r_clear = ambig.step(
+        _step(3, 1.5, [_make_snap(3, 1.5, "A4", card_id="DUP", cx=220.0, cy=500.0)]),
+        frame_size=(fw, fh),
+    )
+    clear_mv = [e for e in r_clear.events if e.kind == "card.moved"]
+    assert len(clear_mv) == 1 and clear_mv[0].payload["fromTrackId"] == "A1"
+
+    # Two simultaneous arrivals competing for a single retired copy must both refuse to guess.
+    comp = TableStateV2(TableLayout.preset("solo"))
+    comp.step(_step(0, 0.0, [_make_snap(0, 0.0, "C1", card_id="DUP", cx=200.0, cy=500.0)]), frame_size=(fw, fh))
+    comp.step(
+        _step(1, 0.5, [], removed_tracks=(RemovedTrackRecord(track_id="C1", reason="clear", last_seen_t=0.0, locked_card_id="DUP"),)),
+        frame_size=(fw, fh),
+    )
+    r_comp = comp.step(
+        _step(
+            2,
+            1.0,
+            [
+                _make_snap(2, 1.0, "C2", card_id="DUP", cx=220.0, cy=500.0),
+                _make_snap(2, 1.0, "C3", card_id="DUP", cx=780.0, cy=500.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    assert not any(e.kind == "card.moved" for e in r_comp.events)
+
+
+def test_cross_track_reid_rejects_replaced_discard_face_hidden_roi_ttl_and_opt_out() -> None:
+    from cardvision.infer.board_graph import RemovedTrackRecord
+
+    fw, fh = 1000, 1000
+
+    # 1. Replaced card does not enter re-ID pool; repeated distinct replacements detect discard spot.
+    disc = TableStateV2(TableLayout.preset("solo"))
+    disc.step(_step(0, 0.0, [_make_snap(0, 0.0, "D1", card_id="CARD-A", cx=850.0, cy=700.0)]), frame_size=(fw, fh))
+    r_rep1 = disc.step(
+        _step(
+            1,
+            3.5,
+            [_make_snap(1, 3.5, "D2", card_id="CARD-B", cx=852.0, cy=702.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="D1", reason="replaced", last_seen_t=0.0, locked_card_id="CARD-A"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    left1 = [e for e in r_rep1.events if e.kind == "card.left"][0]
+    assert left1.payload["reason"] == "replaced"
+    assert "transition" not in left1.payload  # first replacement alone is not yet a discard pile
+
+    # Fresh CARD-A played elsewhere must NOT relink to buried CARD-A.
+    r_fresh_a = disc.step(
+        _step(
+            2,
+            4.0,
+            [
+                _make_snap(2, 4.0, "D2", card_id="CARD-B", cx=852.0, cy=702.0),
+                _make_snap(2, 4.0, "D3", card_id="CARD-A", cx=300.0, cy=400.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    assert not any(e.kind == "card.moved" for e in r_fresh_a.events)
+
+    # Second distinct replacement at the same pile spot confirms discard spot and emits board_to_discard.
+    r_rep2 = disc.step(
+        _step(
+            3,
+            7.5,
+            [
+                _make_snap(3, 7.5, "D4", card_id="CARD-C", cx=851.0, cy=701.0),
+                _make_snap(3, 7.5, "D3", card_id="CARD-A", cx=300.0, cy=400.0),
+            ],
+            removed_tracks=(RemovedTrackRecord(track_id="D2", reason="replaced", last_seen_t=4.0, locked_card_id="CARD-B"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    left2 = [e for e in r_rep2.events if e.kind == "card.left"][0]
+    assert left2.payload["reason"] == "replaced"
+    assert left2.payload["transition"] == "board_to_discard"
+
+    # Moving D3 (via fast-drag break) onto the confirmed discard spot tags board_to_discard.
+    disc.step(
+        _step(
+            4,
+            8.0,
+            [_make_snap(4, 8.0, "D4", card_id="CARD-C", cx=851.0, cy=701.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="D3", reason="clear", last_seen_t=7.5, locked_card_id="CARD-A"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    r_to_disc = disc.step(
+        _step(
+            5,
+            8.5,
+            [
+                _make_snap(5, 8.5, "D4", card_id="CARD-C", cx=851.0, cy=701.0),
+                _make_snap(5, 8.5, "D5", card_id="CARD-A", cx=850.0, cy=700.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    mv_disc = [e for e in r_to_disc.events if e.kind == "card.moved"][0]
+    assert mv_disc.payload["relinked"] is True
+    assert mv_disc.payload["transition"] == "board_to_discard"
+
+    # Intra-track move of a live card onto the confirmed discard spot also tags board_to_discard.
+    intra = TableStateV2(TableLayout.preset("solo"))
+    intra.step(_step(0, 0.0, [_make_snap(0, 0.0, "X1", card_id="A", cx=850.0, cy=700.0)]), frame_size=(fw, fh))
+    intra.step(
+        _step(
+            1,
+            3.5,
+            [_make_snap(1, 3.5, "X2", card_id="A", cx=850.0, cy=700.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="X1", reason="replaced", last_seen_t=0.0, locked_card_id="A"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    # Replacing the same card_id twice must not confirm a discard spot yet.
+    r_same_rep = intra.step(
+        _step(
+            2,
+            7.0,
+            [_make_snap(2, 7.0, "X3", card_id="C", cx=850.0, cy=700.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="X2", reason="replaced", last_seen_t=3.5, locked_card_id="A"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    assert "transition" not in [e for e in r_same_rep.events if e.kind == "card.left"][0].payload
+    # Replacing a distinct second card_id confirms the discard spot.
+    r_dist_rep = intra.step(
+        _step(
+            3,
+            10.5,
+            [
+                _make_snap(3, 10.5, "X4", card_id="D", cx=850.0, cy=700.0),
+                _make_snap(3, 10.5, "M1", card_id="MOVE", cx=200.0, cy=300.0),
+            ],
+            removed_tracks=(RemovedTrackRecord(track_id="X3", reason="replaced", last_seen_t=7.0, locked_card_id="C"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    assert [e for e in r_dist_rep.events if e.kind == "card.left"][0].payload["transition"] == "board_to_discard"
+    intra.step(
+        _step(4, 11.0, [_make_snap(4, 11.0, "M1", card_id="MOVE", cx=200.0, cy=300.0)]),
+        frame_size=(fw, fh),
+    )
+    intra.step(
+        _step(5, 11.5, [_make_snap(5, 11.5, "M1", card_id="MOVE", cx=850.0, cy=700.0)]),
+        frame_size=(fw, fh),
+    )
+    r_intra = intra.step(
+        _step(6, 12.0, [_make_snap(6, 12.0, "M1", card_id="MOVE", cx=850.0, cy=700.0)]),
+        frame_size=(fw, fh),
+    )
+    intra_mv = [e for e in r_intra.events if e.kind == "card.moved"]
+    assert len(intra_mv) == 1 and intra_mv[0].payload["transition"] == "board_to_discard"
+
+    # 2. face_hidden and roi_excluded never enter the re-ID pool.
+    excl = TableStateV2(TableLayout.preset("solo", exclude_rects=((0.60, 0.60, 0.30, 0.30),)))
+    excl.step(
+        _step(
+            0,
+            0.0,
+            [
+                _make_snap(0, 0.0, "F1", card_id="FH", cx=200.0, cy=200.0),
+                _make_snap(0, 0.0, "R1", card_id="EX", cx=200.0, cy=400.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    excl.step(
+        _step(
+            1,
+            0.5,
+            [_make_snap(1, 0.5, "R1", card_id="EX", cx=750.0, cy=750.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="F1", reason="face_hidden", last_seen_t=0.0, locked_card_id="FH"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    r_no_relink = excl.step(
+        _step(
+            2,
+            1.0,
+            [
+                _make_snap(2, 1.0, "F2", card_id="FH", cx=220.0, cy=200.0),
+                _make_snap(2, 1.0, "R2", card_id="EX", cx=220.0, cy=400.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    assert not any(e.kind == "card.moved" for e in r_no_relink.events)
+
+    # 3. TTL expiration strictly follows media clock t_ms.
+    ttl = TableStateV2(TableLayout.preset("solo"), config=TableStateConfig(reid_max_age_sec=3.0))
+    ttl.step(_step(0, 0.0, [_make_snap(0, 0.0, "T1", card_id="C1", cx=200.0, cy=200.0)]), frame_size=(fw, fh))
+    ttl.step(
+        _step(1, 1.0, [], removed_tracks=(RemovedTrackRecord(track_id="T1", reason="clear", last_seen_t=0.0, locked_card_id="C1"),)),
+        frame_size=(fw, fh),
+    )
+    r_exp = ttl.step(_step(2, 4.001, [_make_snap(2, 4.001, "T2", card_id="C1", cx=500.0, cy=500.0)]), frame_size=(fw, fh))
+    assert not any(e.kind == "card.moved" for e in r_exp.events)
+
+    # 4. reid_enabled=False disables cross-track re-ID completely.
+    off = TableStateV2(TableLayout.preset("solo"), config=TableStateConfig(reid_enabled=False))
+    off.step(_step(0, 0.0, [_make_snap(0, 0.0, "T1", card_id="C1", cx=200.0, cy=200.0)]), frame_size=(fw, fh))
+    off.step(
+        _step(1, 0.5, [], removed_tracks=(RemovedTrackRecord(track_id="T1", reason="clear", last_seen_t=0.0, locked_card_id="C1"),)),
+        frame_size=(fw, fh),
+    )
+    r_off = off.step(_step(2, 1.0, [_make_snap(2, 1.0, "T2", card_id="C1", cx=500.0, cy=500.0)]), frame_size=(fw, fh))
+    assert not any(e.kind == "card.moved" for e in r_off.events)
+
+    # 5. Bounded retirement pool evicts oldest entries cleanly.
+    cap = TableStateV2(TableLayout.preset("solo"), config=TableStateConfig(reid_max_retired=1))
+    cap.step(
+        _step(
+            0,
+            0.0,
+            [
+                _make_snap(0, 0.0, "K1", card_id="OLD", cx=200.0, cy=200.0),
+                _make_snap(0, 0.0, "K2", card_id="NEW", cx=400.0, cy=200.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    cap.step(
+        _step(
+            1,
+            0.5,
+            [_make_snap(1, 0.5, "K2", card_id="NEW", cx=400.0, cy=200.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="K1", reason="clear", last_seen_t=0.0, locked_card_id="OLD"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    cap.step(
+        _step(
+            2,
+            1.0,
+            [],
+            removed_tracks=(RemovedTrackRecord(track_id="K2", reason="clear", last_seen_t=0.5, locked_card_id="NEW"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    r_cap = cap.step(
+        _step(
+            3,
+            1.5,
+            [
+                _make_snap(3, 1.5, "K3", card_id="OLD", cx=220.0, cy=200.0),
+                _make_snap(3, 1.5, "K4", card_id="NEW", cx=420.0, cy=200.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+    )
+    cap_mv = [e for e in r_cap.events if e.kind == "card.moved"]
+    assert len(cap_mv) == 1 and cap_mv[0].payload["cardId"] == "NEW"
+
+
+def test_cross_track_reid_epoch_purge_on_discontinuity_and_reset() -> None:
+    from cardvision.infer.board_graph import RemovedTrackRecord
+
+    fw, fh = 1000, 1000
+    reducer = TableStateV2(TableLayout.preset("solo"))
+    reducer.step(_step(0, 0.0, [_make_snap(0, 0.0, "T1", card_id="C1", cx=200.0, cy=200.0)]), frame_size=(fw, fh))
+    reducer.step(
+        _step(1, 0.5, [], removed_tracks=(RemovedTrackRecord(track_id="T1", reason="clear", last_seen_t=0.0, locked_card_id="C1"),)),
+        frame_size=(fw, fh),
+    )
+    r_disc = reducer.step(
+        _step(2, 1.0, [_make_snap(2, 1.0, "T2", card_id="C1", cx=210.0, cy=200.0)], discontinuity=True),
+        frame_size=(fw, fh),
+    )
+    assert r_disc.epoch == 2
+    assert not any(e.kind == "card.moved" for e in r_disc.events)
+
+    reducer.step(
+        _step(3, 1.5, [], removed_tracks=(RemovedTrackRecord(track_id="T2", reason="clear", last_seen_t=1.0, locked_card_id="C1"),)),
+        frame_size=(fw, fh),
+    )
+    reducer.reset(t_sec=2.0)
+    r_after = reducer.step(
+        _step(4, 2.5, [_make_snap(4, 2.5, "T3", card_id="C1", cx=210.0, cy=200.0)]),
+        frame_size=(fw, fh),
+    )
+    assert r_after.epoch == 3
+    assert not any(e.kind == "card.moved" for e in r_after.events)
+
+
+def test_hand_to_board_and_hand_pickup_transitions_and_config_validation() -> None:
+    from cardvision.infer.board_graph import RemovedTrackRecord
+
+    fw, fh = 1000, 1000
+    reducer = TableStateV2(TableLayout.preset("solo"))
+    hand_near = (0.12, 0.42, 0.08, 0.16)
+
+    # Arrival near hand emits transition="hand_to_board".
+    r_in = reducer.step(
+        _step(0, 0.0, [_make_snap(0, 0.0, "H1", card_id="C1", cx=250.0, cy=500.0, w=60.0, h=88.0)]),
+        frame_size=(fw, fh),
+        hands=(hand_near,),
+    )
+    assert [e for e in r_in.events if e.kind == "card.entered"][0].payload["transition"] == "hand_to_board"
+
+    # Arrival far from hands omits transition instead of guessing.
+    r_far = reducer.step(
+        _step(
+            1,
+            0.5,
+            [
+                _make_snap(1, 0.5, "H1", card_id="C1", cx=250.0, cy=500.0, w=60.0, h=88.0),
+                _make_snap(1, 0.5, "H2", card_id="C2", cx=800.0, cy=200.0, w=60.0, h=88.0),
+            ],
+        ),
+        frame_size=(fw, fh),
+        hands=(hand_near,),
+    )
+    assert "transition" not in [e for e in r_far.events if e.kind == "card.entered"][0].payload
+
+    # Departure after recent hand proximity (within window, even if hand already withdrew) emits hand_pickup.
+    r_out = reducer.step(
+        _step(
+            2,
+            1.5,
+            [_make_snap(2, 1.5, "H2", card_id="C2", cx=800.0, cy=200.0, w=60.0, h=88.0)],
+            removed_tracks=(RemovedTrackRecord(track_id="H1", reason="clear", last_seen_t=0.5, locked_card_id="C1"),),
+        ),
+        frame_size=(fw, fh),
+    )
+    assert [e for e in r_out.events if e.kind == "card.left"][0].payload["transition"] == "hand_pickup"
+
+    # Config validation rejects bad re-ID / transition settings.
+    for kwargs in (
+        {"reid_enabled": "yes"},
+        {"reid_max_age_sec": -0.1},
+        {"reid_max_age_sec": float("nan")},
+        {"reid_max_retired": -1},
+        {"reid_max_retired": True},
+        {"hand_proximity_margin": 0.6},
+        {"hand_proximity_window_sec": -1.0},
+        {"discard_spot_radius_short_edges": 0.0},
+        {"discard_min_replacements": 1},
+        {"discard_min_replacements": False},
+    ):
+        with pytest.raises(ValueError):
+            TableStateConfig(**kwargs)
+
+
+def test_board_graph_back_flicker_and_unstack_keep_table_state_stable() -> None:
+    fw, fh = 1000, 1000
+    g = BoardGraph(BoardGraphConfig(empty_remove_sec=1.0, replacement_clear_sec=3.0, settle_frames_needed=2))
+    reducer = TableStateV2(TableLayout.preset("solo"))
+
+    def obs(idx: int, cid: str, q: Quad, *, cls: int = 0, accepted: bool = True) -> BoardObservation:
+        return BoardObservation(
+            det_index=idx,
+            box=_aabb(q),
+            det_score=0.95,
+            cls=cls,
+            quad=q,
+            orientation=0,
+            top_candidates=(BoardCandidate(identity=cid, card_id=cid, name=cid, similarity=0.92),),
+            top1_sim=0.92,
+            margin=0.25,
+            raw_accepted=accepted,
+            glare_frac=0.0,
+            sharpness=0.9,
+            haze_contrast=0.8,
+            motion_score=0.0,
+        )
+
+    q_a = _rotated_quad(300.0, 500.0, 63.0, 88.0, 0.0)
+    q_b = _rotated_quad(302.0, 502.0, 63.0, 88.0, 0.0)
+    all_evs = []
+    for f, (t, oblist) in enumerate([
+        (0.0, [obs(0, "CARD-A", q_a)]),
+        (0.5, [obs(0, "CARD-A", q_a)]),
+        # Single-frame cls=back flicker: must NOT trigger card.left or cross-track re-ID churn.
+        (1.0, [obs(0, "CARD-A", q_a, cls=1, accepted=False)]),
+        (1.5, [obs(0, "CARD-A", q_a)]),
+        # Temporary Z-stack burial under CARD-B, then unstack back to CARD-A before replacement_clear_sec.
+        (2.0, [obs(0, "CARD-B", q_b)]),
+        (2.5, [obs(0, "CARD-B", q_b)]),
+        (3.0, [obs(0, "CARD-A", q_a)]),
+    ]):
+        bs = g.step(t, oblist)
+        ts = reducer.step(bs, frame_size=(fw, fh))
+        all_evs.extend(ts.events)
+
+    assert not any(e.kind == "card.left" and e.payload["cardId"] == "CARD-A" for e in all_evs)
+    assert not any(e.kind == "card.moved" and e.payload.get("relinked") for e in all_evs)
+    a_cards = [c for c in reducer.cards if c.card_id == "CARD-A"]
+    assert len(a_cards) == 1 and a_cards[0].instance_id == "1:1"

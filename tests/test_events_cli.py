@@ -318,6 +318,7 @@ def test_events_cli_deterministic_jsonl_roi_decklist_summary_and_stdout(monkeypa
     assert summary["frames"] == 4
     assert summary["events"] == len(events)
     assert summary["uniqueCards"] == 2
+    assert summary["relinkedMoves"] == 0
     assert summary["layout"] == "2p_lr"
     assert summary["tableRoi"] == [0.14, 0.02, 0.72, 0.96]
     assert summary["excludeRects"] == [[0.0, 0.0, 0.1, 0.15]]
