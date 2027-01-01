@@ -77,6 +77,22 @@ export function quadTiltDeg(quad: Quad): number {
   return folded <= -45 ? 45 : folded;
 }
 
+/** Unsigned long-edge axis angle in `[0, 180)` degrees for modulo-180 rotation checks. */
+export function quadAxisAngleDeg(quad: Quad): number {
+  const q = canonicalizeQuad(quad, true);
+  let dx = q[2][0] - q[1][0] + (q[3][0] - q[0][0]);
+  let dy = q[2][1] - q[1][1] + (q[3][1] - q[0][1]);
+  if (Math.hypot(dx, dy) < 1e-9) {
+    dx = q[2][0] - q[1][0];
+    dy = q[2][1] - q[1][1];
+    if (Math.hypot(dx, dy) < 1e-9) return 0;
+  }
+  const raw = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const deg = ((raw % 180) + 180) % 180;
+  if (deg >= 180 || deg === 0) return 0;
+  return deg;
+}
+
 /**
  * Signed clockwise angle in `(-180, 180]` degrees of a card's printed top edge from frame-up.
  * Mirrors Python `cardvision/detect/quad.py#card_up_angle_deg`: `canonicalizeQuad(quad, true)`
@@ -110,6 +126,36 @@ export function cardUpAngleDeg(quad: Quad, look = 0): number {
   if (deg <= -180) deg = 180;
   else if (deg > 180) deg -= 360;
   return deg === 0 ? 0 : deg;
+}
+
+function roundHalfEven2(value: number): number {
+  const scaled = value * 100;
+  const floored = Math.floor(scaled);
+  const diff = scaled - floored;
+  let rounded: number;
+  if (diff < 0.5) rounded = floored;
+  else if (diff > 0.5) rounded = floored + 1;
+  else rounded = floored % 2 === 0 ? floored : floored + 1;
+  const out = rounded / 100;
+  return out === 0 ? 0 : out;
+}
+
+/**
+ * Rounded card-up angle in `(-180, 180]` with quarter-turn fallback when `quad` is `null`.
+ * Mirrors Python `cardvision/detect/quad.py#fold_angle_deg`.
+ */
+export function foldAngleDeg(quad: Quad | null, look = 0): number {
+  let total: number;
+  if (quad !== null) {
+    total = roundHalfEven2(cardUpAngleDeg(quad, look));
+  } else {
+    const raw = Math.trunc(look) * 90;
+    total = ((raw % 360) + 360) % 360;
+    if (total > 180) total -= 360;
+    total = roundHalfEven2(total);
+  }
+  if (total <= -180) return 180;
+  return total === 0 ? 0 : total;
 }
 
 /** Rotated rectangle `{ cx, cy, w, h, angle }` derived from a 4-corner quad. */

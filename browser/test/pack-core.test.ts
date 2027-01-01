@@ -252,7 +252,9 @@ describe("@tabletopcv/core npm package", () => {
     expect(info).toBeDefined();
     expect(info!.filename).toBe(`tabletopcv-core-${expectedVersion}.tgz`);
     expect(info!.size).toBeGreaterThan(10_000);
-    expect(info!.size).toBeLessThan(400_000);
+    // Bound covers core, wasm, jspi, experimental (including TableStateV2), and internal bundles
+    // while catching accidental binary or WASM leaks.
+    expect(info!.size).toBeLessThan(450_000);
     const packedPaths = new Set(info!.files.map((f) => f.path));
     expect(packedPaths.has("dist/core.js")).toBe(true);
     expect(packedPaths.has("dist/wasm/core.js")).toBe(true);

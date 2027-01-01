@@ -913,4 +913,98 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     expect(sAdj.byDetIndex.get(1)!.state).toBe("TENTATIVE");
     expect(sAdj.byDetIndex.get(1)!.lockedCardId).toBeNull();
   });
+
+  it("emits removedTracks reasons, axis-rotation resets, and TableStateV2 snapshot fields", () => {
+    const rotQuad = (cx: number, cy: number, w: number, h: number, deg: number): readonly [
+      readonly [number, number],
+      readonly [number, number],
+      readonly [number, number],
+      readonly [number, number],
+    ] => {
+      const rad = (deg * Math.PI) / 180;
+      const ca = Math.cos(rad);
+      const sa = Math.sin(rad);
+      const hw = w * 0.5;
+      const hh = h * 0.5;
+      const pts = [
+        [-hw, -hh],
+        [hw, -hh],
+        [hw, hh],
+        [-hw, hh],
+      ].map(([x, y]) => [cx + x! * ca - y! * sa, cy + x! * sa + y! * ca] as const);
+      return [pts[0]!, pts[1]!, pts[2]!, pts[3]!];
+    };
+    const aabb = (q: ReturnType<typeof rotQuad>): readonly [number, number, number, number] => {
+      const xs = q.map((p) => p[0]);
+      const ys = q.map((p) => p[1]);
+      const x0 = Math.min(...xs);
+      const y0 = Math.min(...ys);
+      return [x0, y0, Math.max(...xs) - x0, Math.max(...ys) - y0];
+    };
+    const mk = (
+      detIndex: number,
+      cid: string,
+      q: ReturnType<typeof rotQuad>,
+      cls = 0,
+      accepted = true,
+      look = 0,
+    ): BoardObservation => ({
+      detIndex,
+      box: aabb(q),
+      detScore: 0.95,
+      cls,
+      quad: q,
+      orientation: look,
+      topCandidates: [{ identity: cid, cardId: cid, name: cid, similarity: 0.9 }],
+      top1Sim: 0.9,
+      margin: 0.25,
+      rawAccepted: accepted,
+      glareFrac: 0,
+      sharpness: 0.9,
+      hazeContrast: 0.8,
+      motionScore: 0,
+    });
+
+    const g = new BoardGraph({ emptyRemoveSec: 1.0, replacementClearSec: 0.5, settleFramesNeeded: 2 });
+    const qUp = rotQuad(200, 200, 63, 88, 0);
+    const qRot25 = rotQuad(200, 200, 63, 88, 25);
+
+    const s0 = g.step(0, [mk(0, "CARD-1", qUp)]);
+    expect(s0.tracks[0]!.settledQuad).toEqual(qUp);
+    expect(s0.tracks[0]!.observedLook).toBe(0);
+    expect(s0.tracks[0]!.observedMatchesLock).toBe(true);
+
+    const s1 = g.step(0.5, [mk(0, "CARD-1", qRot25)]);
+    expect(s1.tracks[0]!.state).toBe("MOVING");
+    expect(s1.tracks[0]!.settledQuad).toEqual(qUp);
+
+    g.step(1.0, [mk(0, "CARD-1", qRot25)]);
+    const s3 = g.step(1.5, [mk(0, "CARD-1", qRot25)]);
+    expect(s3.tracks[0]!.state).toBe("VISIBLE");
+    expect(s3.tracks[0]!.settledQuad).toEqual(qRot25);
+
+    // Single-frame back flicker holds without face_hidden; second confirms face_hidden.
+    const sf1 = g.step(2.0, [mk(0, "CARD-1", qRot25, 1, false)]);
+    expect(sf1.removedTracks).toEqual([]);
+    const sf2 = g.step(2.5, [mk(0, "CARD-1", qRot25, 1, false)]);
+    expect(sf2.removedTracks.some((r) => r.trackId === "T1" && r.reason === "face_hidden")).toBe(true);
+
+    // Replaced removal emits reason="replaced".
+    const sr0 = g.step(3.0, [mk(0, "CARD-A", qUp)]);
+    const repId = sr0.tracks[0]!.trackId;
+    g.step(3.5, [mk(0, "CARD-B", qUp)]);
+    const sr2 = g.step(4.2, [mk(0, "CARD-B", qUp)]);
+    expect(sr2.removedTracks.some((r) => r.trackId === repId && r.reason === "replaced")).toBe(true);
+
+    // Clear removal emits reason="clear"; discontinuity emits reason="discontinuity".
+    const blank = solidFrame(640, 360, [0, 0, 0]);
+    g.step(4.7, [], blank);
+    const sc = g.step(6.0, [], blank);
+    expect(sc.removedTracks.some((r) => r.reason === "clear")).toBe(true);
+
+    const sd0 = g.step(6.5, [mk(0, "CARD-C", qUp)]);
+    const sd1 = g.step(20.0, []);
+    expect(sd1.discontinuity).toBe(true);
+    expect(sd1.removedTracks.some((r) => r.trackId === sd0.tracks[0]!.trackId && r.reason === "discontinuity")).toBe(true);
+  });
 });

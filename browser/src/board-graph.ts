@@ -9,11 +9,12 @@
 
 import type { Quad } from "./boxes.js";
 import type { Frame } from "./detector/detector.js";
-import { quadCoverFrac, quadTiltDeg } from "./detector/quad.js";
+import { quadAxisAngleDeg, quadCoverFrac, quadTiltDeg } from "./detector/quad.js";
 import { DISCONTINUITY_FORWARD_SEC, type FrameAnalysis, isDiscontinuity } from "./pipeline.js";
 
 export type BoardTrackState = "TENTATIVE" | "VISIBLE" | "MOVING" | "OCCLUDED_BY" | "MISSING" | "REMOVED";
 export type TrackProvenance = "observed" | "carried" | "backfilled";
+export type RemovedTrackReason = "clear" | "timeout" | "replaced" | "face_hidden" | "discontinuity";
 
 export const DETECTOR_HAND_CLASS = 2;
 const ASSIGN_INF = 1e6;
@@ -199,6 +200,20 @@ export interface TrackSnapshot {
   readonly motionScore: number;
   readonly propagatedBackward: boolean;
   readonly detIndex: number | null;
+  readonly settledBox: readonly [number, number, number, number];
+  readonly settledQuad: Quad | null;
+  readonly observedLook: number | null;
+  readonly observedMatchesLock: boolean;
+}
+
+/** Departure record for a track removed or hidden during `BoardGraph.step`. */
+export interface RemovedTrackRecord {
+  readonly trackId: string;
+  readonly reason: RemovedTrackReason;
+  readonly lastSeenT: number;
+  readonly lockedCardId: string | null;
+  readonly lockedIdentity: string | null;
+  readonly cls: number;
 }
 
 export interface BoardStepResult {
@@ -207,6 +222,7 @@ export interface BoardStepResult {
   readonly discontinuity: boolean;
   readonly tracks: readonly TrackSnapshot[];
   readonly byDetIndex: ReadonlyMap<number, TrackSnapshot>;
+  readonly removedTracks: readonly RemovedTrackRecord[];
 }
 
 /** Compatible with `browser/demo/inspector-core.ts#BoardTrackHint`. */
@@ -893,8 +909,22 @@ export class BoardGraph {
     this.discontinuityFrames.clear();
   }
 
-  private markRemoved(tr: InternalTrack): void {
+  private markRemoved(
+    tr: InternalTrack,
+    reason: RemovedTrackReason = "clear",
+    stepRemoved?: RemovedTrackRecord[],
+  ): void {
     if (tr.state === "REMOVED") return;
+    if (stepRemoved && (this.config.includeBacks || tr.cls === 0)) {
+      stepRemoved.push({
+        trackId: tr.trackId,
+        reason,
+        lastSeenT: tr.lastSeenT,
+        lockedCardId: tr.lockedCardId,
+        lockedIdentity: tr.lockedIdentity,
+        cls: tr.cls,
+      });
+    }
     tr.state = "REMOVED";
     tr.occludedBy = [];
     tr.occludedByTrackIds = [];
@@ -1463,13 +1493,14 @@ export class BoardGraph {
     }
     const frameSize: readonly [number, number] | null =
       opts?.frameSize ?? (curLuma ? [curLuma.srcWidth, curLuma.srcHeight] : null);
+    const stepRemoved: RemovedTrackRecord[] = [];
     const discontinuity =
       opts?.checkDiscontinuity !== false &&
       this.lastT !== null &&
       isDiscontinuity(this.lastT, tSec, this.config.discontinuityForwardSec);
     if (discontinuity) {
       for (const tr of this.tracks.values()) {
-        if (tr.state !== "REMOVED") this.markRemoved(tr);
+        if (tr.state !== "REMOVED") this.markRemoved(tr, "discontinuity", stepRemoved);
       }
       this.prevLuma = null;
       if (this.config.clearMatchSeenOnDiscontinuity) {
@@ -1688,6 +1719,7 @@ export class BoardGraph {
       if (!ro) continue;
       const obs = ro.obs;
       const prevSeenT = tr.lastSeenT;
+      const prevQuad = tr.quad;
       tr.ageFrames += 1;
       tr.seenFrames += 1;
       tr.missFrames = 0;
@@ -1715,6 +1747,16 @@ export class BoardGraph {
         tr.pendingFlipStreak = 0;
         tr.occludedSinceT = null;
         tr.quad = obs.quad ?? null;
+        if (tr.cls === 0 && !this.config.includeBacks) {
+          stepRemoved.push({
+            trackId: tr.trackId,
+            reason: "face_hidden",
+            lastSeenT: prevSeenT,
+            lockedCardId: tr.lockedCardId,
+            lockedIdentity: tr.lockedIdentity,
+            cls: 0,
+          });
+        }
         tr.cls = ro.cls;
         tr.flipEpoch += 1;
         tr.lockedIdentity = null;
@@ -1749,11 +1791,19 @@ export class BoardGraph {
       const shortS = Math.max(20, Math.min(tr.box[2], tr.box[3]));
       const dtSec = Math.max(0.05, Math.min(2.0, tSec - prevSeenT));
       const velFrac = Math.hypot(ocx - tcx, ocy - tcy) / shortS / (dtSec / REF_STEP_DT_SEC);
-      const arPrev = tr.box[2] / Math.max(1, tr.box[3]);
-      const arNow = obs.box[2] / Math.max(1, obs.box[3]);
-      const aspectFlip = (arPrev < 0.92 && arNow > 1.08) || (arPrev > 1.08 && arNow < 0.92);
+      let axisRot = false;
+      if (obs.quad && prevQuad) {
+        const da = ((Math.abs(quadAxisAngleDeg(obs.quad) - quadAxisAngleDeg(prevQuad)) % 180) + 180) % 180;
+        axisRot = Math.min(da, 180 - da) >= 18;
+      }
+      let aspectFlip = false;
+      if (!obs.quad || !prevQuad) {
+        const arPrev = tr.box[2] / Math.max(1, tr.box[3]);
+        const arNow = obs.box[2] / Math.max(1, obs.box[3]);
+        aspectFlip = (arPrev < 0.92 && arNow > 1.08) || (arPrev > 1.08 && arNow < 0.92);
+      }
 
-      const alphaBox = velFrac > 0.08 || aspectFlip ? 0.75 : 0.35;
+      const alphaBox = velFrac > 0.08 || aspectFlip || axisRot ? 0.75 : 0.35;
       tr.box = [
         alphaBox * obs.box[0] + (1 - alphaBox) * tr.box[0],
         alphaBox * obs.box[1] + (1 - alphaBox) * tr.box[1],
@@ -1767,7 +1817,11 @@ export class BoardGraph {
         if (ntid !== undefined && ntid !== tid) occNeighbors.push(`T${ntid}`);
       }
       const isHandCovered = ro.handCoverFrac >= this.config.handCoverThresh;
-      const isMoving = velFrac > this.config.moveVelFrac || aspectFlip || ro.motionScore >= this.config.motionHandThresh;
+      const isMoving =
+        velFrac > this.config.moveVelFrac ||
+        aspectFlip ||
+        axisRot ||
+        ro.motionScore >= this.config.motionHandThresh;
       const isHeavyOverlap = ro.overlapFrac >= this.config.partialOccThresh;
 
       if (isMoving) {
@@ -1833,7 +1887,12 @@ export class BoardGraph {
           this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
         } else if (tr.state === "TENTATIVE") {
           this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
-          if (tr.lockedIdentity !== null || tr.cls !== 0) tr.state = "VISIBLE";
+          if (tr.lockedIdentity !== null || tr.cls !== 0) {
+            tr.state = "VISIBLE";
+            tr.settledBox = [obs.box[0], obs.box[1], obs.box[2], obs.box[3]];
+            tr.settledQuad = obs.quad ?? null;
+            tr.settledThumb = boxThumb8x8(obs.box, curLuma);
+          }
         } else if (tr.lockedIdentity === null) {
           this.updateBelief(tr, ro, tSec, frameSize, frameNewlySeen);
         }
@@ -1848,7 +1907,7 @@ export class BoardGraph {
       tr.ageFrames += 1;
       tr.missFrames += 1;
       if (tr.state === "TENTATIVE" && tr.missFrames >= 2) {
-        this.markRemoved(tr);
+        this.markRemoved(tr, "clear", stepRemoved);
         continue;
       }
 
@@ -1904,7 +1963,7 @@ export class BoardGraph {
           tr.occlusionReasons = ["CARD"];
           tr.emptySinceT = null;
         } else {
-          this.markRemoved(tr);
+          this.markRemoved(tr, directlyReplaced ? "replaced" : "timeout", stepRemoved);
         }
       } else if (coveringHand) {
         if (tr.occludedSinceT === null) tr.occludedSinceT = tSec;
@@ -1915,7 +1974,7 @@ export class BoardGraph {
           tr.occlusionReasons = ["HAND"];
           tr.emptySinceT = null;
         } else {
-          this.markRemoved(tr);
+          this.markRemoved(tr, "timeout", stepRemoved);
         }
       } else if (localMotion >= this.config.motionHandThresh * 0.75) {
         if (tr.occludedSinceT === null) tr.occludedSinceT = tSec;
@@ -1926,7 +1985,7 @@ export class BoardGraph {
           tr.occlusionReasons = ["MOTION"];
           tr.emptySinceT = null;
         } else {
-          this.markRemoved(tr);
+          this.markRemoved(tr, "timeout", stepRemoved);
         }
       } else if (thumbNow && tr.settledThumb && patchDiff < this.config.patchStillThresh && missSec <= this.config.blinkMaxSec) {
         if (tr.occludedSinceT === null) tr.occludedSinceT = tSec;
@@ -1938,7 +1997,7 @@ export class BoardGraph {
       } else {
         if (tr.emptySinceT === null) tr.emptySinceT = tSec;
         if (tSec - tr.emptySinceT >= this.config.emptyRemoveSec) {
-          this.markRemoved(tr);
+          this.markRemoved(tr, "clear", stepRemoved);
         } else {
           if (tr.occludedSinceT === null) tr.occludedSinceT = tSec;
           tr.state = "MISSING";
@@ -1961,6 +2020,9 @@ export class BoardGraph {
       if (tr.state === "REMOVED" || (!this.config.includeBacks && tr.cls !== 0)) continue;
       const ro = tidToRo.get(tid);
       const obs = ro?.obs ?? null;
+      const obsTopIdent = obs && ro && ro.topCandidates.length > 0 ? ro.topCandidates[0]!.identity : null;
+      const observedMatchesLock =
+        obs !== null && tr.lockedIdentity !== null && obsTopIdent === tr.lockedIdentity;
       const snap: TrackSnapshot = {
         frameIndex: fIdx,
         tSec,
@@ -1988,6 +2050,10 @@ export class BoardGraph {
         motionScore: ro ? ro.motionScore : boxMotionLuma(tr.settledBox, prevLuma, curLuma),
         propagatedBackward: false,
         detIndex: obs ? obs.detIndex : null,
+        settledBox: [tr.settledBox[0], tr.settledBox[1], tr.settledBox[2], tr.settledBox[3]],
+        settledQuad: tr.settledQuad,
+        observedLook: obs ? (obs.orientation ?? null) : null,
+        observedMatchesLock,
       };
       if (this.config.recordHistory) {
         tr.history.push(snap);
@@ -2010,7 +2076,7 @@ export class BoardGraph {
     for (const ident of frameNewlySeen) this.matchSeen.add(ident);
     this.lastT = tSec;
     this.prevLuma = curLuma;
-    return { frameIndex: fIdx, tSec, discontinuity, tracks: snaps, byDetIndex: byDet };
+    return { frameIndex: fIdx, tSec, discontinuity, tracks: snaps, byDetIndex: byDet, removedTracks: stepRemoved };
   }
 
   private resolveOcclusionCycles(tidToRo: ReadonlyMap<number, ResolvedObs>): void {
@@ -2061,6 +2127,7 @@ export class BoardGraph {
       const histCopy: TrackSnapshot[] = tr.history.map((s) => ({
         ...s,
         box: [...s.box] as [number, number, number, number],
+        settledBox: [...s.settledBox] as [number, number, number, number],
         occludedBy: [...s.occludedBy],
         occludedByTrackIds: [...s.occludedByTrackIds],
         occlusionReasons: [...s.occlusionReasons],
@@ -2139,6 +2206,10 @@ export class BoardGraph {
             motionScore: 0,
             propagatedBackward: true,
             detIndex: null,
+            settledBox: anchorBox,
+            settledQuad: anchorQuad,
+            observedLook: null,
+            observedMatchesLock: false,
           });
         }
       }
