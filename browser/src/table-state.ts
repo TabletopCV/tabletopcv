@@ -9,7 +9,13 @@
 
 import type { BoardStepResult, BoardTrackState, TrackSnapshot } from "./board-graph.js";
 import type { Quad } from "./boxes.js";
-import { canonicalizeQuad, foldAngleDeg, polygonArea, quadCoverFrac } from "./detector/quad.js";
+import {
+  canonicalizeQuad,
+  foldAngleDeg,
+  polygonArea,
+  quadCoverFrac,
+  roundHalfEven,
+} from "./detector/quad.js";
 
 export const TABLE_EVENT_SCHEMA_VERSION = 2;
 export const DEFAULT_TAP_FOLD_DEG = 55.0;
@@ -62,23 +68,10 @@ const VALID_LAYOUTS: ReadonlySet<string> = new Set([
   "unset",
 ]);
 
-function roundHalfEven(value: number, decimals: number): number {
-  const factor = 10 ** decimals;
-  const scaled = value * factor;
-  const floored = Math.floor(scaled);
-  const diff = scaled - floored;
-  let rounded: number;
-  if (diff < 0.5) rounded = floored;
-  else if (diff > 0.5) rounded = floored + 1;
-  else rounded = floored % 2 === 0 ? floored : floored + 1;
-  const out = rounded / factor;
-  return out === 0 ? 0 : out;
-}
-
 /** Wrap `deg` into `(-180, 180]`, normalizing `-180` to `180` and `-0` to `0`. */
 export function wrapDeg180(deg: number): number {
-  const raw = deg + 180.0;
-  const mod = ((raw % 360.0) + 360.0) % 360.0;
+  const rem = (deg + 180.0) % 360.0;
+  const mod = rem < 0.0 ? rem + 360.0 : rem;
   const val = mod - 180.0;
   if (val <= -180.0) return 180.0;
   return val === 0.0 ? 0.0 : val;
@@ -303,7 +296,8 @@ function assertFiniteNumber(value: unknown, name: string): number {
 /** Recursively sort object keys and serialize as compact UTF-8 JSON without spaces. */
 function canonicalJsonStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
+    const encoded = JSON.stringify(value);
+    return encoded === undefined ? "null" : encoded;
   }
   if (Array.isArray(value)) {
     const parts = value.map((item) => canonicalJsonStringify(item));
@@ -315,7 +309,7 @@ function canonicalJsonStringify(value: unknown): string {
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     const v = obj[k];
-    if (v === undefined) continue;
+    if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
     parts.push(`${JSON.stringify(k)}:${canonicalJsonStringify(v)}`);
   }
   return `{${parts.join(",")}}`;
@@ -576,7 +570,12 @@ export const DEFAULT_TABLE_STATE_CONFIG: Readonly<Required<TableStateConfig>> = 
 
 /** Merge and strictly validate a `TableStateConfig`, throwing `RangeError` on invalid values. */
 export function validateTableStateConfig(config: TableStateConfig = {}): Readonly<Required<TableStateConfig>> {
-  const merged: Required<TableStateConfig> = { ...DEFAULT_TABLE_STATE_CONFIG, ...config };
+  const merged: Required<TableStateConfig> = { ...DEFAULT_TABLE_STATE_CONFIG };
+  for (const [key, value] of Object.entries(config) as Array<[keyof TableStateConfig, unknown]>) {
+    if (value !== undefined) {
+      (merged as unknown as Record<string, unknown>)[key] = value;
+    }
+  }
   if (typeof merged.sessionId !== "string" || merged.sessionId.length === 0) {
     throw new RangeError("sessionId must be non-empty");
   }

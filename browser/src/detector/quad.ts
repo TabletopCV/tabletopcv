@@ -128,15 +128,40 @@ export function cardUpAngleDeg(quad: Quad, look = 0): number {
   return deg === 0 ? 0 : deg;
 }
 
-function roundHalfEven2(value: number): number {
-  const scaled = value * 100;
-  const floored = Math.floor(scaled);
-  const diff = scaled - floored;
-  let rounded: number;
-  if (diff < 0.5) rounded = floored;
-  else if (diff > 0.5) rounded = floored + 1;
-  else rounded = floored % 2 === 0 ? floored : floored + 1;
-  const out = rounded / 100;
+const F64_BUF = new ArrayBuffer(8);
+const F64_VIEW = new DataView(F64_BUF);
+
+/**
+ * Round an IEEE-754 binary float64 value half-to-even to `decimals` fractional digits,
+ * matching CPython `round(value, decimals)` on exact binary representations (including
+ * decimal half-ties such as `2.675 -> 2.67` and `0.005 -> 0.01`).
+ */
+export function roundHalfEven(value: number, decimals: number): number {
+  if (!Number.isFinite(value) || value === 0) return value === 0 ? 0 : value;
+  const d = Math.max(0, Math.trunc(decimals));
+  F64_VIEW.setFloat64(0, value, false);
+  const bits = F64_VIEW.getBigUint64(0, false);
+  const negative = (bits >> 63n) !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const fracBits = bits & 0xfffffffffffffn;
+  const mant = expBits === 0 ? fracBits : (1n << 52n) | fracBits;
+  const exp2 = expBits === 0 ? -1074 : expBits - 1075;
+  if (exp2 >= 0) return value;
+  const shift2 = -exp2 - d;
+  if (shift2 <= 0) return value;
+  const denomShift = BigInt(shift2);
+  const num = mant * 5n ** BigInt(d);
+  const q0 = num >> denomShift;
+  const rem = num & ((1n << denomShift) - 1n);
+  const half = 1n << (denomShift - 1n);
+  const q = rem > half || (rem === half && (q0 & 1n) === 1n) ? q0 + 1n : q0;
+  if (q === 0n) return 0;
+  if (d === 0) {
+    const out = Number(negative ? -q : q);
+    return out === 0 ? 0 : out;
+  }
+  const digits = q.toString().padStart(d + 1, "0");
+  const out = Number(`${negative ? "-" : ""}${digits.slice(0, -d)}.${digits.slice(-d)}`);
   return out === 0 ? 0 : out;
 }
 
@@ -147,12 +172,12 @@ function roundHalfEven2(value: number): number {
 export function foldAngleDeg(quad: Quad | null, look = 0): number {
   let total: number;
   if (quad !== null) {
-    total = roundHalfEven2(cardUpAngleDeg(quad, look));
+    total = roundHalfEven(cardUpAngleDeg(quad, look), 2);
   } else {
     const raw = Math.trunc(look) * 90;
     total = ((raw % 360) + 360) % 360;
     if (total > 180) total -= 360;
-    total = roundHalfEven2(total);
+    total = roundHalfEven(total, 2);
   }
   if (total <= -180) return 180;
   return total === 0 ? 0 : total;

@@ -9,7 +9,7 @@ import {
   type TrackSnapshot,
 } from "../src/board-graph.js";
 import type { Quad } from "../src/boxes.js";
-import { foldAngleDeg, quadAxisAngleDeg } from "../src/detector/quad.js";
+import { foldAngleDeg, quadAxisAngleDeg, roundHalfEven } from "../src/detector/quad.js";
 import {
   SeatSpec,
   TABLE_EVENT_SCHEMA_VERSION,
@@ -158,6 +158,25 @@ describe("quad angle helpers (foldAngleDeg & quadAxisAngleDeg)", () => {
     expect(foldAngleDeg(rotatedQuad(100, 100, 63, 88, 90), 0)).toBe(90);
     expect(foldAngleDeg(rotatedQuad(100, 100, 63, 88, -90), 0)).toBe(-90);
     expect(foldAngleDeg(rotatedQuad(100, 100, 63, 88, 0), 1)).toBe(90);
+    // Exact IEEE-754 binary float64 half-to-even rounding and post-round -180 -> 180 wrap.
+    expect(foldAngleDeg(rotatedQuad(100, 100, 63, 88, 2.675), -1)).toBe(-87.33);
+    expect(foldAngleDeg(rotatedQuad(100, 100, 63, 88, -2.675), 0)).toBe(-2.67);
+    expect(foldAngleDeg(rotatedQuad(100, 100, 63, 88, 0.145), 0)).toBe(0.15);
+    expect(foldAngleDeg(rotatedQuad(100, 100, 63, 88, -179.996), 0)).toBe(180);
+    expect(roundHalfEven(2.675, 2)).toBe(2.67);
+    expect(roundHalfEven(-2.675, 2)).toBe(-2.67);
+    expect(roundHalfEven(0.005, 2)).toBe(0.01);
+    expect(roundHalfEven(-0.005, 2)).toBe(-0.01);
+    expect(roundHalfEven(0.015, 2)).toBe(0.01);
+    expect(roundHalfEven(0.025, 2)).toBe(0.03);
+    expect(roundHalfEven(1.555, 2)).toBe(1.55);
+    expect(roundHalfEven(0.90055, 4)).toBe(0.9005);
+    expect(roundHalfEven(1.23465, 4)).toBe(1.2347);
+    expect(roundHalfEven(-179.985, 2)).toBe(-179.99);
+    expect(roundHalfEven(0.0005, 3)).toBe(0.001);
+    expect(roundHalfEven(-0.0025, 3)).toBe(-0.003);
+    expect(roundHalfEven(Number.POSITIVE_INFINITY, 2)).toBe(Number.POSITIVE_INFINITY);
+    expect(Number.isNaN(roundHalfEven(Number.NaN, 2))).toBe(true);
   });
 
   it("computes unsigned long-edge axis angles in [0, 180)", () => {
@@ -224,6 +243,11 @@ describe("TableStateV2 angle, layout, and config validation helpers", () => {
     for (const bad of badConfigs) {
       expect(() => validateTableStateConfig(bad)).toThrow(RangeError);
     }
+    // Explicit undefined optional properties fall back to defaults instead of throwing.
+    expect(validateTableStateConfig({ reidMaxAgeSec: undefined, sessionId: undefined })).toMatchObject({
+      reidMaxAgeSec: 6.0,
+      sessionId: "session-1",
+    });
   });
 });
 
@@ -327,19 +351,19 @@ describe("TableStateV2 layouts, hysteresis, moves, HUD, and suggestLayout", () =
     const r = new TableStateV2(TableLayout.preset("unset"));
     const frameSize: readonly [number, number] = [1920, 1080];
     const snaps = [
-      makeSnap(0, 0, "left_1", { cardId: "L1", cx: 300, cy: 300, angleDeg: 90 }),
-      makeSnap(0, 0, "left_2", { cardId: "L2", cx: 300, cy: 500, angleDeg: 90 }),
-      makeSnap(0, 0, "left_3", { cardId: "L3", cx: 300, cy: 700, angleDeg: 90 }),
-      makeSnap(0, 0, "right_1", { cardId: "R1", cx: 1400, cy: 300, angleDeg: -90 }),
-      makeSnap(0, 0, "right_2", { cardId: "R2", cx: 1400, cy: 500, angleDeg: -90 }),
-      makeSnap(0, 0, "right_3", { cardId: "R3", cx: 1400, cy: 700, angleDeg: -90 }),
-      makeSnap(0, 0, "hud_card", { cardId: "HUD", cx: 1760, cy: 200, w: 126, h: 176, angleDeg: 0 }),
+      makeSnap(0, 0, "left_1", { cardId: "left_card_1", cx: 300, cy: 300, angleDeg: 90 }),
+      makeSnap(0, 0, "left_2", { cardId: "left_card_2", cx: 300, cy: 500, angleDeg: 90 }),
+      makeSnap(0, 0, "left_3", { cardId: "left_card_3", cx: 300, cy: 700, angleDeg: 90 }),
+      makeSnap(0, 0, "right_1", { cardId: "right_card_1", cx: 1400, cy: 300, angleDeg: -90 }),
+      makeSnap(0, 0, "right_2", { cardId: "right_card_2", cx: 1400, cy: 500, angleDeg: -90 }),
+      makeSnap(0, 0, "right_3", { cardId: "right_card_3", cx: 1400, cy: 700, angleDeg: -90 }),
+      makeSnap(0, 0, "hud_card", { cardId: "hud_card_1", cx: 1760, cy: 200, w: 126, h: 176, angleDeg: 0 }),
     ];
     r.step(makeStep(0, 0, snaps), { frameSize });
     const res = r.step(makeStep(1, 0.5, snaps), { frameSize });
     const byCid = new Map(res.cards.map((c) => [c.cardId, c]));
-    expect(byCid.get("HUD")?.suspectOverlay).toBe(true);
-    expect(byCid.get("L1")?.suspectOverlay).toBe(false);
+    expect(byCid.get("hud_card_1")?.suspectOverlay).toBe(true);
+    expect(byCid.get("left_card_1")?.suspectOverlay).toBe(false);
     expect(res.cards).toHaveLength(7);
 
     const sugg = r.suggestLayout({ hands: [[0.0, 0.4, 0.1, 0.2]] });
@@ -390,6 +414,19 @@ describe("TableStateV2 layouts, hysteresis, moves, HUD, and suggestLayout", () =
     const first = JSON.parse(jsonl.split("\n")[0]!) as Record<string, unknown>;
     expect(first.schemaVersion).toBe(TABLE_EVENT_SCHEMA_VERSION);
     expect(Object.keys(first)).toEqual([...Object.keys(first)].sort());
+    // Arrays containing undefined serialize undefined slots as null (valid JSON).
+    const arrayEv: TableEventV2 = {
+      schemaVersion: TABLE_EVENT_SCHEMA_VERSION,
+      sessionId: "unit-session",
+      epoch: 1,
+      seq: 1,
+      frame: 0,
+      tMs: 0,
+      kind: "table.snapshot",
+      payload: { items: [1, undefined, 2], nested: { keep: true, drop: undefined } },
+    };
+    const serialized = eventsToJsonl([arrayEv]).trim();
+    expect(JSON.parse(serialized).payload).toEqual({ items: [1, null, 2], nested: { keep: true } });
   });
 });
 
@@ -486,11 +523,12 @@ describe("TableStateV2 cross-track re-ID, hand proximity, discard decay, and epo
     expect(rComp.events.some((e) => e.kind === "card.moved")).toBe(false);
   });
 
-  it("handles discard confirm window, stale decay, in-place discard relink, and hand windows", () => {
+  it("handles discard confirm window, stale decay, discard-spot guards, and hand windows", () => {
     const handLane: TableNormalizedRect = [0.45, 0.44, 0.1, 0.12];
     const r = new TableStateV2(TableLayout.preset("solo"));
 
-    // First replacement + second > 90s later does not poison lane.
+    // First replacement at t=3.5s, second at t=100.0s (gap 96.5s: > 90s confirm window, < 300s stale).
+    // Must NOT confirm the discard spot.
     r.step(makeStep(0, 0, [makeSnap(0, 0, "lane_1", { cardId: "CARD-1", cx: 500, cy: 500 })]), { frameSize });
     const rep1 = r.step(
       makeStep(1, 3.5, [makeSnap(1, 3.5, "lane_2", { cardId: "CARD-2", cx: 500, cy: 500 })], {
@@ -500,18 +538,18 @@ describe("TableStateV2 cross-track re-ID, hand proximity, discard decay, and epo
     );
     expect(rep1.events.find((e) => e.kind === "card.left")?.payload.transition).toBeUndefined();
 
-    const repFar = r.step(
-      makeStep(2, 599.5, [makeSnap(2, 599.5, "lane_3", { cardId: "CARD-3", cx: 500, cy: 500 })], {
+    const repAfterConfirmWindow = r.step(
+      makeStep(2, 100.0, [makeSnap(2, 100.0, "lane_3", { cardId: "CARD-3", cx: 500, cy: 500 })], {
         removedTracks: [removed("lane_2", "replaced", 3.5, "CARD-2")],
       }),
       { frameSize },
     );
-    expect(repFar.events.find((e) => e.kind === "card.left")?.payload.transition).toBeUndefined();
+    expect(repAfterConfirmWindow.events.find((e) => e.kind === "card.left")?.payload.transition).toBeUndefined();
 
     const handEnter = r.step(
-      makeStep(3, 600, [
-        makeSnap(3, 600, "lane_3", { cardId: "CARD-3", cx: 500, cy: 500 }),
-        makeSnap(3, 600, "lane_hand", { cardId: "CARD-4", cx: 500, cy: 500 }),
+      makeStep(3, 100.5, [
+        makeSnap(3, 100.5, "lane_3", { cardId: "CARD-3", cx: 500, cy: 500 }),
+        makeSnap(3, 100.5, "lane_hand", { cardId: "CARD-4", cx: 500, cy: 500 }),
       ]),
       { frameSize, hands: [handLane] },
     );
@@ -519,37 +557,77 @@ describe("TableStateV2 cross-track re-ID, hand proximity, discard decay, and epo
 
     // Second distinct replacement within 90s confirms discard spot.
     const conf = r.step(
-      makeStep(4, 620, [
-        makeSnap(4, 620, "lane_hand", { cardId: "CARD-4", cx: 500, cy: 500 }),
-        makeSnap(4, 620, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
-      ], { removedTracks: [removed("lane_3", "replaced", 600, "CARD-3")] }),
+      makeStep(4, 120.0, [
+        makeSnap(4, 120.0, "lane_hand", { cardId: "CARD-4", cx: 500, cy: 500 }),
+        makeSnap(4, 120.0, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
+      ], { removedTracks: [removed("lane_3", "replaced", 100.5, "CARD-3")] }),
       { frameSize },
     );
     expect(conf.events.find((e) => e.kind === "card.left")?.payload.transition).toBe("board_to_discard");
 
+    // Fresh non-relinked card entering on a confirmed discard spot under a hand suppresses hand_to_board.
+    const freshOnDiscard = r.step(
+      makeStep(5, 121.0, [
+        makeSnap(5, 121.0, "lane_hand", { cardId: "CARD-4", cx: 500, cy: 500 }),
+        makeSnap(5, 121.0, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
+        makeSnap(5, 121.0, "lane_fresh_discard", { cardId: "CARD-FRESH", cx: 500, cy: 500 }),
+      ]),
+      { frameSize, hands: [handLane] },
+    );
+    expect(
+      freshOnDiscard.events.find((e) => e.kind === "card.entered" && e.payload.cardId === "CARD-FRESH")?.payload
+        .transition,
+    ).toBeUndefined();
+
+    // Discard-to-discard relink moving 0.65 short edges inside the confirmed discard radius (0.75)
+    // emits board_to_board instead of board_to_discard.
+    r.step(
+      makeStep(6, 122.0, [
+        makeSnap(6, 122.0, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
+        makeSnap(6, 122.0, "lane_fresh_discard", { cardId: "CARD-FRESH", cx: 500, cy: 500 }),
+      ], { removedTracks: [removed("lane_hand", "clear", 121.0, "CARD-4")] }),
+      { frameSize },
+    );
+    const discardToDiscard = r.step(
+      makeStep(7, 122.5, [
+        makeSnap(7, 122.5, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
+        makeSnap(7, 122.5, "lane_fresh_discard", { cardId: "CARD-FRESH", cx: 500, cy: 500 }),
+        makeSnap(7, 122.5, "lane_hand_shift", { cardId: "CARD-4", cx: 540.95, cy: 500 }),
+      ]),
+      { frameSize },
+    );
+    const d2dMove = discardToDiscard.events.find((e) => e.kind === "card.moved");
+    expect(d2dMove?.payload.relinked).toBe(true);
+    expect(d2dMove?.payload.transition).toBe("board_to_board");
+
     // In-place timeout relink on the confirmed discard spot does NOT claim board_to_discard.
     r.step(
-      makeStep(5, 625, [makeSnap(5, 625, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 })], {
-        removedTracks: [removed("lane_hand", "timeout", 620, "CARD-4")],
+      makeStep(8, 125.0, [
+        makeSnap(8, 125.0, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
+        makeSnap(8, 125.0, "lane_fresh_discard", { cardId: "CARD-FRESH", cx: 500, cy: 500 }),
+      ], {
+        removedTracks: [removed("lane_hand_shift", "timeout", 122.5, "CARD-4")],
       }),
       { frameSize, hands: [handLane] },
     );
     const inplace = r.step(
-      makeStep(6, 626, [
-        makeSnap(6, 626, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
-        makeSnap(6, 626, "lane_hand_back", { cardId: "CARD-4", cx: 501, cy: 501 }),
+      makeStep(9, 126.0, [
+        makeSnap(9, 126.0, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
+        makeSnap(9, 126.0, "lane_fresh_discard", { cardId: "CARD-FRESH", cx: 500, cy: 500 }),
+        makeSnap(9, 126.0, "lane_hand_back", { cardId: "CARD-4", cx: 541.5, cy: 500.5 }),
       ]),
       { frameSize },
     );
     expect(inplace.events.find((e) => e.kind === "card.entered")?.payload.transition).toBeUndefined();
     expect(inplace.events.find((e) => e.kind === "card.moved")?.payload.transition).toBeUndefined();
 
-    // After > 300s idle, confirmed spot decays and hand_to_board fires again.
+    // After > 300s idle from last replacement (t=120.0 -> t=421.0), confirmed spot decays.
     const afterStale = r.step(
-      makeStep(7, 921, [
-        makeSnap(7, 921, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
-        makeSnap(7, 921, "lane_hand_back", { cardId: "CARD-4", cx: 501, cy: 501 }),
-        makeSnap(7, 921, "lane_after", { cardId: "CARD-6", cx: 500, cy: 500 }),
+      makeStep(10, 421.0, [
+        makeSnap(10, 421.0, "lane_5", { cardId: "CARD-5", cx: 500, cy: 500 }),
+        makeSnap(10, 421.0, "lane_fresh_discard", { cardId: "CARD-FRESH", cx: 500, cy: 500 }),
+        makeSnap(10, 421.0, "lane_hand_back", { cardId: "CARD-4", cx: 541.5, cy: 500.5 }),
+        makeSnap(10, 421.0, "lane_after", { cardId: "CARD-6", cx: 500, cy: 500 }),
       ]),
       { frameSize, hands: [handLane] },
     );
@@ -557,22 +635,22 @@ describe("TableStateV2 cross-track re-ID, hand proximity, discard decay, and epo
 
     // Hand pickup fires within 2.0s window and expires beyond it.
     const hw = new TableStateV2(TableLayout.preset("solo"));
-    hw.step(makeStep(0, 0, [makeSnap(0, 0, "pickup_1", { cardId: "P1", cx: 500, cy: 500 })]), {
+    hw.step(makeStep(0, 0, [makeSnap(0, 0, "pickup_1", { cardId: "pickup_card_1", cx: 500, cy: 500 })]), {
       frameSize,
       hands: [handLane],
     });
     const pickOk = hw.step(
-      makeStep(1, 1.5, [], { removedTracks: [removed("pickup_1", "clear", 0, "P1")] }),
+      makeStep(1, 1.5, [], { removedTracks: [removed("pickup_1", "clear", 0, "pickup_card_1")] }),
       { frameSize },
     );
     expect(pickOk.events.find((e) => e.kind === "card.left")?.payload.transition).toBe("hand_pickup");
 
-    hw.step(makeStep(2, 2.0, [makeSnap(2, 2.0, "pickup_2", { cardId: "P2", cx: 500, cy: 500 })]), {
+    hw.step(makeStep(2, 2.0, [makeSnap(2, 2.0, "pickup_2", { cardId: "pickup_card_2", cx: 500, cy: 500 })]), {
       frameSize,
       hands: [handLane],
     });
     const pickLate = hw.step(
-      makeStep(3, 5.0, [], { removedTracks: [removed("pickup_2", "clear", 2.0, "P2")] }),
+      makeStep(3, 5.0, [], { removedTracks: [removed("pickup_2", "clear", 2.0, "pickup_card_2")] }),
       { frameSize },
     );
     expect(pickLate.events.find((e) => e.kind === "card.left")?.payload.transition).toBeUndefined();

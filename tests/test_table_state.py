@@ -1843,3 +1843,89 @@ console.log(JSON.stringify({{ jsonl: eventsToJsonl(events), cardsByStep }}));
     assert any(e["kind"] == "card.moved" and e["payload"].get("transition") == "board_to_discard" for e in py_parsed)
     assert any(e["kind"] == "card.entered" and e["payload"].get("transition") == "hand_to_board" for e in py_parsed)
     assert any(e["kind"] == "card.turned" for e in py_parsed)
+
+
+def test_python_browser_half_tie_rounding_parity() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    bundle = Path(__file__).resolve().parents[1] / "browser" / "dist" / "cardvision.js"
+    if not shutil.which("node") or not bundle.is_file():
+        pytest.skip("requires node and built browser/dist/cardvision.js")
+
+    angle_cases = [
+        (2.675, -1),
+        (-2.675, 0),
+        (0.145, 0),
+        (-179.996, 0),
+    ]
+    quads = [
+        {"quad": [list(p) for p in _rotated_quad(100.0, 100.0, 63.0, 88.0, deg)], "look": look}
+        for deg, look in angle_cases
+    ]
+    py_angles = [fold_angle_deg(_rotated_quad(100.0, 100.0, 63.0, 88.0, deg), look) for deg, look in angle_cases]
+
+    # Exercise exact half-tie rounding in CardStateV2.confidence (4 dp) and SeatSpec.uprightDeg (2 dp).
+    tie_conf_values = [0.90055, 1.23465, 0.005, -0.005, 2.675, -2.675]
+    py_seats = [SeatSpec(f"seat_{i}", v, (0.0, 0.0, 0.5, 1.0)).to_json()["uprightDeg"] for i, v in enumerate(tie_conf_values)]
+    py_confs = [round(v, 4) for v in tie_conf_values]
+
+    script = f"""
+import {{ SeatSpec, TableLayout, TableStateV2, foldAngleDeg }} from {json.dumps(bundle.as_uri())};
+const quads = {json.dumps(quads)};
+const vals = {json.dumps(tie_conf_values)};
+const angles = quads.map((c) => foldAngleDeg(c.quad, c.look));
+const seats = vals.map((v, i) => new SeatSpec("seat_" + i, v, [0, 0, 0.5, 1]).toJson().uprightDeg);
+const r = new TableStateV2(TableLayout.preset("solo"));
+const confs = vals.map((v, i) => {{
+  const res = r.step({{
+    frameIndex: i,
+    tSec: i * 0.5,
+    discontinuity: false,
+    tracks: [{{
+      frameIndex: i,
+      tSec: i * 0.5,
+      trackId: "tie_trk_" + i,
+      cls: 0,
+      state: "VISIBLE",
+      provenance: "observed",
+      box: [100, 100, 63, 88],
+      quad: quads[0].quad,
+      occludedBy: [],
+      occludedByTrackIds: [],
+      occlusionReasons: [],
+      lockedCardId: "TIE-" + i,
+      lockedName: "Tie",
+      lockedIdentity: "TIE-" + i,
+      lockConfidence: v,
+      rawConfidence: v,
+      confirmed: true,
+      movingDebounced: false,
+      rawTopId: "TIE-" + i,
+      rawTopName: "Tie",
+      rawAccepted: true,
+      qualityScore: 0.95,
+      overlapFrac: 0,
+      motionScore: 0,
+      propagatedBackward: false,
+      detIndex: 0,
+      settledBox: [100, 100, 63, 88],
+      settledQuad: quads[0].quad,
+      observedLook: 0,
+      observedMatchesLock: true,
+    }}],
+    byDetIndex: new Map(),
+    removedTracks: [],
+  }}, {{ frameSize: [1000, 1000] }});
+  const entered = res.events.find((e) => e.kind === "card.entered");
+  return entered.payload.confidence;
+}});
+console.log(JSON.stringify({{ angles, seats, confs }}));
+"""
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+    ts_out = json.loads(proc.stdout)
+    assert ts_out["angles"] == py_angles
+    assert ts_out["seats"] == py_seats
+    assert ts_out["confs"] == py_confs

@@ -970,9 +970,13 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     const qRot25 = rotQuad(200, 200, 63, 88, 25);
 
     const s0 = g.step(0, [mk(0, "CARD-1", qUp)]);
+    const firstTrackId = s0.tracks[0]!.trackId;
     expect(s0.tracks[0]!.settledQuad).toEqual(qUp);
     expect(s0.tracks[0]!.observedLook).toBe(0);
     expect(s0.tracks[0]!.observedMatchesLock).toBe(true);
+
+    const sMismatch = g.step(0.25, [mk(0, "OTHER-9", qUp, 0, false)]);
+    expect(sMismatch.tracks[0]!.observedMatchesLock).toBe(false);
 
     const s1 = g.step(0.5, [mk(0, "CARD-1", qRot25)]);
     expect(s1.tracks[0]!.state).toBe("MOVING");
@@ -987,7 +991,7 @@ describe("BoardGraph (Layer-2 persistent tabletop memory)", () => {
     const sf1 = g.step(2.0, [mk(0, "CARD-1", qRot25, 1, false)]);
     expect(sf1.removedTracks).toEqual([]);
     const sf2 = g.step(2.5, [mk(0, "CARD-1", qRot25, 1, false)]);
-    expect(sf2.removedTracks.some((r) => r.trackId === "T1" && r.reason === "face_hidden")).toBe(true);
+    expect(sf2.removedTracks.some((r) => r.trackId === firstTrackId && r.reason === "face_hidden")).toBe(true);
 
     // Replaced removal emits reason="replaced".
     const sr0 = g.step(3.0, [mk(0, "CARD-A", qUp)]);

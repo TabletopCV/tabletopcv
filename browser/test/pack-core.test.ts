@@ -69,8 +69,11 @@ import { CardAppearanceScanner as JspiScanner, loadRelease as loadJspiRelease, o
 import {
   BoardGraph,
   boardTrackHintsFromStep,
+  foldAngleDeg,
   observationsFromAnalysis,
   SpatialStage,
+  TableLayout,
+  TableStateV2,
   quadIou,
   type BoardGraphConfig,
   type BoardStepResult,
@@ -112,6 +115,9 @@ export async function smoke(pipeline: Pipeline, candidate: TopKCandidate, appear
   void boardTrackHintsFromStep(step);
   void observationsFromAnalysis;
   void SpatialStage;
+  void TableLayout;
+  void TableStateV2;
+  void foldAngleDeg;
   void quadIou;
   void letterboxBgr;
   void parseBank;
@@ -337,7 +343,7 @@ describe("@tabletopcv/core npm package", () => {
           'if (core.UNIVERSAL_MODEL_PROFILE_V020 !== "universal-v0.20") throw new Error("bad UNIVERSAL_MODEL_PROFILE_V020: " + core.UNIVERSAL_MODEL_PROFILE_V020);',
           'if (wasm.UNIVERSAL_MODEL_PROFILE !== "universal-v0.24" || jspi.UNIVERSAL_MODEL_PROFILE !== "universal-v0.24") throw new Error("profile drift on wasm/jspi");',
           'if (wasm.UNIVERSAL_MODEL_PROFILE_V020 !== "universal-v0.20" || jspi.UNIVERSAL_MODEL_PROFILE_V020 !== "universal-v0.20") throw new Error("v0.20 profile drift on wasm/jspi");',
-          'for (const name of ["BoardGraph", "observationsFromAnalysis", "boardTrackHintsFromStep", "SpatialStage", "LazyRangeSpatialIndex", "quadIou", "warpQuadRgba"]) {',
+          'for (const name of ["BoardGraph", "observationsFromAnalysis", "boardTrackHintsFromStep", "SpatialStage", "LazyRangeSpatialIndex", "TableStateV2", "TableLayout", "foldAngleDeg", "quadIou", "warpQuadRgba"]) {',
           '  if (typeof exp[name] !== "function") throw new Error("experimental missing " + name);',
           "}",
           'for (const name of ["letterboxBgr", "parseBank", "Detector", "Embedder", "decodeQuadDetections"]) {',
