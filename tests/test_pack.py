@@ -777,6 +777,9 @@ def test_fetch_https_verified_pins_global_ips_blocks_rebinding_redirects_and_pro
         raise socket.gaierror(f"unknown host {host}")
 
     class _FakeSSLContext:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
         def __init__(self, *, fail_tls: bool = False) -> None:
             self._fail_tls = fail_tls
 
