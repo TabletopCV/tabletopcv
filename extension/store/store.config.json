@@ -1,0 +1,14 @@
+{
+  "chrome": {
+    "publisherId": "2539681c-12da-4a7a-944a-4bd2b3d052c1",
+    "itemId": "hhlmlndaafgjmhbppodgmhebpjbpofaf"
+  },
+  "deny": [
+    "HF_TOKEN",
+    "CLOUDFLARE_",
+    "R2_",
+    "AWS_",
+    "PYPI_",
+    "NPM_TOKEN"
+  ]
+}

@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Daily Chrome Web Store status check for the TabletopCV Mode A extension.
+# Follows browser/templates/store-status.yml (docs/store-uploads.md, "The daily status check").
+# Uses no credentials and no environment: compares the public CWS version with the newest file
+# in extension/store/releases/.
+
+name: Store status
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TOOL_RUNNER: extension/scripts/run-store-tool.mjs
+
+jobs:
+  status:
+    name: Compare the store with the newest release file
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .store-status
+          key: store-status-${{ github.run_id }}
+          restore-keys: store-status-
+      - name: Compare
+        run: |
+          set -euo pipefail
+          mkdir -p .store-status
+          node "$TOOL_RUNNER" store-upload status --config extension/store/store.config.json \
+            --releases extension/store/releases \
+            --state-in .store-status/state.json --state-out .store-status/state.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: .store-status
+          key: store-status-${{ github.run_id }}

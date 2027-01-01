@@ -1,0 +1,22 @@
+{
+  "version": "0.3.0",
+  "chrome": {
+    "submit": "auto",
+    "publish": "default"
+  },
+  "permissionsChanged": false,
+  "before": [
+    {
+      "url": "https://tabletop.cv/packs/",
+      "why": "Community pack directory linked in Pack Manager"
+    },
+    {
+      "url": "https://tabletop.cv/studio/",
+      "why": "Browser pack builder linked in Pack Manager"
+    },
+    {
+      "url": "https://tabletop.cv/privacy/",
+      "why": "Privacy policy linked on the Chrome Web Store listing"
+    }
+  ]
+}

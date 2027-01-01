@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Releasing the TabletopCV Chrome Mode A extension when its version is merged to main.
+# Follows browser/templates/extension-release.yml (docs/store-uploads.md, "Release on merge").
+#
+# A push to main acts only when all three hold:
+#   - the version in extension/package.json has no ext-v<version> tag;
+#   - extension/store/releases/<version>.json exists;
+#   - extension/CHANGELOG.md has a dated, non-empty section for the version.
+# Then it creates the ext-v<version> tag and GitHub release and dispatches store-release.yml
+# on that tag with upload=true and attach=true. The upload job waits in the `store` environment
+# for the required reviewer's approval before contacting the Chrome Web Store.
+
+name: Extension release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_JSON: extension/package.json
+  CHANGELOG: extension/CHANGELOG.md
+  RELEASES_DIR: extension/store/releases
+  TAG_PREFIX: ext-v
+  TOOL_RUNNER: extension/scripts/run-store-tool.mjs
+
+jobs:
+  release:
+    name: Tag, release and start the store run
+    if: github.repository == 'TabletopCV/tabletopcv'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: extension-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Gather the facts
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./${PACKAGE_JSON}').version")"
+          tag="${TAG_PREFIX}${version}"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG_PREFIX}" --jq '.[] | tojson' > "${RUNNER_TEMP}/tags.ndjson"
+          : > "${RUNNER_TEMP}/tag-objects.ndjson"
+          for sha in $(jq -r 'select(.object.type == "tag") | .object.sha' "${RUNNER_TEMP}/tags.ndjson"); do
+            gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq tojson >> "${RUNNER_TEMP}/tag-objects.ndjson"
+          done
+          if gh release view "$tag" > /dev/null 2>&1; then exists=true; else exists=false; fi
+          runs="$(gh run list --workflow store-release.yml --branch "$tag" --json databaseId --jq length)"
+          {
+            echo "RELEASE_EXISTS=${exists}"
+            echo "STORE_RUNS=${runs}"
+          } >> "$GITHUB_ENV"
+      - name: Decide
+        id: plan
+        run: |
+          node "$TOOL_RUNNER" release-decide --package-json "$PACKAGE_JSON" --releases-dir "$RELEASES_DIR" \
+            --changelog "$CHANGELOG" --tag-prefix "$TAG_PREFIX" --commit "$GITHUB_SHA" \
+            --tags-api "${RUNNER_TEMP}/tags.ndjson" --tag-objects "${RUNNER_TEMP}/tag-objects.ndjson" \
+            --release-exists "$RELEASE_EXISTS" \
+            --store-runs "$STORE_RUNS" --notes "${RUNNER_TEMP}/notes.md" \
+            --output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Create the tag and the release
+        if: steps.plan.outputs.create == 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          gh release create "$TAG" --title "$TAG" --target "$GITHUB_SHA" --notes-file "${RUNNER_TEMP}/notes.md"
+      - name: Start the store run, which waits for approval
+        if: steps.plan.outputs.dispatch == 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: gh workflow run store-release.yml --ref "$TAG" -f upload=true -f attach=true
