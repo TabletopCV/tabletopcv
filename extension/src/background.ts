@@ -115,7 +115,7 @@ async function resolveExistingExtensionTab(
   baseUrl: string,
   deps: OpenPageDeps,
   nowMs: number,
-): Promise<{ id: number; windowId?: number; pendingUrl?: string } | null> {
+): Promise<{ id: number; windowId?: number; pendingUrl?: string; pendingCreatedAt?: number } | null> {
   // 1. Prefer MV3 chrome.runtime.getContexts (works without the "tabs" permission).
   const fromContexts = await findTabFromContexts(baseUrl, deps);
   if (fromContexts) {
@@ -138,7 +138,7 @@ async function resolveExistingExtensionTab(
   //    yet created its document context in runtime.getContexts.
   const pending = pendingCreatedTabs.get(baseUrl);
   if (!pending) return null;
-  if (nowMs - pending.createdAt > PENDING_TAB_WINDOW_MS || !deps.getTab) {
+  if (nowMs < pending.createdAt || nowMs - pending.createdAt > PENDING_TAB_WINDOW_MS || !deps.getTab) {
     pendingCreatedTabs.delete(baseUrl);
     return null;
   }
@@ -159,6 +159,7 @@ async function resolveExistingExtensionTab(
       id: tab.id,
       ...(windowId !== undefined ? { windowId } : {}),
       pendingUrl: pending.url,
+      pendingCreatedAt: pending.createdAt,
     };
   }
   // Tab finished loading: re-check getContexts once in case it completed between step 1 and now.
@@ -202,7 +203,7 @@ async function focusOrOpenExtensionPageNow(
             tabId: target.id,
             ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
             url: fullUrl,
-            createdAt: nowMs,
+            createdAt: target.pendingCreatedAt ?? nowMs,
           });
         }
       }

@@ -484,6 +484,46 @@ describe("background: focusOrOpenExtensionPage preserves active manager download
     // Must open a fresh tab (202) instead of hijacking tab 201.
     expect(liveTabs.size).toBe(2);
     expect(liveTabs.get(202)?.url).toBe("chrome-extension://burst-ext/manager.html");
+
+    // Simulate tab 202 finishing load right between initial getContexts() and getTab() -> re-check reuses tab 202.
+    liveTabs.get(202)!.status = "complete";
+    let getContextsCall = 0;
+    await focusOrOpenExtensionPage("manager.html", "", {
+      ...deps,
+      getContexts: async () => {
+        getContextsCall += 1;
+        return getContextsCall === 1
+          ? []
+          : [{ tabId: 202, windowId: 4, documentUrl: "chrome-extension://burst-ext/manager.html" }];
+      },
+    });
+    expect(liveTabs.size).toBe(2);
+
+    // Simulate a stuck loading tab past PENDING_TAB_WINDOW_MS (6s later) -> pending entry expires and opens fresh tab.
+    const expiryTabs = new Map<number, { id: number; windowId: number; url: string; status: string }>();
+    let expId = 300;
+    let expNow = 20_000;
+    const expDeps = {
+      getUrl: (p: string) => `chrome-extension://expiry-ext/${p}`,
+      queryTabs: async () => [],
+      getContexts: async () => [],
+      getTab: async (tabId: number) => expiryTabs.get(tabId),
+      updateTab: async () => undefined,
+      createTab: async (props: { url: string; active: boolean }) => {
+        const id = ++expId;
+        expiryTabs.set(id, { id, windowId: 1, url: props.url, status: "loading" });
+        return { id, windowId: 1 };
+      },
+      sendTabMessage: async () => {
+        throw new Error("no receiver");
+      },
+      now: () => expNow,
+    };
+    await focusOrOpenExtensionPage("manager.html", "", expDeps);
+    expect(expiryTabs.size).toBe(1);
+    expNow += 6_000;
+    await focusOrOpenExtensionPage("manager.html", "", expDeps);
+    expect(expiryTabs.size).toBe(2);
   });
 });
 
