@@ -111,14 +111,26 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     source.add_argument(
         "--pack",
         default=None,
-        metavar="[GAME=]PATH",
-        help="local Game Pack v1 folder or tabletopcv-pack.json to load",
+        metavar="[GAME=]PATH_OR_URL",
+        help="local Game Pack v1 folder, tabletopcv-pack.json, or https://.../tabletopcv-pack.json URL",
     )
     source.add_argument(
         "--release",
         default=None,
         metavar="[GAME=]PATH",
         help="local release folder or release.json to load",
+    )
+    parser.add_argument(
+        "--pack-cache-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="cache directory for verified remote HTTPS --pack downloads (default: $TABLETOPCV_PACK_CACHE_DIR, $XDG_CACHE_HOME/tabletopcv/packs, or ~/.cache/tabletopcv/packs)",
+    )
+    parser.add_argument(
+        "--refresh-packs",
+        action="store_true",
+        help="re-download and re-verify remote HTTPS --pack URLs even when already cached",
     )
     parser.add_argument(
         "--layout",
@@ -288,6 +300,8 @@ def run(args: argparse.Namespace) -> int:
             releases=(args.release,) if args.release else (),
             weights_dir=args.weights,
             intra_op_threads=threads,
+            pack_cache_dir=args.pack_cache_dir,
+            refresh_packs=bool(args.refresh_packs),
         )
     except ServeLoadError as exc:
         print(f"tabletopcv events: failed\n  - {exc}", file=sys.stderr)

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sys
 from pathlib import Path
@@ -22,9 +21,8 @@ from cardvision.bridge.state import (
 )
 from cardvision.infer.events_cli import LAYOUT_CHOICES, MAX_CPU_THREADS, default_cpu_threads, parse_xywh_rect
 from cardvision.infer.frames import VideoSupportMissing
-from cardvision.pack.build import PACK_MANIFEST_NAME
 from cardvision.recognize.recognizer import DEFAULT_ALLOWLIST_BOOST
-from cardvision.serve.loader import ServeLoadError, load_registry, parse_game_target
+from cardvision.serve.loader import ServeLoadError, load_registry
 
 SUMMARY = "Run a live broadcast bridge with SSE events, OBS /overlay, and /desk producer UI."
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -43,14 +41,26 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     source.add_argument(
         "--pack",
         default=None,
-        metavar="[GAME=]PATH",
-        help="local Game Pack v1 folder or tabletopcv-pack.json to load",
+        metavar="[GAME=]PATH_OR_URL",
+        help="local Game Pack v1 folder, tabletopcv-pack.json, or https://.../tabletopcv-pack.json URL",
     )
     source.add_argument(
         "--release",
         default=None,
         metavar="[GAME=]PATH",
         help="local release folder or release.json to load",
+    )
+    parser.add_argument(
+        "--pack-cache-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="cache directory for verified remote HTTPS --pack downloads (default: $TABLETOPCV_PACK_CACHE_DIR, $XDG_CACHE_HOME/tabletopcv/packs, or ~/.cache/tabletopcv/packs)",
+    )
+    parser.add_argument(
+        "--refresh-packs",
+        action="store_true",
+        help="re-download and re-verify remote HTTPS --pack URLs even when already cached",
     )
     capture = parser.add_mutually_exclusive_group(required=False)
     capture.add_argument(
@@ -144,17 +154,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _read_pack_art_config(pack_spec: str) -> dict[str, Any] | None:
-    _slug, target_path = parse_game_target(pack_spec)
-    resolved = target_path.resolve()
-    manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
-    if not manifest_path.is_file():
-        return None
-    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    art_cfg = doc.get("art")
-    return dict(art_cfg) if isinstance(art_cfg, dict) else None
-
-
 def run(args: argparse.Namespace) -> int:
     """Load the game, start optional live capture, and serve bridge API + UIs until interrupted."""
     if not (0 <= args.port <= 65535):
@@ -208,6 +207,8 @@ def run(args: argparse.Namespace) -> int:
             releases=(args.release,) if args.release else (),
             weights_dir=args.weights,
             intra_op_threads=threads,
+            pack_cache_dir=args.pack_cache_dir,
+            refresh_packs=bool(args.refresh_packs),
         )
     except ServeLoadError as exc:
         print(f"tabletopcv bridge: failed\n  - {exc}", file=sys.stderr)
@@ -215,11 +216,8 @@ def run(args: argparse.Namespace) -> int:
 
     slot = registry.resolve_game(None)
     art_cfg: dict[str, Any] | None = None
-    if args.pack:
-        try:
-            art_cfg = _read_pack_art_config(args.pack)
-        except Exception as exc:
-            print(f"tabletopcv bridge: warning: could not read pack art metadata: {exc}", file=sys.stderr)
+    if args.pack and slot.art_config is not None:
+        art_cfg = dict(slot.art_config)
 
     deck_prior: list[str] = []
     if args.decklist is not None:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Load one or more local Game Pack v1 folders or release documents for ``tabletopcv serve``."""
+"""Load local or cached remote Game Pack v1 packs and local release documents for ``tabletopcv serve``."""
 
 from __future__ import annotations
 
@@ -21,13 +21,15 @@ from cardvision.detect import Detector
 from cardvision.evaluate.config import open_configuration, spec_from_release
 from cardvision.infer.pipeline import Pipeline
 from cardvision.pack.build import PACK_MANIFEST_NAME, resolve_release_dir, slugify_pack_id
-from cardvision.pack.schema import UNIVERSAL_MODEL_PROFILE, UNIVERSAL_MODEL_PROFILE_V020
-from cardvision.pack.verify import verify_local_pack
+from cardvision.pack.remote_cache import fetch_and_cache_remote_pack
+from cardvision.pack.schema import UNIVERSAL_MODEL_PROFILE, UNIVERSAL_MODEL_PROFILE_V020, PackError
+from cardvision.pack.verify import FetchFn, verify_local_pack
 from cardvision.recognize import AcceptRule, Recognizer
 from cardvision.recognize.recognizer import declared_contract
 from cardvision.spatial.stage import SpatialStage
 
 _GAME_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 DETECTOR_CANDIDATES: tuple[str, ...] = (
     release_assets.UNIVERSAL_DETECTOR_NAME,
@@ -46,22 +48,49 @@ class ServeLoadError(ValueError):
     """Raised when ``--pack``, ``--release``, or ``--weights`` cannot be loaded cleanly."""
 
 
-def parse_game_target(spec: str) -> tuple[str | None, Path]:
-    """Parse ``PATH`` or ``GAME=PATH`` into ``(optional_game_slug, Path)``."""
+def parse_game_pack_target(spec: str) -> tuple[str | None, Path | str]:
+    """Parse ``PATH``, ``URL``, ``GAME=PATH``, or ``GAME=URL`` into ``(optional_game_slug, Path | str)``.
+
+    Bare URLs (including query strings containing ``=``) are recognized before splitting on
+    ``=``. Only ``https://`` remote URLs are accepted; other URL schemes raise ``ServeLoadError``.
+    """
     if not isinstance(spec, str) or not spec.strip():
         raise ServeLoadError("empty pack/release argument")
-    if "=" in spec and not Path(spec).exists():
-        game, _, raw_path = spec.partition("=")
+    raw = spec.strip()
+    if _URL_SCHEME_RE.match(raw):
+        if raw.lower().startswith("https://"):
+            return None, raw
+        raise ServeLoadError(
+            f"unsupported remote URL scheme in {raw!r}; only https:// URLs are supported for --pack"
+        )
+    if "=" in raw and not Path(raw).exists():
+        game, _, target_str = raw.partition("=")
         game = game.strip()
-        raw_path = raw_path.strip()
+        target_str = target_str.strip()
         if not game or not _GAME_SLUG_RE.fullmatch(game):
             raise ServeLoadError(
                 f"invalid game slug {game!r} in {spec!r} (use ASCII letters, digits, '.', '_' or '-')"
             )
-        if not raw_path:
-            raise ServeLoadError(f"missing path after '=' in {spec!r}")
-        return game, Path(raw_path)
-    return None, Path(spec.strip())
+        if not target_str:
+            raise ServeLoadError(f"missing path or URL after '=' in {spec!r}")
+        if _URL_SCHEME_RE.match(target_str):
+            if target_str.lower().startswith("https://"):
+                return game, target_str
+            raise ServeLoadError(
+                f"unsupported remote URL scheme in {spec!r}; only https:// URLs are supported for --pack"
+            )
+        return game, Path(target_str)
+    return None, Path(raw)
+
+
+def parse_game_target(spec: str) -> tuple[str | None, Path]:
+    """Parse ``PATH`` or ``GAME=PATH`` into ``(optional_game_slug, Path)`` (local paths only)."""
+    game, target = parse_game_pack_target(spec)
+    if isinstance(target, str):
+        raise ServeLoadError(
+            f"remote URL {target!r} is not supported here; pass a local path (remote https:// URLs are supported only on --pack)"
+        )
+    return game, target
 
 
 def resolve_weights_dir(weights_dir: str | Path) -> tuple[Path, Path]:
@@ -100,6 +129,7 @@ class GameSlot:
     has_spatial: bool = False
     has_geometric: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
+    art_config: dict[str, Any] | None = None
 
     @property
     def has_external_ids(self) -> bool:
@@ -234,10 +264,13 @@ def load_registry(
     weights_dir: str | Path | None = None,
     providers: Sequence[str] = DEFAULT_PROVIDERS,
     intra_op_threads: int = 2,
+    pack_cache_dir: str | Path | None = None,
+    refresh_packs: bool = False,
+    pack_fetcher: FetchFn | None = None,
 ) -> ServeRegistry:
-    """Load all requested ``--pack`` and ``--release`` targets into a ``ServeRegistry``."""
+    """Load all requested ``--pack`` (local or cached HTTPS URL) and local ``--release`` targets."""
     if not packs and not releases:
-        raise ServeLoadError("pass at least one --pack PATH or --release PATH")
+        raise ServeLoadError("pass at least one --pack PATH_OR_URL or --release PATH")
     if isinstance(intra_op_threads, bool) or not isinstance(intra_op_threads, int) or intra_op_threads < 1:
         raise ServeLoadError(f"intra_op_threads must be a positive integer, got {intra_op_threads!r}")
 
@@ -264,15 +297,32 @@ def load_registry(
         shared_preferred_profile = _preferred_profile_for_recognizer(_sha256_file(rec_path))
 
     for spec_str in packs:
-        explicit_game, target_path = parse_game_target(spec_str)
-        report = verify_local_pack(target_path)
-        if not report.ok:
-            reasons = "; ".join(f"[{i.code}] {i.path}: {i.message}" for i in report.issues)
-            raise ServeLoadError(f"--pack {target_path}: failed Pack v1 verification: {reasons}")
-        resolved = target_path.resolve()
-        manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
-        folder = manifest_path.parent
+        explicit_game, target = parse_game_pack_target(spec_str)
+        if isinstance(target, str):
+            target_label = target
+            try:
+                manifest_path = fetch_and_cache_remote_pack(
+                    target,
+                    cache_dir=pack_cache_dir,
+                    refresh=refresh_packs,
+                    profile=None,
+                    fetcher=pack_fetcher,
+                )
+            except PackError as exc:
+                raise ServeLoadError(f"--pack {target_label}: failed remote Pack v1 verification: {exc}") from None
+            folder = manifest_path.parent
+        else:
+            target_label = str(target)
+            report = verify_local_pack(target)
+            if not report.ok:
+                reasons = "; ".join(f"[{i.code}] {i.path}: {i.message}" for i in report.issues)
+                raise ServeLoadError(f"--pack {target_label}: failed Pack v1 verification: {reasons}")
+            resolved = target.resolve()
+            manifest_path = (resolved / PACK_MANIFEST_NAME) if resolved.is_dir() else resolved
+            folder = manifest_path.parent
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw_art = manifest.get("art")
+        art_config = dict(raw_art) if isinstance(raw_art, dict) else None
         bank_ref = _select_bank_for_session(
             manifest,
             shared_rec_dim,
@@ -285,7 +335,7 @@ def load_registry(
         ids, rows, doc = load_bank(bank_path)
         contract = declared_contract(doc) or FULL128
         if contract not in CONTRACTS:
-            raise ServeLoadError(f"--pack {target_path}: unsupported bank preprocessing contract {contract!r}")
+            raise ServeLoadError(f"--pack {target_label}: unsupported bank preprocessing contract {contract!r}")
 
         spatial_stage: SpatialStage | None = None
         if "spatialPath" in bank_ref:
@@ -327,11 +377,15 @@ def load_registry(
                     "languages": list(manifest["languages"]),
                     "modelProfile": bank_ref["modelProfile"],
                 },
+                art_config=art_config,
             )
         )
 
     for spec_str in releases:
-        explicit_game, target_path = parse_game_target(spec_str)
+        try:
+            explicit_game, target_path = parse_game_target(spec_str)
+        except ServeLoadError as exc:
+            raise ServeLoadError(f"--release {spec_str}: {exc}") from None
         try:
             release_dir = resolve_release_dir(target_path)
         except Exception as exc:
