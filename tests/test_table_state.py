@@ -1603,3 +1603,329 @@ def test_board_graph_back_flicker_and_unstack_keep_table_state_stable() -> None:
     assert not any(e.kind == "card.moved" and e.payload.get("relinked") for e in all_evs)
     a_cards = [c for c in reducer.cards if c.card_id == "CARD-A"]
     assert len(a_cards) == 1 and a_cards[0].instance_id == "1:1"
+
+
+@pytest.mark.parametrize(
+    "bundle_rel",
+    [
+        "browser/dist/cardvision.js",
+        "browser/dist/npm-core/dist/experimental.js",
+    ],
+)
+def test_python_browser_table_state_parity(bundle_rel: str) -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from cardvision.infer.board_graph import RemovedTrackRecord
+
+    bundle = Path(__file__).resolve().parents[1] / bundle_rel
+    if not shutil.which("node") or not bundle.is_file():
+        pytest.skip(f"requires node and built {bundle_rel}")
+
+    fw, fh = 1920, 1080
+    hand_lane = (0.12, 0.42, 0.08, 0.16)
+    hand_disc = (0.78, 0.64, 0.10, 0.12)
+
+    def ser_snap(s: TrackSnapshot) -> dict:
+        return {
+            "frameIndex": s.frame_index,
+            "tSec": s.t_sec,
+            "trackId": s.track_id,
+            "cls": s.cls,
+            "state": s.state,
+            "provenance": s.provenance,
+            "box": list(s.box),
+            "quad": [list(p) for p in s.quad] if s.quad is not None else None,
+            "occludedBy": list(s.occluded_by),
+            "occludedByTrackIds": list(s.occluded_by_track_ids),
+            "occlusionReasons": list(s.occlusion_reasons),
+            "lockedCardId": s.locked_card_id,
+            "lockedName": s.locked_name,
+            "lockedIdentity": s.locked_identity,
+            "lockConfidence": s.lock_confidence,
+            "rawConfidence": s.raw_confidence,
+            "confirmed": s.confirmed,
+            "movingDebounced": s.moving_debounced,
+            "rawTopId": s.raw_top_id,
+            "rawTopName": s.raw_top_name,
+            "rawAccepted": s.raw_accepted,
+            "qualityScore": s.quality_score,
+            "overlapFrac": s.overlap_frac,
+            "motionScore": s.motion_score,
+            "propagatedBackward": s.propagated_backward,
+            "detIndex": s.det_index,
+            "settledBox": list(s.settled_box),
+            "settledQuad": [list(p) for p in s.settled_quad] if s.settled_quad is not None else None,
+            "observedLook": s.observed_look,
+            "observedMatchesLock": s.observed_matches_lock,
+        }
+
+    def ser_removed(r: RemovedTrackRecord) -> dict:
+        return {
+            "trackId": r.track_id,
+            "reason": r.reason,
+            "lastSeenT": r.last_seen_t,
+            "lockedCardId": r.locked_card_id,
+            "lockedIdentity": r.locked_identity,
+            "cls": r.cls,
+        }
+
+    ops: list[dict] = []
+    py_events = []
+    py_cards_by_step = []
+    reducer = TableStateV2(
+        TableLayout.preset("2p_lr_upright"),
+        config=TableStateConfig(session_id="parity-v2"),
+    )
+
+    def run_step(
+        frame_index: int,
+        t_sec: float,
+        snaps: list[TrackSnapshot],
+        *,
+        discontinuity: bool = False,
+        removed_tracks: tuple[RemovedTrackRecord, ...] = (),
+        hands: tuple = (),
+    ) -> None:
+        res = reducer.step(
+            _step(frame_index, t_sec, snaps, discontinuity=discontinuity, removed_tracks=removed_tracks),
+            frame_size=(fw, fh),
+            hands=hands,
+        )
+        py_events.extend(res.events)
+        py_cards_by_step.append([c.to_json() for c in res.cards])
+        ops.append({
+            "op": "step",
+            "frameIndex": frame_index,
+            "tSec": t_sec,
+            "discontinuity": discontinuity,
+            "tracks": [ser_snap(s) for s in snaps],
+            "removedTracks": [ser_removed(r) for r in removed_tracks],
+            "hands": [list(h) for h in hands],
+        })
+
+    # Frame 0-1: Settle hand-entered card, stationary card, and duplicate copies in 2p_lr_upright.
+    run_step(
+        0,
+        0.0,
+        [
+            _make_snap(0, 0.0, "trk_drag", card_id="OGN-001", name="Alpha", cx=350.0, cy=540.0, angle_deg=0.0),
+            _make_snap(0, 0.0, "disc_1", card_id="DISC-A", name="Disc A", cx=1600.0, cy=750.0, angle_deg=0.0),
+            _make_snap(0, 0.0, "dup_1", card_id="DUP-1", name="Rune", cx=400.0, cy=250.0, angle_deg=0.0),
+            _make_snap(0, 0.0, "dup_2", card_id="DUP-1", name="Rune", cx=400.0, cy=800.0, angle_deg=0.0),
+        ],
+        hands=(hand_lane,),
+    )
+    run_step(
+        1,
+        0.5,
+        [
+            _make_snap(1, 0.5, "trk_drag", card_id="OGN-001", name="Alpha", cx=350.0, cy=540.0, angle_deg=0.0),
+            _make_snap(1, 0.5, "disc_1", card_id="DISC-A", name="Disc A", cx=1600.0, cy=750.0, angle_deg=0.0),
+            _make_snap(1, 0.5, "dup_1", card_id="DUP-1", name="Rune", cx=400.0, cy=250.0, angle_deg=0.0),
+            _make_snap(1, 0.5, "dup_2", card_id="DUP-1", name="Rune", cx=400.0, cy=800.0, angle_deg=0.0),
+        ],
+    )
+    # Tap trk_drag (90 deg for 2 frames) while confirming discard spot (2 distinct replaced cards).
+    run_step(
+        2,
+        1.0,
+        [
+            _make_snap(2, 1.0, "trk_drag", card_id="OGN-001", name="Alpha", cx=350.0, cy=540.0, angle_deg=90.0),
+            _make_snap(2, 1.0, "disc_2", card_id="DISC-B", name="Disc B", cx=1602.0, cy=752.0, angle_deg=0.0),
+            _make_snap(2, 1.0, "dup_1", card_id="DUP-1", name="Rune", cx=400.0, cy=250.0, angle_deg=0.0),
+        ],
+        removed_tracks=(
+            RemovedTrackRecord(track_id="disc_1", reason="replaced", last_seen_t=0.5, locked_card_id="DISC-A"),
+            RemovedTrackRecord(track_id="dup_2", reason="clear", last_seen_t=0.5, locked_card_id="DUP-1"),
+        ),
+    )
+    run_step(
+        3,
+        1.5,
+        [
+            _make_snap(3, 1.5, "trk_drag", card_id="OGN-001", name="Alpha", cx=350.0, cy=540.0, angle_deg=90.0),
+            _make_snap(3, 1.5, "disc_3", card_id="DISC-C", name="Disc C", cx=1601.0, cy=751.0, angle_deg=0.0),
+            _make_snap(3, 1.5, "dup_1", card_id="DUP-1", name="Rune", cx=400.0, cy=250.0, angle_deg=0.0),
+            # Unambiguous duplicate relink from dup_2 (1:2) -> dup_3 on the right side.
+            _make_snap(3, 1.5, "dup_3", card_id="DUP-1", name="Rune", cx=1500.0, cy=800.0, angle_deg=180.0),
+        ],
+        removed_tracks=(RemovedTrackRecord(track_id="disc_2", reason="replaced", last_seen_t=1.0, locked_card_id="DISC-B"),),
+    )
+    # Cross-track relink of trk_drag directly onto confirmed discard spot.
+    run_step(
+        4,
+        2.0,
+        [
+            _make_snap(4, 2.0, "disc_3", card_id="DISC-C", name="Disc C", cx=1601.0, cy=751.0, angle_deg=0.0),
+            _make_snap(4, 2.0, "dup_1", card_id="DUP-1", name="Rune", cx=400.0, cy=250.0, angle_deg=0.0),
+            _make_snap(4, 2.0, "dup_3", card_id="DUP-1", name="Rune", cx=1500.0, cy=800.0, angle_deg=180.0),
+        ],
+        removed_tracks=(RemovedTrackRecord(track_id="trk_drag", reason="clear", last_seen_t=1.5, locked_card_id="OGN-001"),),
+    )
+    run_step(
+        5,
+        3.0,
+        [
+            _make_snap(5, 3.0, "disc_3", card_id="DISC-C", name="Disc C", cx=1601.0, cy=751.0, angle_deg=0.0),
+            _make_snap(5, 3.0, "dup_1", card_id="DUP-1", name="Rune", cx=400.0, cy=250.0, angle_deg=0.0),
+            _make_snap(5, 3.0, "dup_3", card_id="DUP-1", name="Rune", cx=1500.0, cy=800.0, angle_deg=180.0),
+            _make_snap(5, 3.0, "trk_drag_relink", card_id="OGN-001", name="Alpha", cx=1600.0, cy=750.0, angle_deg=0.0),
+        ],
+    )
+    # setLayout purges discard spots and advances epoch.
+    py_events.append(reducer.set_layout(TableLayout.preset("2p_lr"), t_sec=3.5))
+    ops.append({"op": "setLayout", "layout": "2p_lr", "tSec": 3.5})
+    run_step(
+        6,
+        4.0,
+        [_make_snap(6, 4.0, "trk_after_lay", card_id="OGN-099", name="Fresh", cx=1600.0, cy=750.0, angle_deg=-90.0)],
+        hands=(hand_disc,),
+    )
+    # Explicit reset advances epoch without reusing counters.
+    py_events.extend(reducer.reset(t_sec=4.5, reason="manual"))
+    ops.append({"op": "reset", "tSec": 4.5, "reason": "manual"})
+    # Discontinuity on next step advances epoch again.
+    run_step(
+        7,
+        12.0,
+        [_make_snap(7, 12.0, "trk_post_disc", card_id="OGN-100", name="After", cx=350.0, cy=540.0, angle_deg=90.0)],
+        discontinuity=True,
+    )
+
+    py_jsonl = events_to_jsonl(py_events)
+    py_parsed = [json.loads(line) for line in py_jsonl.splitlines()]
+
+    script = f"""
+import {{ TableLayout, TableStateV2, cardStateV2ToJson, eventsToJsonl }} from {json.dumps(bundle.as_uri())};
+const ops = {json.dumps(ops)};
+const r = new TableStateV2(TableLayout.preset("2p_lr_upright"), {{ sessionId: "parity-v2" }});
+const events = [];
+const cardsByStep = [];
+for (const op of ops) {{
+  if (op.op === "setLayout") {{
+    events.push(r.setLayout(TableLayout.preset(op.layout), {{ tSec: op.tSec }}));
+  }} else if (op.op === "reset") {{
+    events.push(...r.reset({{ tSec: op.tSec, reason: op.reason }}));
+  }} else {{
+    const res = r.step(
+      {{
+        frameIndex: op.frameIndex,
+        tSec: op.tSec,
+        discontinuity: op.discontinuity,
+        tracks: op.tracks,
+        byDetIndex: new Map(),
+        removedTracks: op.removedTracks,
+      }},
+      {{ frameSize: [{fw}, {fh}], hands: op.hands }},
+    );
+    events.push(...res.events);
+    cardsByStep.push(res.cards.map(cardStateV2ToJson));
+  }}
+}}
+console.log(JSON.stringify({{ jsonl: eventsToJsonl(events), cardsByStep }}));
+"""
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+    ts_out = json.loads(proc.stdout)
+    ts_lines = ts_out["jsonl"].splitlines()
+    ts_parsed = [json.loads(line) for line in ts_lines]
+
+    assert ts_out["jsonl"].endswith("\n")
+    # Every serialized line has strictly sorted top-level keys and exact deep parity with Python.
+    for line in ts_lines:
+        parsed_line = json.loads(line)
+        assert list(parsed_line.keys()) == sorted(parsed_line.keys())
+    assert len(ts_parsed) == len(py_parsed)
+    assert ts_parsed == py_parsed
+    assert ts_out["cardsByStep"] == py_cards_by_step
+    assert any(e["kind"] == "card.moved" and e["payload"].get("transition") == "board_to_discard" for e in py_parsed)
+    assert any(e["kind"] == "card.entered" and e["payload"].get("transition") == "hand_to_board" for e in py_parsed)
+    assert any(e["kind"] == "card.turned" for e in py_parsed)
+
+
+def test_python_browser_half_tie_rounding_parity() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    bundle = Path(__file__).resolve().parents[1] / "browser" / "dist" / "cardvision.js"
+    if not shutil.which("node") or not bundle.is_file():
+        pytest.skip("requires node and built browser/dist/cardvision.js")
+
+    angle_cases = [
+        (2.675, -1),
+        (-2.675, 0),
+        (0.145, 0),
+        (-179.996, 0),
+    ]
+    quads = [
+        {"quad": [list(p) for p in _rotated_quad(100.0, 100.0, 63.0, 88.0, deg)], "look": look}
+        for deg, look in angle_cases
+    ]
+    py_angles = [fold_angle_deg(_rotated_quad(100.0, 100.0, 63.0, 88.0, deg), look) for deg, look in angle_cases]
+
+    # Exercise exact half-tie rounding in CardStateV2.confidence (4 dp) and SeatSpec.uprightDeg (2 dp).
+    tie_conf_values = [0.90055, 1.23465, 0.005, -0.005, 2.675, -2.675]
+    py_seats = [SeatSpec(f"seat_{i}", v, (0.0, 0.0, 0.5, 1.0)).to_json()["uprightDeg"] for i, v in enumerate(tie_conf_values)]
+    py_confs = [round(v, 4) for v in tie_conf_values]
+
+    script = f"""
+import {{ SeatSpec, TableLayout, TableStateV2, foldAngleDeg }} from {json.dumps(bundle.as_uri())};
+const quads = {json.dumps(quads)};
+const vals = {json.dumps(tie_conf_values)};
+const angles = quads.map((c) => foldAngleDeg(c.quad, c.look));
+const seats = vals.map((v, i) => new SeatSpec("seat_" + i, v, [0, 0, 0.5, 1]).toJson().uprightDeg);
+const r = new TableStateV2(TableLayout.preset("solo"));
+const confs = vals.map((v, i) => {{
+  const res = r.step({{
+    frameIndex: i,
+    tSec: i * 0.5,
+    discontinuity: false,
+    tracks: [{{
+      frameIndex: i,
+      tSec: i * 0.5,
+      trackId: "tie_trk_" + i,
+      cls: 0,
+      state: "VISIBLE",
+      provenance: "observed",
+      box: [100, 100, 63, 88],
+      quad: quads[0].quad,
+      occludedBy: [],
+      occludedByTrackIds: [],
+      occlusionReasons: [],
+      lockedCardId: "TIE-" + i,
+      lockedName: "Tie",
+      lockedIdentity: "TIE-" + i,
+      lockConfidence: v,
+      rawConfidence: v,
+      confirmed: true,
+      movingDebounced: false,
+      rawTopId: "TIE-" + i,
+      rawTopName: "Tie",
+      rawAccepted: true,
+      qualityScore: 0.95,
+      overlapFrac: 0,
+      motionScore: 0,
+      propagatedBackward: false,
+      detIndex: 0,
+      settledBox: [100, 100, 63, 88],
+      settledQuad: quads[0].quad,
+      observedLook: 0,
+      observedMatchesLock: true,
+    }}],
+    byDetIndex: new Map(),
+    removedTracks: [],
+  }}, {{ frameSize: [1000, 1000] }});
+  const entered = res.events.find((e) => e.kind === "card.entered");
+  return entered.payload.confidence;
+}});
+console.log(JSON.stringify({{ angles, seats, confs }}));
+"""
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+    ts_out = json.loads(proc.stdout)
+    assert ts_out["angles"] == py_angles
+    assert ts_out["seats"] == py_seats
+    assert ts_out["confs"] == py_confs

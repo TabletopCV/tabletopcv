@@ -77,6 +77,22 @@ export function quadTiltDeg(quad: Quad): number {
   return folded <= -45 ? 45 : folded;
 }
 
+/** Unsigned long-edge axis angle in `[0, 180)` degrees for modulo-180 rotation checks. */
+export function quadAxisAngleDeg(quad: Quad): number {
+  const q = canonicalizeQuad(quad, true);
+  let dx = q[2][0] - q[1][0] + (q[3][0] - q[0][0]);
+  let dy = q[2][1] - q[1][1] + (q[3][1] - q[0][1]);
+  if (Math.hypot(dx, dy) < 1e-9) {
+    dx = q[2][0] - q[1][0];
+    dy = q[2][1] - q[1][1];
+    if (Math.hypot(dx, dy) < 1e-9) return 0;
+  }
+  const raw = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const deg = ((raw % 180) + 180) % 180;
+  if (deg >= 180 || deg === 0) return 0;
+  return deg;
+}
+
 /**
  * Signed clockwise angle in `(-180, 180]` degrees of a card's printed top edge from frame-up.
  * Mirrors Python `cardvision/detect/quad.py#card_up_angle_deg`: `canonicalizeQuad(quad, true)`
@@ -110,6 +126,61 @@ export function cardUpAngleDeg(quad: Quad, look = 0): number {
   if (deg <= -180) deg = 180;
   else if (deg > 180) deg -= 360;
   return deg === 0 ? 0 : deg;
+}
+
+const F64_BUF = new ArrayBuffer(8);
+const F64_VIEW = new DataView(F64_BUF);
+
+/**
+ * Round an IEEE-754 binary float64 value half-to-even to `decimals` fractional digits,
+ * matching CPython `round(value, decimals)` on exact binary representations (including
+ * decimal half-ties such as `2.675 -> 2.67` and `0.005 -> 0.01`).
+ */
+export function roundHalfEven(value: number, decimals: number): number {
+  if (!Number.isFinite(value) || value === 0) return value === 0 ? 0 : value;
+  const d = Math.max(0, Math.trunc(decimals));
+  F64_VIEW.setFloat64(0, value, false);
+  const bits = F64_VIEW.getBigUint64(0, false);
+  const negative = (bits >> 63n) !== 0n;
+  const expBits = Number((bits >> 52n) & 0x7ffn);
+  const fracBits = bits & 0xfffffffffffffn;
+  const mant = expBits === 0 ? fracBits : (1n << 52n) | fracBits;
+  const exp2 = expBits === 0 ? -1074 : expBits - 1075;
+  if (exp2 >= 0) return value;
+  const shift2 = -exp2 - d;
+  if (shift2 <= 0) return value;
+  const denomShift = BigInt(shift2);
+  const num = mant * 5n ** BigInt(d);
+  const q0 = num >> denomShift;
+  const rem = num & ((1n << denomShift) - 1n);
+  const half = 1n << (denomShift - 1n);
+  const q = rem > half || (rem === half && (q0 & 1n) === 1n) ? q0 + 1n : q0;
+  if (q === 0n) return 0;
+  if (d === 0) {
+    const out = Number(negative ? -q : q);
+    return out === 0 ? 0 : out;
+  }
+  const digits = q.toString().padStart(d + 1, "0");
+  const out = Number(`${negative ? "-" : ""}${digits.slice(0, -d)}.${digits.slice(-d)}`);
+  return out === 0 ? 0 : out;
+}
+
+/**
+ * Rounded card-up angle in `(-180, 180]` with quarter-turn fallback when `quad` is `null`.
+ * Mirrors Python `cardvision/detect/quad.py#fold_angle_deg`.
+ */
+export function foldAngleDeg(quad: Quad | null, look = 0): number {
+  let total: number;
+  if (quad !== null) {
+    total = roundHalfEven(cardUpAngleDeg(quad, look), 2);
+  } else {
+    const raw = Math.trunc(look) * 90;
+    total = ((raw % 360) + 360) % 360;
+    if (total > 180) total -= 360;
+    total = roundHalfEven(total, 2);
+  }
+  if (total <= -180) return 180;
+  return total === 0 ? 0 : total;
 }
 
 /** Rotated rectangle `{ cx, cy, w, h, angle }` derived from a 4-corner quad. */

@@ -318,7 +318,37 @@ def test_python_browser_board_graph_parity() -> None:
     ]
 
     py_graph = BoardGraph(BoardGraphConfig(record_history=True))
-    py_steps = [py_graph.step(t, obs).to_json() for t, obs in scenario]
+    py_raw_steps = [py_graph.step(t, obs) for t, obs in scenario]
+    py_steps = [s.to_json() for s in py_raw_steps]
+    py_extra = [
+        {
+            "removedTracks": [
+                {
+                    "trackId": r.track_id,
+                    "reason": r.reason,
+                    "lastSeenT": round(r.last_seen_t, 4),
+                    "lockedCardId": r.locked_card_id,
+                    "lockedIdentity": r.locked_identity,
+                    "cls": r.cls,
+                }
+                for r in s.removed_tracks
+            ],
+            "tracks": [
+                {
+                    "settledBox": [round(v, 3) for v in t.settled_box],
+                    "settledQuad": (
+                        [[round(float(x), 3), round(float(y), 3)] for x, y in t.settled_quad]
+                        if t.settled_quad is not None
+                        else None
+                    ),
+                    "observedLook": t.observed_look,
+                    "observedMatchesLock": t.observed_matches_lock,
+                }
+                for t in s.tracks
+            ],
+        }
+        for s in py_raw_steps
+    ]
     py_bidir = {str(k): [s.to_json() for s in v] for k, v in py_graph.consolidate_bidirectional().items()}
 
     js_frames = []
@@ -352,6 +382,20 @@ const steps = frames.map((f) => {{
     tSec: Math.round(res.tSec * 10000) / 10000,
     discontinuity: res.discontinuity,
     tracks: res.tracks.map(trackSnapshotToJson),
+    extraTracks: res.tracks.map((t) => ({{
+      settledBox: t.settledBox.map((v) => Math.round(v * 1000) / 1000),
+      settledQuad: t.settledQuad ? t.settledQuad.map(([x, y]) => [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000]) : null,
+      observedLook: t.observedLook,
+      observedMatchesLock: t.observedMatchesLock,
+    }})),
+    removedTracks: res.removedTracks.map((r) => ({{
+      trackId: r.trackId,
+      reason: r.reason,
+      lastSeenT: Math.round(r.lastSeenT * 10000) / 10000,
+      lockedCardId: r.lockedCardId,
+      lockedIdentity: r.lockedIdentity,
+      cls: r.cls,
+    }})),
   }};
 }});
 const bidir = {{}};
@@ -374,19 +418,197 @@ console.log(JSON.stringify({{ steps, bidir }}));
                 assert ts_snap[key] == py_snap[key], f"mismatch on {key}: {ts_snap[key]!r} vs {py_snap[key]!r}"
 
     assert len(ts_out["steps"]) == len(py_steps)
-    for ts_step, py_step in zip(ts_out["steps"], py_steps, strict=True):
+    for ts_step, py_step, py_ex in zip(ts_out["steps"], py_steps, py_extra, strict=True):
         assert ts_step["frameIndex"] == py_step["frameIndex"]
         assert ts_step["discontinuity"] == py_step["discontinuity"]
         assert ts_step["tSec"] == pytest.approx(py_step["tSec"], abs=1e-4)
         assert len(ts_step["tracks"]) == len(py_step["tracks"])
+        assert ts_step["removedTracks"] == py_ex["removedTracks"]
         for ts_t, py_t in zip(ts_step["tracks"], py_step["tracks"], strict=True):
             _assert_snap_equal(ts_t, py_t)
+        for ts_e, py_e in zip(ts_step["extraTracks"], py_ex["tracks"], strict=True):
+            assert ts_e["settledBox"] == pytest.approx(py_e["settledBox"], abs=1.01e-3)
+            assert ts_e["settledQuad"] == py_e["settledQuad"]
+            assert ts_e["observedLook"] == py_e["observedLook"]
+            assert ts_e["observedMatchesLock"] == py_e["observedMatchesLock"]
 
     assert set(ts_out["bidir"].keys()) == set(py_bidir.keys())
     for k in py_bidir:
         assert len(ts_out["bidir"][k]) == len(py_bidir[k])
         for ts_t, py_t in zip(ts_out["bidir"][k], py_bidir[k], strict=True):
             _assert_snap_equal(ts_t, py_t)
+
+
+def test_python_browser_board_graph_removed_tracks_and_axis_rot_parity() -> None:
+    bundle = Path(__file__).resolve().parents[1] / "browser" / "dist" / "cardvision.js"
+    if not shutil.which("node") or not bundle.is_file():
+        pytest.skip("requires node and built browser/dist/cardvision.js")
+
+    import math
+
+    def rquad(cx: float, cy: float, w: float, h: float, deg: float):
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        hw, hh = w * 0.5, h * 0.5
+        return tuple(
+            (cx + x * ca - y * sa, cy + x * sa + y * ca)
+            for x, y in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))
+        )
+
+    def aabb(q):
+        xs = [p[0] for p in q]
+        ys = [p[1] for p in q]
+        return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+    def mk(idx: int, cid: str, q, *, cls: int = 0, accepted: bool = True, look: int = 0) -> BoardObservation:
+        return BoardObservation(
+            det_index=idx,
+            box=aabb(q),
+            det_score=0.95,
+            cls=cls,
+            quad=q,
+            orientation=look,
+            top_candidates=(BoardCandidate(identity=cid, card_id=cid, name=cid, similarity=0.9),),
+            top1_sim=0.9,
+            margin=0.25,
+            raw_accepted=accepted,
+            glare_frac=0.0,
+            sharpness=0.9,
+            haze_contrast=0.8,
+            motion_score=0.0,
+        )
+
+    q_up = rquad(200.0, 200.0, 63.0, 88.0, 0.0)
+    q_rot = rquad(200.0, 200.0, 63.0, 88.0, 25.0)
+    hand = (170.0, 170.0, 120.0, 140.0)
+    frames = [
+        (0.0, [mk(0, "CARD-1", q_up, look=0)], []),
+        (0.5, [mk(0, "CARD-1", q_rot, look=1)], []),
+        (1.0, [mk(0, "CARD-1", q_rot, look=1)], []),
+        (1.5, [mk(0, "CARD-1", q_rot, look=1)], []),
+        # Single back flicker holds; second emits face_hidden.
+        (2.0, [mk(0, "CARD-1", q_rot, cls=1, accepted=False)], []),
+        (2.5, [mk(0, "CARD-1", q_rot, cls=1, accepted=False)], []),
+        # Replaced track emits reason="replaced".
+        (3.0, [mk(0, "CARD-A", q_up)], []),
+        (3.5, [mk(0, "CARD-B", q_up)], []),
+        (4.2, [mk(0, "CARD-B", q_up)], []),
+        # Hand timeout emits reason="timeout".
+        (4.5, [], [hand]),
+        (5.5, [], [hand]),
+        # Clear emits reason="clear".
+        (6.0, [mk(0, "CARD-C", q_up)], []),
+        (6.5, [], []),
+        (7.8, [], []),
+        # Discontinuity emits reason="discontinuity".
+        (8.0, [mk(0, "CARD-D", q_up)], []),
+        (20.0, [], []),
+    ]
+
+    cfg_kwargs = {
+        "empty_remove_sec": 1.0,
+        "replacement_clear_sec": 0.5,
+        "max_hand_occluded_sec": 0.8,
+        "settle_frames_needed": 2,
+    }
+    py_g = BoardGraph(BoardGraphConfig(**cfg_kwargs))
+    py_res = [py_g.step(t, obs, hand_boxes=hbs) for t, obs, hbs in frames]
+
+    js_frames = [
+        {
+            "t": t,
+            "handBoxes": [list(hb) for hb in hbs],
+            "obs": [
+                {
+                    "detIndex": o.det_index,
+                    "box": list(o.box),
+                    "detScore": o.det_score,
+                    "cls": o.cls,
+                    "quad": [list(p) for p in o.quad] if o.quad is not None else None,
+                    "orientation": o.orientation,
+                    "topCandidates": [
+                        {"identity": c.identity, "cardId": c.card_id, "name": c.name, "similarity": c.similarity}
+                        for c in o.top_candidates
+                    ],
+                    "top1Sim": o.top1_sim,
+                    "margin": o.margin,
+                    "rawAccepted": o.raw_accepted,
+                    "glareFrac": o.glare_frac,
+                    "sharpness": o.sharpness,
+                    "hazeContrast": o.haze_contrast,
+                    "motionScore": o.motion_score,
+                }
+                for o in obs_list
+            ],
+        }
+        for t, obs_list, hbs in frames
+    ]
+    script = f"""
+import {{ BoardGraph }} from {json.dumps(bundle.as_uri())};
+const frames = {json.dumps(js_frames)};
+const g = new BoardGraph({{
+  emptyRemoveSec: 1.0,
+  replacementClearSec: 0.5,
+  maxHandOccludedSec: 0.8,
+  settleFramesNeeded: 2,
+}});
+const out = frames.map((f) => {{
+  const res = g.step(f.t, f.obs, null, {{ handBoxes: f.handBoxes }});
+  return {{
+    discontinuity: res.discontinuity,
+    removedTracks: res.removedTracks.map((r) => ({{
+      trackId: r.trackId,
+      reason: r.reason,
+      lastSeenT: Math.round(r.lastSeenT * 10000) / 10000,
+      lockedCardId: r.lockedCardId,
+      lockedIdentity: r.lockedIdentity,
+      cls: r.cls,
+    }})),
+    tracks: res.tracks.map((t) => ({{
+      trackId: t.trackId,
+      state: t.state,
+      observedLook: t.observedLook,
+      observedMatchesLock: t.observedMatchesLock,
+      settledQuad: t.settledQuad ? t.settledQuad.map(([x, y]) => [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000]) : null,
+    }})),
+  }};
+}});
+console.log(JSON.stringify(out));
+"""
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+    ts_res = json.loads(proc.stdout)
+    all_reasons = set()
+    for py_s, ts_s in zip(py_res, ts_res, strict=True):
+        py_rem = [
+            {
+                "trackId": r.track_id,
+                "reason": r.reason,
+                "lastSeenT": round(r.last_seen_t, 4),
+                "lockedCardId": r.locked_card_id,
+                "lockedIdentity": r.locked_identity,
+                "cls": r.cls,
+            }
+            for r in py_s.removed_tracks
+        ]
+        all_reasons.update(r["reason"] for r in py_rem)
+        assert ts_s["discontinuity"] == py_s.discontinuity
+        assert ts_s["removedTracks"] == py_rem
+        py_tr = [
+            {
+                "trackId": t.track_id,
+                "state": t.state,
+                "observedLook": t.observed_look,
+                "observedMatchesLock": t.observed_matches_lock,
+                "settledQuad": (
+                    [[round(float(x), 3), round(float(y), 3)] for x, y in t.settled_quad]
+                    if t.settled_quad is not None
+                    else None
+                ),
+            }
+            for t in py_s.tracks
+        ]
+        assert ts_s["tracks"] == py_tr
+    assert all_reasons == {"clear", "replaced", "timeout", "face_hidden", "discontinuity"}
 
 
 def test_python_browser_board_graph_hand_and_priors_parity() -> None:
