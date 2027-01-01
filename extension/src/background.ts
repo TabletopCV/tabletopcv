@@ -38,6 +38,19 @@ export interface StorageLike {
 const enqueueStorageMutation = createMutationQueue();
 const pageOpenQueues = new Map<string, ReturnType<typeof createMutationQueue>>();
 
+/** Window (ms) in which a newly created tab that has not yet appeared in `runtime.getContexts`
+ *  is still recognized as loading this extension page before falling back to creating a new tab. */
+const PENDING_TAB_WINDOW_MS = 5_000;
+
+interface PendingCreatedTab {
+  readonly tabId: number;
+  readonly windowId?: number;
+  readonly url: string;
+  readonly createdAt: number;
+}
+
+const pendingCreatedTabs = new Map<string, PendingCreatedTab>();
+
 function getPageOpenQueue(basePath: string): ReturnType<typeof createMutationQueue> {
   let queue = pageOpenQueues.get(basePath);
   if (!queue) {
@@ -47,13 +60,111 @@ function getPageOpenQueue(basePath: string): ReturnType<typeof createMutationQue
   return queue;
 }
 
+export interface ExtensionTabContext {
+  readonly tabId?: number;
+  readonly windowId?: number;
+  readonly documentUrl?: string;
+}
+
 export interface OpenPageDeps {
   getUrl(path: string): string;
   queryTabs(queryInfo: { url: string }): Promise<Array<{ id?: number; windowId?: number }>>;
+  getContexts?: (filter: { contextTypes: string[] }) => Promise<ExtensionTabContext[]>;
+  getTab?: (tabId: number) => Promise<{ id?: number; windowId?: number; status?: string } | undefined>;
   updateTab(tabId: number, props: { url?: string; active?: boolean }): Promise<unknown>;
-  createTab(props: { url: string; active: boolean }): Promise<{ windowId?: number }>;
+  createTab(props: { url: string; active: boolean }): Promise<{ id?: number; windowId?: number }>;
   sendTabMessage(tabId: number, message: Record<string, unknown>): Promise<unknown>;
   focusWindow?: (windowId: number) => Promise<unknown>;
+  now?: () => number;
+}
+
+function matchesExtensionPageUrl(docUrl: string | undefined, baseUrl: string): boolean {
+  if (typeof docUrl !== "string") return false;
+  if (docUrl === baseUrl) return true;
+  if (!docUrl.startsWith(baseUrl)) return false;
+  const boundary = docUrl[baseUrl.length];
+  return boundary === "?" || boundary === "#";
+}
+
+async function findTabFromContexts(
+  baseUrl: string,
+  deps: OpenPageDeps,
+): Promise<{ id: number; windowId?: number } | null> {
+  if (!deps.getContexts) return null;
+  try {
+    const contexts = await deps.getContexts({ contextTypes: ["TAB"] });
+    for (const ctx of contexts) {
+      if (
+        typeof ctx.tabId === "number" &&
+        ctx.tabId >= 0 &&
+        matchesExtensionPageUrl(ctx.documentUrl, baseUrl)
+      ) {
+        return {
+          id: ctx.tabId,
+          ...(typeof ctx.windowId === "number" && ctx.windowId >= 0 ? { windowId: ctx.windowId } : {}),
+        };
+      }
+    }
+  } catch {
+    // Fall back to tabs.query / pending creation tracking.
+  }
+  return null;
+}
+
+async function resolveExistingExtensionTab(
+  baseUrl: string,
+  deps: OpenPageDeps,
+  nowMs: number,
+): Promise<{ id: number; windowId?: number; pendingUrl?: string } | null> {
+  // 1. Prefer MV3 chrome.runtime.getContexts (works without the "tabs" permission).
+  const fromContexts = await findTabFromContexts(baseUrl, deps);
+  if (fromContexts) {
+    pendingCreatedTabs.delete(baseUrl);
+    return fromContexts;
+  }
+
+  // 2. Fallback to tabs.query when permissions/environment expose extension tab URLs.
+  const existing = await deps.queryTabs({ url: `${baseUrl}*` });
+  const first = existing[0];
+  if (first?.id !== undefined) {
+    pendingCreatedTabs.delete(baseUrl);
+    return {
+      id: first.id,
+      ...(first.windowId !== undefined ? { windowId: first.windowId } : {}),
+    };
+  }
+
+  // 3. Cover the brief window right after tabs.create while the tab is still loading and has not
+  //    yet created its document context in runtime.getContexts.
+  const pending = pendingCreatedTabs.get(baseUrl);
+  if (!pending) return null;
+  if (nowMs - pending.createdAt > PENDING_TAB_WINDOW_MS || !deps.getTab) {
+    pendingCreatedTabs.delete(baseUrl);
+    return null;
+  }
+  let tab: { id?: number; windowId?: number; status?: string } | undefined;
+  try {
+    tab = await deps.getTab(pending.tabId);
+  } catch {
+    pendingCreatedTabs.delete(baseUrl);
+    return null;
+  }
+  if (!tab || tab.id === undefined) {
+    pendingCreatedTabs.delete(baseUrl);
+    return null;
+  }
+  if (tab.status === "loading") {
+    const windowId = tab.windowId ?? pending.windowId;
+    return {
+      id: tab.id,
+      ...(windowId !== undefined ? { windowId } : {}),
+      pendingUrl: pending.url,
+    };
+  }
+  // Tab finished loading: re-check getContexts once in case it completed between step 1 and now.
+  // If it still does not appear as our extension page, the user navigated away; do not hijack it.
+  pendingCreatedTabs.delete(baseUrl);
+  return findTabFromContexts(baseUrl, deps);
 }
 
 async function focusOrOpenExtensionPageNow(
@@ -63,18 +174,18 @@ async function focusOrOpenExtensionPageNow(
 ): Promise<void> {
   const baseUrl = deps.getUrl(basePath);
   const fullUrl = query ? `${baseUrl}?${query}` : baseUrl;
-  const existing = await deps.queryTabs({ url: `${baseUrl}*` });
-  const first = existing[0];
-  if (first?.id !== undefined) {
+  const nowMs = deps.now ? deps.now() : Date.now();
+  const target = await resolveExistingExtensionTab(baseUrl, deps, nowMs);
+  if (target !== null) {
     const installParam = query ? new URLSearchParams(query).get("install") : null;
     if (installParam) {
-      await deps.updateTab(first.id, { active: true });
-      if (first.windowId !== undefined && deps.focusWindow) {
-        await deps.focusWindow(first.windowId).catch(() => undefined);
+      await deps.updateTab(target.id, { active: true });
+      if (target.windowId !== undefined && deps.focusWindow) {
+        await deps.focusWindow(target.windowId).catch(() => undefined);
       }
       let handled = false;
       try {
-        const reply = (await deps.sendTabMessage(first.id, { type: "open-install-url", url: installParam })) as
+        const reply = (await deps.sendTabMessage(target.id, { type: "open-install-url", url: installParam })) as
           | { ok?: boolean }
           | undefined;
         handled = reply?.ok === true;
@@ -82,18 +193,37 @@ async function focusOrOpenExtensionPageNow(
         handled = false;
       }
       if (!handled) {
-        await deps.updateTab(first.id, { url: fullUrl, active: true });
+        if (target.pendingUrl === fullUrl) {
+          return;
+        }
+        await deps.updateTab(target.id, { url: fullUrl, active: true });
+        if (target.pendingUrl !== undefined) {
+          pendingCreatedTabs.set(baseUrl, {
+            tabId: target.id,
+            ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
+            url: fullUrl,
+            createdAt: nowMs,
+          });
+        }
       }
       return;
     }
     const updateProps: { url?: string; active?: boolean } = query ? { url: fullUrl, active: true } : { active: true };
-    await deps.updateTab(first.id, updateProps);
-    if (first.windowId !== undefined && deps.focusWindow) {
-      await deps.focusWindow(first.windowId).catch(() => undefined);
+    await deps.updateTab(target.id, updateProps);
+    if (target.windowId !== undefined && deps.focusWindow) {
+      await deps.focusWindow(target.windowId).catch(() => undefined);
     }
     return;
   }
   const created = await deps.createTab({ url: fullUrl, active: true });
+  if (created.id !== undefined) {
+    pendingCreatedTabs.set(baseUrl, {
+      tabId: created.id,
+      ...(created.windowId !== undefined ? { windowId: created.windowId } : {}),
+      url: fullUrl,
+      createdAt: nowMs,
+    });
+  }
   if (created.windowId !== undefined && deps.focusWindow) {
     await deps.focusWindow(created.windowId).catch(() => undefined);
   }
@@ -101,9 +231,8 @@ async function focusOrOpenExtensionPageNow(
 
 /** Focus an existing extension page tab (delivering `?install=...` via in-page message so active
  *  downloads are never aborted by a forced reload), or create a new tab if none exists.
- *  Serialized per `basePath` so concurrent IPC messages never race to open duplicate tabs
- *  (if a second call arrives before a newly created tab registers its listener, it reuses that
- *  single tab via `updateTab` rather than spawning a duplicate). */
+ *  Uses `runtime.getContexts` (which works without the `"tabs"` permission) plus short-lived
+ *  pending-creation tracking, serialized per `basePath` so concurrent IPC never opens duplicate tabs. */
 export function focusOrOpenExtensionPage(
   basePath: string,
   query: string,
@@ -117,6 +246,10 @@ async function openOrFocusExtensionPage(basePath: string, query = ""): Promise<v
   await focusOrOpenExtensionPage(basePath, query, {
     getUrl: (path) => chrome.runtime.getURL(path),
     queryTabs: (info) => chrome.tabs.query(info),
+    ...(typeof chrome.runtime.getContexts === "function"
+      ? { getContexts: (filter) => chrome.runtime.getContexts!(filter) }
+      : {}),
+    ...(typeof chrome.tabs.get === "function" ? { getTab: (tabId) => chrome.tabs.get(tabId) } : {}),
     updateTab: (tabId, props) => chrome.tabs.update(tabId, props),
     createTab: (props) => chrome.tabs.create(props),
     sendTabMessage: (tabId, msg) => chrome.tabs.sendMessage(tabId, msg),

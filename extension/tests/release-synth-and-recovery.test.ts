@@ -400,6 +400,91 @@ describe("background: focusOrOpenExtensionPage preserves active manager download
     await managerCall;
     expect(order).toEqual(["manager:start", "toy:done", "manager:end"]);
   });
+
+  it("discovers existing extension tabs via runtime.getContexts without tabs permission and deduplicates loading-tab bursts", async () => {
+    // 1. Existing manager tab discovered via getContexts even when tabs.query({ url }) returns [].
+    const focusedViaCtx: Array<{ tabId: number; props: { url?: string; active?: boolean } }> = [];
+    const sentViaCtx: Array<{ tabId: number; msg: Record<string, unknown> }> = [];
+    let createdViaCtx = 0;
+    await focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fp.json", {
+      getUrl: (p) => `chrome-extension://ctx-ext/${p}`,
+      queryTabs: async () => [],
+      getContexts: async () => [
+        { tabId: 88, windowId: 5, documentUrl: "chrome-extension://ctx-ext/manager.html2" },
+        { tabId: 89, windowId: 5, documentUrl: "about:blank" },
+        { tabId: 90, windowId: 5, documentUrl: "chrome-extension://ctx-ext/manager.html?install=old" },
+      ],
+      updateTab: async (tabId, props) => {
+        focusedViaCtx.push({ tabId, props });
+      },
+      createTab: async () => {
+        createdViaCtx += 1;
+        return { id: 99, windowId: 5 };
+      },
+      sendTabMessage: async (tabId, msg) => {
+        sentViaCtx.push({ tabId, msg });
+        return { ok: true };
+      },
+    });
+    expect(createdViaCtx).toBe(0);
+    expect(focusedViaCtx).toEqual([{ tabId: 90, props: { active: true } }]);
+    expect(sentViaCtx).toEqual([
+      { tabId: 90, msg: { type: "open-install-url", url: "https://cdn.example.com/p.json" } },
+    ]);
+
+    // 2. Rapid burst while newly created tab is still "loading" (not yet in getContexts) reuses the
+    //    single tab, skips redundant reload for identical install URL, updates for different install URL,
+    //    and never hijacks a tab once it finishes navigating away.
+    const liveTabs = new Map<number, { id: number; windowId: number; url: string; status: string }>();
+    const urlUpdates: Array<{ tabId: number; url?: string }> = [];
+    let nextId = 200;
+    let nowMs = 10_000;
+    let contexts: Array<{ tabId: number; windowId: number; documentUrl: string }> = [];
+
+    const deps = {
+      getUrl: (p: string) => `chrome-extension://burst-ext/${p}`,
+      queryTabs: async () => [],
+      getContexts: async () => contexts,
+      getTab: async (tabId: number) => liveTabs.get(tabId),
+      updateTab: async (tabId: number, props: { url?: string; active?: boolean }) => {
+        urlUpdates.push({ tabId, url: props.url });
+        const t = liveTabs.get(tabId);
+        if (t && props.url !== undefined) t.url = props.url;
+      },
+      createTab: async (props: { url: string; active: boolean }) => {
+        const id = ++nextId;
+        liveTabs.set(id, { id, windowId: 4, url: props.url, status: "loading" });
+        return { id, windowId: 4 };
+      },
+      sendTabMessage: async () => {
+        throw new Error("Receiving end does not exist");
+      },
+      now: () => nowMs,
+    };
+
+    // Three concurrent calls: identical URL, different URL, and bare open.
+    await Promise.all([
+      focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fa.json", deps),
+      focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fa.json", deps),
+      focusOrOpenExtensionPage("manager.html", "install=https%3A%2F%2Fcdn.example.com%2Fb.json", deps),
+      focusOrOpenExtensionPage("manager.html", "", deps),
+    ]);
+    expect(liveTabs.size).toBe(1);
+    expect(liveTabs.get(201)?.url).toBe("chrome-extension://burst-ext/manager.html?install=https%3A%2F%2Fcdn.example.com%2Fb.json");
+    // Identical URL call activated tab 201 without forcing a redundant navigation; only b.json navigated.
+    expect(urlUpdates.filter((u) => u.url !== undefined)).toEqual([
+      { tabId: 201, url: "chrome-extension://burst-ext/manager.html?install=https%3A%2F%2Fcdn.example.com%2Fb.json" },
+    ]);
+
+    // Simulate user navigating tab 201 away to another page (status complete, absent from getContexts).
+    liveTabs.get(201)!.status = "complete";
+    contexts = [];
+    nowMs += 500;
+    await focusOrOpenExtensionPage("manager.html", "", deps);
+    // Must open a fresh tab (202) instead of hijacking tab 201.
+    expect(liveTabs.size).toBe(2);
+    expect(liveTabs.get(202)?.url).toBe("chrome-extension://burst-ext/manager.html");
+  });
 });
 
 describe("background: H10 externally_connectable origin enforcement", () => {
