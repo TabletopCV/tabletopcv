@@ -6,6 +6,7 @@ from cardvision.serve.loader import (
     ServeLoadError,
     ServeRegistry,
     load_registry,
+    parse_game_pack_target,
     parse_game_target,
     resolve_weights_dir,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "create_server",
     "format_chapters",
     "load_registry",
+    "parse_game_pack_target",
     "parse_game_target",
     "resolve_weights_dir",
     "validate_cors_origin",

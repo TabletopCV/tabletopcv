@@ -7,7 +7,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from cardvision.serve.loader import ServeLoadError, load_registry
+from cardvision.serve.loader import ServeLoadError, load_registry, parse_pack_cache_dir
 from cardvision.serve.server import DEFAULT_HOST, DEFAULT_PORT, create_server, validate_cors_origin
 
 SUMMARY = "Run a local HTTP and OpenAPI 3.1 server for image and video card recognition."
@@ -19,8 +19,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--pack",
         action="append",
         default=[],
-        metavar="[GAME=]PATH",
-        help="local Game Pack v1 folder or tabletopcv-pack.json to serve (repeatable; optional GAME= prefix)",
+        metavar="[GAME=]PATH_OR_URL",
+        help="local Game Pack v1 folder, tabletopcv-pack.json, or https://.../tabletopcv-pack.json URL (repeatable; optional GAME= prefix)",
+    )
+    parser.add_argument(
+        "--pack-cache-dir",
+        type=parse_pack_cache_dir,
+        default=None,
+        metavar="DIR",
+        help="cache directory for verified remote HTTPS --pack downloads (default: $TABLETOPCV_PACK_CACHE_DIR, $XDG_CACHE_HOME/tabletopcv/packs, or ~/.cache/tabletopcv/packs)",
+    )
+    parser.add_argument(
+        "--refresh-packs",
+        action="store_true",
+        help="re-download and re-verify remote HTTPS --pack URLs even when already cached",
     )
     parser.add_argument(
         "--release",
@@ -73,6 +85,8 @@ def run(args: argparse.Namespace) -> int:
             packs=args.pack,
             releases=args.release,
             weights_dir=args.weights,
+            pack_cache_dir=args.pack_cache_dir,
+            refresh_packs=bool(args.refresh_packs),
         )
     except ServeLoadError as exc:
         print(f"tabletopcv serve: failed\n  - {exc}", file=sys.stderr)

@@ -50,8 +50,10 @@ Then open `http://127.0.0.1:8788/desk` and drive frames using **Start Browser Ca
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `--weights DIR` | none | Folder containing universal detector and recognizer ONNX files (required with `--pack`). |
-| `--pack [GAME=]PATH` | none | Local Game Pack v1 folder or `tabletopcv-pack.json` (verified with SHA-256). |
-| `--release [GAME=]PATH` | none | Local release folder or `release.json`. |
+| `--pack [GAME=]PATH_OR_URL` | none | Local Game Pack v1 folder, `tabletopcv-pack.json`, or `https://.../tabletopcv-pack.json` URL (SHA-256 verified; remote URLs are cached locally). |
+| `--pack-cache-dir DIR` | `$TABLETOPCV_PACK_CACHE_DIR`, `$XDG_CACHE_HOME/tabletopcv/packs`, or `~/.cache/tabletopcv/packs` | Cache directory for verified remote HTTPS `--pack` downloads. |
+| `--refresh-packs` | off | Re-download and re-verify remote HTTPS `--pack` URLs even when already cached. |
+| `--release [GAME=]PATH` | none | Local release folder or `release.json` (local paths only). |
 | `--camera INDEX` | none | Optional OpenCV camera index (`>= 0`). |
 | `--video FILE` | none | Optional video file playback source. |
 | `--loop` | off | Loop `--video` playback continuously for OBS setup and testing. |

@@ -75,8 +75,10 @@ By default the server listens on `http://127.0.0.1:8787`. Open `http://127.0.0.1
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--pack [GAME=]PATH` | (none) | Local Game Pack v1 folder or `tabletopcv-pack.json`. Repeatable. |
-| `--release [GAME=]PATH` | (none) | Local `release/` folder or `release.json`. Repeatable. |
+| `--pack [GAME=]PATH_OR_URL` | (none) | Local Game Pack v1 folder, `tabletopcv-pack.json`, or `https://.../tabletopcv-pack.json` URL. Repeatable. |
+| `--pack-cache-dir DIR` | `$TABLETOPCV_PACK_CACHE_DIR`, `$XDG_CACHE_HOME/tabletopcv/packs`, or `~/.cache/tabletopcv/packs` | Cache directory for verified remote HTTPS `--pack` downloads. |
+| `--refresh-packs` | (off) | Re-download and re-verify remote HTTPS `--pack` URLs even when already cached. |
+| `--release [GAME=]PATH` | (none) | Local `release/` folder or `release.json` (local paths only). Repeatable. |
 | `--weights DIR` | (none) | Folder holding the universal detector and recognizer `.onnx` files (required with `--pack`). |
 | `--host HOST` | `127.0.0.1` | Bind address. Keep `127.0.0.1` for local use; pass `0.0.0.0` only inside a container or private LAN. |
 | `--port PORT` | `8787` | TCP listen port. |
@@ -187,5 +189,5 @@ Python (`recognize-frame.py`) and Node.js 20+ (`timeline-to-chapters.mjs`) integ
 - Binds to `127.0.0.1` by default so the server is never exposed to the network unless you pass `--host 0.0.0.0`.
 - Enforces hard request body caps (32 MiB for images, 128 MiB for videos) before decoding, returning HTTP `413` JSON errors when exceeded. Because JSON base64 adds roughly 33% overhead, decoded JSON payloads are effectively capped at about 24 MiB for images and 96 MiB for videos; send raw binary uploads for larger files.
 - Enforces an explicit 64-megapixel decoded image cap and accepts only JPEG, PNG, and WebP inputs.
-- Every `--pack` is checked with Pack v1 SHA-256, schema, and binary pre-allocation verification before loading.
+- Every `--pack` is checked with Pack v1 SHA-256, schema, and binary pre-allocation verification before loading. Local `--pack` and `--release` paths stay 100% offline. Remote `https://` `--pack` URLs reject `http://`, `file://`, credentials, local/private hosts, unsafe redirects (capped at 5 hops), and oversized decoded streams before writing atomically to the local cache; CLI downloads do not require CORS headers.
 - Zero shell commands are executed on request payloads; temporary video files use safe random names and are removed after each request.
