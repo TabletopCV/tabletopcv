@@ -1530,8 +1530,8 @@ describe("spatial.bin writer (CVSPAT v1 & v2)", () => {
         channels: MAX_SPATIAL_CHANNELS,
         bits: 8,
       }),
-    ).toThrow(/cells length|stride/);
-    // Stride bound triggered even with matching length when computed stride exceeds MAX_SPATIAL_STRIDE.
+    ).toThrow(/stride/);
+    // Stride bound triggers before buffer length check when computed stride exceeds MAX_SPATIAL_STRIDE.
     expect(() =>
       encodeSpatialV1({
         cardIds: ["A"],
@@ -1542,7 +1542,35 @@ describe("spatial.bin writer (CVSPAT v1 & v2)", () => {
         layer: "l",
         bits: 8,
       }),
-    ).toThrow(/cells length/);
+    ).toThrow(/stride/);
     expect(MAX_SPATIAL_STRIDE).toBe(1024 * 1024);
+
+    // Non-finite cell values must fail immediately across all bit depths (never silently corrupt payload or median).
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      for (const bits of [1, 2, 8] as const) {
+        const badCells = new Float32Array(16);
+        badCells[3] = bad;
+        expect(() =>
+          quantizeSpatialCards(badCells, {
+            cardCount: 1,
+            cellsPerCard: 2,
+            channels: 8,
+            bits,
+          }),
+        ).toThrow(/finite/);
+      }
+    }
+    // Channel-multiple validation in encodeSpatialV1 / assembleSpatialV1 must reject 2x2x6 at 2-bit.
+    expect(() =>
+      encodeSpatialV1({
+        cardIds: ["A"],
+        cells: new Float32Array(24),
+        gridH: 2,
+        gridW: 2,
+        channels: 6,
+        layer: "l",
+        bits: 2,
+      }),
+    ).toThrow(/divisible by 4/);
   });
 });

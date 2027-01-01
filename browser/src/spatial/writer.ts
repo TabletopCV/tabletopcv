@@ -219,7 +219,19 @@ function validateChannelMedian(raw: Float32Array | readonly number[], channels: 
   return out;
 }
 
+function validateChannelAlignment(channels: number, bits: SpatialBits): void {
+  if (bits === 2 && channels % 4 !== 0) {
+    throw new RangeError(`2-bit quantization requires channels divisible by 4, got ${channels}`);
+  }
+  if (bits === 1 && channels % 8 !== 0) {
+    throw new RangeError(`1-bit quantization requires channels divisible by 8, got ${channels}`);
+  }
+}
+
 function q2Code(value: number, posThresh: number, negThresh: number): number {
+  if (!Number.isFinite(value)) {
+    throw new RangeError(`spatial cell value must be finite, got ${value}`);
+  }
   if (value >= posThresh) return 3;
   if (value >= 0) return 2;
   if (value >= negThresh) return 1;
@@ -237,9 +249,27 @@ export function quantizeSpatialDirectInto(
   dst: Uint8Array,
   dstOffset: number,
 ): void {
+  if (!Number.isInteger(rowCount) || rowCount < 0) {
+    throw new RangeError(`spatial rowCount must be a non-negative integer, got ${rowCount}`);
+  }
+  if (!Number.isInteger(channels) || channels <= 0) {
+    throw new RangeError(`spatial channels must be a positive integer, got ${channels}`);
+  }
+  if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) {
+    throw new RangeError(`spatial threshold must be a positive finite number, got ${String(threshold)}`);
+  }
+  const totalVals = rowCount * channels;
+  if (cells.length < totalVals) {
+    throw new RangeError(`spatial cells length ${cells.length} < ${rowCount} * ${channels}`);
+  }
+  if (!Number.isInteger(dstOffset) || dstOffset < 0) {
+    throw new RangeError(`spatial dstOffset must be a non-negative integer, got ${dstOffset}`);
+  }
   if (bits === 2) {
-    if (channels % 4 !== 0) {
-      throw new RangeError(`2-bit quantization requires channels divisible by 4, got ${channels}`);
+    validateChannelAlignment(channels, 2);
+    const outBytes = (totalVals * 2) / 8;
+    if (dstOffset + outBytes > dst.byteLength) {
+      throw new RangeError(`spatial dst buffer length ${dst.byteLength} < ${dstOffset + outBytes}`);
     }
     const posThresh = Math.fround(threshold);
     const negThresh = Math.fround(-threshold);
@@ -256,9 +286,15 @@ export function quantizeSpatialDirectInto(
     }
     return;
   }
-  const total = rowCount * channels;
-  for (let i = 0; i < total; i += 1) {
-    const scaled = Math.fround(cells[i]! * 127);
+  if (dstOffset + totalVals > dst.byteLength) {
+    throw new RangeError(`spatial dst buffer length ${dst.byteLength} < ${dstOffset + totalVals}`);
+  }
+  for (let i = 0; i < totalVals; i += 1) {
+    const v = cells[i]!;
+    if (!Number.isFinite(v)) {
+      throw new RangeError(`spatial cell value must be finite, got ${v}`);
+    }
+    const scaled = Math.fround(v * 127);
     const rounded = roundHalfEven(scaled, 0);
     const clamped = rounded < -127 ? -127 : rounded > 127 ? 127 : rounded;
     dst[dstOffset + i] = clamped & 0xff;
@@ -291,11 +327,7 @@ export function quantizeSpatialCards(
   if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) {
     throw new RangeError(`spatial threshold must be a positive finite number, got ${String(threshold)}`);
   }
-  const rows = cardCount * cellsPerCard;
-  const expectedVals = rows * channels;
-  if (cells.length !== expectedVals) {
-    throw new RangeError(`spatial cells length ${cells.length} != ${cardCount} * ${cellsPerCard} * ${channels}`);
-  }
+  validateChannelAlignment(channels, bits);
   const stride = spatialBytesPerCard(1, cellsPerCard, channels, bits);
   if (stride > MAX_SPATIAL_STRIDE) {
     throw new RangeError(`spatial stride ${stride} exceeds maximum ${MAX_SPATIAL_STRIDE}`);
@@ -304,17 +336,22 @@ export function quantizeSpatialCards(
   if (!Number.isSafeInteger(totalBytes) || totalBytes > MAX_SPATIAL_TOTAL_BYTES) {
     throw new RangeError(`spatial payload ${totalBytes} bytes exceeds maximum ${MAX_SPATIAL_TOTAL_BYTES}`);
   }
-  if (bits === 2 && channels % 4 !== 0) {
-    throw new RangeError(`2-bit quantization requires channels divisible by 4, got ${channels}`);
-  }
-  if (bits === 1 && channels % 8 !== 0) {
-    throw new RangeError(`1-bit quantization requires channels divisible by 8, got ${channels}`);
+  const rows = cardCount * cellsPerCard;
+  const expectedVals = rows * channels;
+  if (cells.length !== expectedVals) {
+    throw new RangeError(`spatial cells length ${cells.length} != ${cardCount} * ${cellsPerCard} * ${channels}`);
   }
 
   const payload = new Uint8Array(totalBytes);
   if (bits === 2 || bits === 8) {
     quantizeSpatialDirectInto(cells, rows, channels, bits, threshold, payload, 0);
     return { payload, channelMedian: null };
+  }
+
+  for (let i = 0; i < expectedVals; i += 1) {
+    if (!Number.isFinite(cells[i]!)) {
+      throw new RangeError(`spatial cell value at index ${i} must be finite, got ${cells[i]}`);
+    }
   }
 
   // bits === 1: compute per-channel median across all N*P cells (matching float32 np.median).
@@ -403,6 +440,7 @@ export function assembleSpatialV1(
     threshold: scale.threshold,
     weight: 1,
   });
+  validateChannelAlignment(scale.channels, normSpec.bits);
   const expectedStride = spatialBytesPerCard(scale.gridH, scale.gridW, scale.channels, scale.bits);
   if (scale.stride !== expectedStride) {
     throw new RangeError(`spatial stride ${scale.stride} != expected ${expectedStride}`);
@@ -439,8 +477,10 @@ export function encodeSpatialV1(input: EncodeSpatialV1Input): Uint8Array {
   const cardIds = validateCardIds(input.cardIds);
   validateGridAndChannels(input.gridH, input.gridW, input.channels);
   const bits = input.bits ?? 2;
+  if (bits !== 1 && bits !== 2 && bits !== 8) {
+    throw new RangeError(`unsupported spatial bits ${String(bits)} (expected 1, 2, or 8)`);
+  }
   const threshold = input.threshold ?? DEFAULT_Q2_THRESHOLD;
-  const stride = spatialBytesPerCard(input.gridH, input.gridW, input.channels, bits);
   const { payload, channelMedian } = quantizeSpatialCards(input.cells, {
     cardCount: cardIds.length,
     cellsPerCard: input.gridH * input.gridW,
@@ -449,6 +489,7 @@ export function encodeSpatialV1(input: EncodeSpatialV1Input): Uint8Array {
     threshold,
     channelMedian: input.channelMedian,
   });
+  const stride = spatialBytesPerCard(input.gridH, input.gridW, input.channels, bits);
   return assembleSpatialV1(
     cardIds,
     {
@@ -503,6 +544,7 @@ export function assembleSpatialV2(
       threshold: sc.threshold,
       weight: sc.weight,
     });
+    validateChannelAlignment(sc.channels, normSpec.bits);
     const expectedStride = spatialBytesPerCard(sc.gridH, sc.gridW, sc.channels, sc.bits);
     if (sc.stride !== expectedStride) {
       throw new RangeError(`scale ${s} stride ${sc.stride} != expected ${expectedStride}`);

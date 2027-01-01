@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cross-language bit-for-bit parity between Python and browser spatial.bin writers."""
+"""Cross-language parity between Python and browser spatial.bin writers.
+
+Decoded headers and raw quantized payloads match identically across Python and JS. Raw container
+bytes also match whenever JSON float formatting agrees (Python emits ``0.0`` and ``1e-05`` while
+JS ``JSON.stringify`` emits ``0`` and ``0.00001`` for zero or ``< 1e-4`` medians).
+"""
 
 from __future__ import annotations
 
@@ -209,3 +214,43 @@ process.stdout.write(Buffer.from(bytes));
             {"cardIds": ids, "cells": cells.reshape(-1).tolist(), "gridH": grid_h, "gridW": grid_w, "channels": channels, "bits": bits},
         )
         assert ts_bytes == py_bytes, f"bits={bits} odd/boundary mismatch"
+
+
+def test_spatial_v1_bits1_zero_and_tiny_median_semantic_and_payload_parity() -> None:
+    """Zero and < 1e-4 channel medians keep identical decoded headers and bit-identical payloads."""
+    bundle = _node_bundle()
+    ids = ["Z-0", "Z-1"]
+    channels, grid_h, grid_w = 8, 1, 1
+    cells = np.array(
+        [
+            [[0.0, 1e-5, -1e-7, 0.5, -0.5, 0.25, -0.25, 0.1]],
+            [[0.0, 1e-5, -1e-7, 0.5, -0.5, 0.25, -0.25, 0.1]],
+        ],
+        dtype=np.float32,
+    )
+    script = """
+import { readFileSync } from "node:fs";
+const cv = await import(process.env.BUNDLE_URL);
+const inp = JSON.parse(readFileSync(0, "utf-8"));
+const bytes = cv.encodeSpatialV1({
+  cardIds: inp.cardIds,
+  cells: Float32Array.from(inp.cells),
+  gridH: inp.gridH,
+  gridW: inp.gridW,
+  channels: inp.channels,
+  layer: "mid",
+  bits: 1,
+  threshold: 0.05,
+});
+process.stdout.write(Buffer.from(bytes));
+"""
+    py_bytes = encode_spatial(ids, cells, grid=(grid_h, grid_w), layer="mid", bits=1, threshold=0.05)
+    ts_bytes = _run_node(
+        bundle,
+        script,
+        {"cardIds": ids, "cells": cells.reshape(-1).tolist(), "gridH": grid_h, "gridW": grid_w, "channels": channels},
+    )
+    py_idx = decode_spatial(py_bytes)
+    ts_idx = decode_spatial(ts_bytes)
+    assert ts_idx.header == py_idx.header
+    assert ts_idx.payload == py_idx.payload

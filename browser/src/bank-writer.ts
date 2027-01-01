@@ -16,6 +16,7 @@ import {
   DEFAULT_Q2_THRESHOLD,
   MAX_SPATIAL_CHANNELS,
   MAX_SPATIAL_GRID_SIDE,
+  MAX_SPATIAL_HEADER_BYTES,
   MAX_SPATIAL_SCALES,
   MAX_SPATIAL_STRIDE,
   normalizeSpatialChw,
@@ -600,7 +601,13 @@ function planSpatialCapture(
     }
   } else if (gridH % 8 === 0 && gridW % 8 === 0 && channels % 8 === 0) {
     mode = "v2";
-    specs = SPATIAL_PRESETS.dinov2.map((sc) => validateScaleSpec(sc));
+    const autoThreshold =
+      layer === "patch_tokens" || preprocessing === "dinov2_224"
+        ? DEFAULT_DINOV2_Q2_THRESHOLD
+        : DEFAULT_Q2_THRESHOLD;
+    specs = SPATIAL_PRESETS.dinov2.map((sc) =>
+      validateScaleSpec({ ...sc, threshold: autoThreshold }),
+    );
   } else if (channels % 4 === 0) {
     mode = "v1";
     const threshold =
@@ -638,6 +645,11 @@ function planSpatialCapture(
     specs.map((sc) => ({ bits: sc.bits, channels })),
     artVs,
   );
+  if (headerEst > MAX_SPATIAL_HEADER_BYTES) {
+    return failOrSkip(
+      new RangeError(`estimated spatial.bin header ${headerEst} bytes exceeds maximum ${MAX_SPATIAL_HEADER_BYTES}`),
+    );
+  }
   const totalBytesEst = total * cardStride + headerEst;
   if (totalBytesEst > PACK_LIMITS.spatialBytes) {
     return failOrSkip(
@@ -681,6 +693,11 @@ function recordSpatialBatch(
   const cropStride = channels * gridH * gridW;
   if (spatialData.length !== count * cropStride) {
     throw new Error(`embedder returned ${spatialData.length} spatial floats for ${count} cards (expected ${count * cropStride})`);
+  }
+  for (let i = 0; i < spatialData.length; i += 1) {
+    if (!Number.isFinite(spatialData[i]!)) {
+      throw new RangeError(`embedder returned non-finite spatial feature at index ${i}`);
+    }
   }
   for (let j = 0; j < count; j += 1) {
     const cells = normalizeSpatialChw(spatialData, channels, gridH, gridW, j * cropStride);
@@ -920,18 +937,18 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
             );
           }
           if (spatialOpt.layer === undefined && sp.layer !== undefined && spatialPlan.layer !== sp.layer) {
+            if (start > 0) {
+              throw new Error(`spatial output layer "${sp.layer}" changed from "${spatialPlan.layer}"`);
+            }
             if (
-              start === 0 &&
-              spatialPlan.mode === "v1" &&
               spatialOpt.explicitScales === null &&
               sp.layer === "patch_tokens" &&
               preprocessing !== "dinov2_224"
             ) {
-              const s0 = spatialPlan.scales[0]!;
               spatialPlan = {
                 ...spatialPlan,
                 layer: sp.layer,
-                scales: [{ ...s0, threshold: DEFAULT_DINOV2_Q2_THRESHOLD }],
+                scales: spatialPlan.scales.map((slot) => ({ ...slot, threshold: DEFAULT_DINOV2_Q2_THRESHOLD })),
               };
             } else {
               spatialPlan = { ...spatialPlan, layer: sp.layer };

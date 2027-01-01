@@ -637,18 +637,18 @@ describe("buildBrowserPack", () => {
       }),
     ).rejects.toThrow(/evenly divide/i);
 
-    // 6. Exceeding PACK_LIMITS.spatialBytes skips cleanly in "auto" mode and throws RangeError when required: true.
-    // With 16x16x4096 dinov2-hq: 4x4@2b (16,384 B) + 16x16@1b (131,072 B) = 147,456 B/card -> 300 cards > 40 MiB.
-    const hugeItems = Array.from({ length: 300 }, (_, i) => ({
+    // 6. Exceeding PACK_LIMITS.spatialBytes (with 0 float32 1-bit retention) skips cleanly in "auto" and throws RangeError when required: true.
+    // 16x16x2048 at 2-bit = 131,072 B/card, 0 B float32 retention -> 325 cards = 42.6 MiB > 40 MiB cap.
+    const capItems = Array.from({ length: 325 }, (_, i) => ({
       id: `H-${i}`,
       name: `Huge ${i}`,
       imageData: px,
     }));
-    let hugePlainCalls = 0;
-    const hugeEmbedder = {
-      spatialShape: [4096, 16, 16] as const,
+    let capPlainCalls = 0;
+    const cap2bEmbedder = {
+      spatialShape: [2048, 16, 16] as const,
       async embedBatch(_d: Float32Array, n: number) {
-        hugePlainCalls += 1;
+        capPlainCalls += 1;
         const out = new Float32Array(n * 256);
         for (let i = 0; i < n; i += 1) out[i * 256 + (i % 256)] = 1;
         return out;
@@ -657,23 +657,137 @@ describe("buildBrowserPack", () => {
         throw new Error("must skip before calling embedBatchWithSpatial");
       },
     };
+    const pure2bScale = [{ gridH: 16, gridW: 16, bits: 2 as const, threshold: 0.05, weight: 1 }];
     const capAuto = await buildBrowserPack({
       ...baseInput,
-      items: hugeItems,
-      batchSize: 150,
-      embedder: hugeEmbedder,
-      spatial: { preset: "dinov2-hq" },
+      items: capItems,
+      batchSize: 163,
+      embedder: cap2bEmbedder,
+      spatial: { scales: pure2bScale },
     });
     expect(capAuto.spatialBytes).toBeNull();
-    expect(hugePlainCalls).toBe(2);
+    expect(capPlainCalls).toBe(2);
     await expect(
       buildBrowserPack({
         ...baseInput,
-        items: hugeItems,
-        batchSize: 150,
-        embedder: hugeEmbedder,
-        spatial: { preset: "dinov2-hq", required: true },
+        items: capItems,
+        batchSize: 163,
+        embedder: cap2bEmbedder,
+        spatial: { scales: pure2bScale, required: true },
       }),
-    ).rejects.toThrow(RangeError);
+    ).rejects.toThrow(/exceeds Pack v1 cap/);
+
+    // 7. Real runtime errors on batch 0 and missing-spatial errors on batch > 0 must NOT be swallowed in "auto" mode.
+    await expect(
+      buildBrowserPack({
+        ...baseInput,
+        batchSize: 1,
+        embedder: {
+          async embedBatch() {
+            throw new Error("must not swallow WebGPU runtime errors");
+          },
+          async embedBatchWithSpatial() {
+            throw new Error("WebGPU device lost");
+          },
+        },
+      }),
+    ).rejects.toThrow(/WebGPU device lost/);
+
+    let spatialBatchCalls = 0;
+    await expect(
+      buildBrowserPack({
+        ...baseInput,
+        batchSize: 1,
+        embedder: {
+          async embedBatch() {
+            throw new Error("must not fall back after batch 0");
+          },
+          async embedBatchWithSpatial(_d, n) {
+            spatialBatchCalls += 1;
+            if (spatialBatchCalls > 1) {
+              throw new Error('recognizer model has no "spatial" output');
+            }
+            const embeddings = new Float32Array(n * 256);
+            embeddings[0] = 1;
+            const spatial = new Float32Array(n * 16 * 49);
+            spatial[0] = 1;
+            return { embeddings, spatial, channels: 16, gridH: 7, gridW: 7, layer: "spatial" };
+          },
+        },
+      }),
+    ).rejects.toThrow(/has no "spatial" output/);
+
+    // 8. Non-finite spatial outputs and inconsistent layer names on batch > 0 must fail fast.
+    await expect(
+      buildBrowserPack({
+        ...baseInput,
+        batchSize: 1,
+        embedder: {
+          spatialShape: [16, 7, 7] as const,
+          async embedBatch() {
+            throw new Error("should not call");
+          },
+          async embedBatchWithSpatial(_d, n) {
+            const embeddings = new Float32Array(n * 256);
+            embeddings[0] = 1;
+            const spatial = new Float32Array(n * 16 * 49);
+            spatial[0] = Number.NaN;
+            return { embeddings, spatial, channels: 16, gridH: 7, gridW: 7, layer: "spatial" };
+          },
+        } as BatchEmbedder & { spatialShape: readonly [number, number, number] },
+      }),
+    ).rejects.toThrow(/finite/);
+
+    let layerBatchCalls = 0;
+    await expect(
+      buildBrowserPack({
+        ...baseInput,
+        batchSize: 1,
+        embedder: {
+          async embedBatch() {
+            throw new Error("should not call");
+          },
+          async embedBatchWithSpatial(_d, n) {
+            layerBatchCalls += 1;
+            const embeddings = new Float32Array(n * 256);
+            embeddings[0] = 1;
+            const spatial = new Float32Array(n * 16 * 49);
+            spatial[0] = 1;
+            return {
+              embeddings,
+              spatial,
+              channels: 16,
+              gridH: 7,
+              gridW: 7,
+              layer: layerBatchCalls === 1 ? "spatial" : "patch_tokens",
+            };
+          },
+        },
+      }),
+    ).rejects.toThrow(/layer.*changed/i);
+
+    // 9. Auto v2 on full128 CNN spatial map uses DEFAULT_Q2_THRESHOLD (0.14) instead of DINOv2's 0.05.
+    const cnnAutoRes = await buildBrowserPack({
+      ...baseInput,
+      preprocessing: "full128",
+      embedder: {
+        spatialShape: [16, 8, 8] as const,
+        async embedBatch() {
+          throw new Error("should use single-pass");
+        },
+        async embedBatchWithSpatial(_d, n) {
+          const embeddings = new Float32Array(n * 256);
+          const spatial = new Float32Array(n * 16 * 64);
+          for (let i = 0; i < n; i += 1) {
+            embeddings[i * 256 + i] = 1;
+            spatial[i * 16 * 64 + i] = 1;
+          }
+          return { embeddings, spatial, channels: 16, gridH: 8, gridW: 8, layer: "spatial" };
+        },
+      } as BatchEmbedder & { spatialShape: readonly [number, number, number] },
+    });
+    expect(cnnAutoRes.spatialBytes).not.toBeNull();
+    const parsedCnn = parseSpatialIndex(cnnAutoRes.spatialBytes!);
+    expect(parsedCnn.scales[0]?.threshold).toBe(0.14);
   });
 });
