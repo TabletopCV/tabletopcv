@@ -624,13 +624,21 @@ def test_http_server_endpoints_sse_framing_and_security() -> None:
         assert st == 403 and json.loads(body)["error"]["code"] == "CROSS_ORIGIN_FORBIDDEN"
 
         # 5. Built-in /overlay, /desk, and static assets CSP checks
-        for route, expected_ancestors in (("/overlay", "'self'"), ("/desk", "'none'")):
+        for route, expected_ancestors, expected_img_src in (
+            ("/overlay", "'self'", "img-src 'self' data: https://cards.example.com"),
+            ("/desk", "'none'", "img-src 'self' data: blob: https://cards.example.com"),
+        ):
             st, hdrs, html_bytes = _http_request(base_url, route)
             assert st == 200 and "text/html" in hdrs["content-type"]
             csp = hdrs["content-security-policy"]
             assert "script-src 'self'" in csp and "style-src 'self'" in csp
             assert "'unsafe-inline'" not in csp
-            assert "img-src 'self' data: https://cards.example.com" in csp
+            assert expected_img_src in csp
+            if route == "/overlay":
+                assert "blob:" not in csp
+                assert "media-src" not in csp
+            else:
+                assert "media-src 'self' blob: mediastream:" in csp
             assert f"frame-ancestors {expected_ancestors}" in csp
             assert html_bytes
 

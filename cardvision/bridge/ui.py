@@ -1320,6 +1320,61 @@ textarea {
   pointer-events: none;
   left: -9999px;
 }
+
+.table-stage.is-drag-over {
+  border-color: var(--violet);
+  border-style: dashed;
+  box-shadow: inset 0 0 0 2px rgba(196, 181, 253, 0.35), 0 0 28px var(--violet-glow);
+}
+
+.clip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid rgba(92, 225, 230, 0.32);
+}
+
+.clip-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.clip-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cyan);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chapters-preview {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--border-dim);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chapters-preview.is-empty {
+  color: var(--subtle);
+}
 """
 
 DESK_JS = """// SPDX-License-Identifier: Apache-2.0
@@ -1332,6 +1387,19 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   let camInFlight = false;
   let camStarting = false;
   let camSession = 0;
+  let clipObjectUrl = null;
+  let clipActive = false;
+  let clipTimer = null;
+  let clipInFlight = false;
+  let clipSeekPushPending = false;
+  let clipSession = 0;
+  let clipName = "";
+  let photoGen = 0;
+  let dragDepth = 0;
+  let chaptersData = { schemaVersion: 1, game: "", count: 0, chaptersText: "", appearances: [] };
+  let chaptersFetchInFlight = false;
+  let chaptersRefreshTimer = null;
+  let lastChaptersSig = "";
   let lastSeq = 0;
   let reconnectTimer = null;
   let reconnectDelayMs = 1000;
@@ -1351,9 +1419,26 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   const copyObsBtn = document.getElementById("copy-obs-btn");
   const camBtn = document.getElementById("cam-btn");
   const camRate = document.getElementById("cam-rate");
+  const mediaFileBtn = document.getElementById("media-file-btn");
+  const mediaFileInput = document.getElementById("media-file-input");
   const camStatus = document.getElementById("cam-status");
   const camVideo = document.getElementById("cam-video");
+  const clipVideo = document.getElementById("clip-video");
   const camCanvas = document.getElementById("cam-canvas");
+
+  const clipControls = document.getElementById("clip-controls");
+  const clipNameEl = document.getElementById("clip-name");
+  const clipTimeEl = document.getElementById("clip-time");
+  const clipPlayBtn = document.getElementById("clip-play-btn");
+  const clipLoopToggle = document.getElementById("clip-loop-toggle");
+  const clipStopBtn = document.getElementById("clip-stop-btn");
+
+  const chaptersCountEl = document.getElementById("chapters-count");
+  const chaptersPreviewEl = document.getElementById("chapters-preview");
+  const refreshChaptersBtn = document.getElementById("refresh-chapters-btn");
+  const copyChaptersBtn = document.getElementById("copy-chapters-btn");
+  const downloadChaptersBtn = document.getElementById("download-chapters-btn");
+  const resetChaptersBtn = document.getElementById("reset-chapters-btn");
 
   const tableStage = document.getElementById("table-stage");
   const layoutButtons = Array.prototype.slice.call(document.querySelectorAll("[data-layout]"));
@@ -1862,6 +1947,13 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     renderTable(snap);
     renderRail(snap);
     renderSpotlightPreview(snap);
+
+    const suppressedSig = Array.isArray(snap.suppressed) ? snap.suppressed.join(",") : "";
+    const nextSig = String(snap.frameCount || 0) + "|" + suppressedSig;
+    if (nextSig !== lastChaptersSig) {
+      lastChaptersSig = nextSig;
+      scheduleChaptersRefresh();
+    }
   }
 
   function parseExcludeText(raw) {
@@ -1877,8 +1969,96 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     return rects;
   }
 
+  function formatClipClock(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const whole = Math.floor(sec);
+    const hours = Math.floor(whole / 3600);
+    const minutes = Math.floor((whole % 3600) / 60);
+    const rem = whole % 60;
+    const remStr = rem < 10 ? ("0" + rem) : String(rem);
+    if (hours > 0) {
+      const minStr = minutes < 10 ? ("0" + minutes) : String(minutes);
+      return hours + ":" + minStr + ":" + remStr;
+    }
+    return minutes + ":" + remStr;
+  }
+
+  function currentPushHz() {
+    return Math.min(2.0, Math.max(0.5, Number.parseFloat(camRate ? camRate.value : "1.5") || 1.5));
+  }
+
+  function updateClipControlsUi() {
+    if (!clipControls) return;
+    clipControls.classList.toggle("is-hidden", !clipActive);
+    if (clipNameEl) clipNameEl.textContent = clipName || "Clip";
+    if (clipTimeEl && clipVideo) {
+      const cur = formatClipClock(clipVideo.currentTime || 0);
+      const dur = Number.isFinite(clipVideo.duration) ? formatClipClock(clipVideo.duration) : "0:00";
+      clipTimeEl.textContent = cur + " / " + dur;
+    }
+    if (clipPlayBtn && clipVideo) {
+      clipPlayBtn.textContent = clipVideo.paused ? "Play" : "Pause";
+    }
+  }
+
+  function renderChapters(doc) {
+    if (!doc || typeof doc !== "object") return;
+    chaptersData = {
+      schemaVersion: typeof doc.schemaVersion === "number" ? doc.schemaVersion : 1,
+      game: typeof doc.game === "string" ? doc.game : (state && state.game ? state.game : ""),
+      count: typeof doc.count === "number" ? doc.count : 0,
+      chaptersText: typeof doc.chaptersText === "string" ? doc.chaptersText : "",
+      appearances: Array.isArray(doc.appearances) ? doc.appearances : [],
+    };
+    if (chaptersCountEl) {
+      const n = chaptersData.count;
+      chaptersCountEl.textContent = String(n) + (n === 1 ? " card" : " cards");
+    }
+    if (chaptersPreviewEl) {
+      if (chaptersData.chaptersText) {
+        chaptersPreviewEl.textContent = chaptersData.chaptersText;
+        chaptersPreviewEl.classList.remove("is-empty");
+      } else {
+        chaptersPreviewEl.textContent = "No cards recorded yet.";
+        chaptersPreviewEl.classList.add("is-empty");
+      }
+    }
+  }
+
+  async function refreshChapters(force) {
+    if (chaptersFetchInFlight && !force) return chaptersData;
+    chaptersFetchInFlight = true;
+    try {
+      const res = await fetch("/v1/chapters", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const doc = await res.json();
+      renderChapters(doc);
+    } catch (err) {
+      showBanner("Chapters refresh failed: " + err.message, false);
+    } finally {
+      chaptersFetchInFlight = false;
+    }
+    return chaptersData;
+  }
+
+  function scheduleChaptersRefresh() {
+    if (chaptersRefreshTimer !== null) return;
+    chaptersRefreshTimer = window.setTimeout(function () {
+      chaptersRefreshTimer = null;
+      refreshChapters(false);
+    }, 900);
+  }
+
+  function resetChaptersRequest() {
+    return postJson("/v1/operator/chapters/reset", {}).then(function (doc) {
+      renderChapters(doc);
+      return doc;
+    });
+  }
+
   function stopBrowserCamera() {
     camSession += 1;
+    photoGen += 1;
     camStarting = false;
     if (camTimer !== null) {
       window.clearInterval(camTimer);
@@ -1894,6 +2074,242 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       camBtn.textContent = "Start Browser Camera";
       camBtn.classList.remove("btn-rose");
       camBtn.classList.add("btn-cyan");
+    }
+  }
+
+  function stopLocalClip() {
+    clipSession += 1;
+    photoGen += 1;
+    clipActive = false;
+    clipInFlight = false;
+    clipSeekPushPending = false;
+    clipName = "";
+    if (clipTimer !== null) {
+      window.clearInterval(clipTimer);
+      clipTimer = null;
+    }
+    if (clipVideo) {
+      try { clipVideo.pause(); } catch (_) {}
+      clipVideo.removeAttribute("src");
+      try { clipVideo.load(); } catch (_) {}
+    }
+    if (clipObjectUrl) {
+      URL.revokeObjectURL(clipObjectUrl);
+      clipObjectUrl = null;
+    }
+    updateClipControlsUi();
+  }
+
+  function drawToCanvasScaled(sourceEl, srcW, srcH) {
+    if (!camCanvas || srcW <= 0 || srcH <= 0) return false;
+    const maxW = 1280;
+    const scale = srcW > maxW ? (maxW / srcW) : 1;
+    const w = Math.max(2, Math.round(srcW * scale));
+    const h = Math.max(2, Math.round(srcH * scale));
+    if (camCanvas.width !== w || camCanvas.height !== h) {
+      camCanvas.width = w;
+      camCanvas.height = h;
+    }
+    const ctx = camCanvas.getContext("2d");
+    if (!ctx) return false;
+    ctx.drawImage(sourceEl, 0, 0, w, h);
+    return true;
+  }
+
+  function postCanvasFrame(url, isCurrent, onError) {
+    return new Promise(function (resolve) {
+      if (!camCanvas) {
+        resolve(false);
+        return;
+      }
+      camCanvas.toBlob(function (blob) {
+        if (!blob || !isCurrent()) {
+          resolve(false);
+          return;
+        }
+        fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "image/jpeg" },
+          body: blob,
+        })
+          .then(function (res) {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+          })
+          .then(function (ev) {
+            if (!isCurrent()) {
+              resolve(false);
+              return;
+            }
+            if (ev && ev.schemaVersion === 1 && ev.kind === "table.snapshot") {
+              if (typeof ev.seq === "number" && ev.seq > lastSeq) {
+                lastSeq = ev.seq;
+                applySnapshot(ev.payload);
+              }
+            }
+            resolve(true);
+          })
+          .catch(function (err) {
+            if (isCurrent() && typeof onError === "function") {
+              onError(err);
+            }
+            resolve(false);
+          });
+      }, "image/jpeg", 0.85);
+    });
+  }
+
+  function pushClipFrame(force) {
+    if (!clipActive || !clipVideo || !camCanvas) return;
+    if (!force && clipVideo.paused) return;
+    if (clipInFlight) {
+      if (force) clipSeekPushPending = true;
+      return;
+    }
+    if (clipVideo.videoWidth === 0 || clipVideo.videoHeight === 0) return;
+    if (!drawToCanvasScaled(clipVideo, clipVideo.videoWidth, clipVideo.videoHeight)) return;
+    const session = clipSession;
+    const clipTime = Math.max(0, Number.isFinite(clipVideo.currentTime) ? clipVideo.currentTime : 0);
+    const url = "/v1/frame?tSec=" + encodeURIComponent(clipTime.toFixed(2));
+    clipInFlight = true;
+    clipSeekPushPending = false;
+    updateClipControlsUi();
+    postCanvasFrame(
+      url,
+      function () { return clipActive && session === clipSession; },
+      function (err) { showBanner("Clip frame push error: " + err.message, false); }
+    ).finally(function () {
+      if (session !== clipSession) return;
+      clipInFlight = false;
+      if (clipSeekPushPending && clipActive) {
+        clipSeekPushPending = false;
+        pushClipFrame(true);
+      }
+    });
+  }
+
+  function isImageFile(file) {
+    if (file.type && file.type.startsWith("image/")) return true;
+    return /\\.(png|jpe?g|webp)$/i.test(file.name || "");
+  }
+
+  function isVideoFile(file) {
+    if (file.type && file.type.startsWith("video/")) return true;
+    return /\\.(mp4|webm|mov|m4v)$/i.test(file.name || "");
+  }
+
+  function loadPhotoFile(file) {
+    stopBrowserCamera();
+    stopLocalClip();
+    const gen = ++photoGen;
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    let revoked = false;
+    function releaseUrl() {
+      if (!revoked) {
+        revoked = true;
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+    img.onload = function () {
+      releaseUrl();
+      if (gen !== photoGen) return;
+      if (!drawToCanvasScaled(img, img.naturalWidth, img.naturalHeight)) {
+        showBanner("Failed to render photo " + file.name, false);
+        return;
+      }
+      showBanner("Analyzing photo " + file.name + "...", true);
+      postCanvasFrame(
+        "/v1/frame",
+        function () { return gen === photoGen; },
+        function (err) { showBanner("Photo analysis failed: " + err.message, false); }
+      ).then(function (ok) {
+        if (ok && gen === photoGen) {
+          showBanner("Analyzed photo " + file.name, true);
+          refreshChapters(true);
+        }
+      });
+    };
+    img.onerror = function () {
+      releaseUrl();
+      if (gen === photoGen) {
+        showBanner("Could not decode image " + file.name, false);
+      }
+    };
+    img.src = objectUrl;
+  }
+
+  async function loadVideoClip(file) {
+    if (!clipVideo) return;
+    stopBrowserCamera();
+    stopLocalClip();
+    const session = ++clipSession;
+    showBanner("Loading clip " + file.name + "...", true);
+    try {
+      await resetChaptersRequest();
+    } catch (err) {
+      if (session !== clipSession) return;
+      showBanner("Chapters reset failed before clip load: " + err.message, false);
+    }
+    if (session !== clipSession) return;
+
+    const url = URL.createObjectURL(file);
+    clipObjectUrl = url;
+    clipName = file.name || "clip";
+    clipVideo.loop = Boolean(clipLoopToggle && clipLoopToggle.checked);
+
+    const ready = await new Promise(function (resolve) {
+      function onReady() {
+        cleanup();
+        resolve(true);
+      }
+      function onErr() {
+        cleanup();
+        resolve(false);
+      }
+      function cleanup() {
+        clipVideo.removeEventListener("loadeddata", onReady);
+        clipVideo.removeEventListener("error", onErr);
+      }
+      clipVideo.addEventListener("loadeddata", onReady, { once: true });
+      clipVideo.addEventListener("error", onErr, { once: true });
+      clipVideo.src = url;
+      clipVideo.load();
+    });
+
+    if (session !== clipSession) return;
+    if (!ready) {
+      stopLocalClip();
+      showBanner("Could not decode video clip " + (file.name || ""), false);
+      return;
+    }
+
+    clipActive = true;
+    const hz = currentPushHz();
+    clipTimer = window.setInterval(function () { pushClipFrame(false); }, Math.round(1000 / hz));
+    updateClipControlsUi();
+    pushClipFrame(true);
+
+    try {
+      await clipVideo.play();
+      if (session !== clipSession) return;
+      updateClipControlsUi();
+      showBanner("Rehearsing clip " + clipName + " at " + hz.toFixed(1) + " Hz", true);
+    } catch (_) {
+      if (session !== clipSession) return;
+      updateClipControlsUi();
+      showBanner("Loaded clip " + clipName + " (press Play to stream frames).", true);
+    }
+  }
+
+  function handleLocalMediaFile(file) {
+    if (!file) return;
+    if (isVideoFile(file)) {
+      loadVideoClip(file);
+    } else if (isImageFile(file)) {
+      loadPhotoFile(file);
+    } else {
+      showBanner("Unsupported file type. Load an MP4, WebM, MOV video or PNG, JPEG, WebP image.", false);
     }
   }
 
@@ -1959,6 +2375,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     }
     const session = ++camSession;
     camStarting = true;
+    stopLocalClip();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -1976,7 +2393,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
         return;
       }
       camStarting = false;
-      const hz = Math.min(2.0, Math.max(0.5, Number.parseFloat(camRate ? camRate.value : "1.5") || 1.5));
+      const hz = currentPushHz();
       camTimer = window.setInterval(pushCameraFrame, Math.round(1000 / hz));
       pushCameraFrame();
       if (camBtn) {
@@ -2011,6 +2428,110 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   }
 
   if (camBtn) camBtn.addEventListener("click", toggleBrowserCamera);
+
+  if (mediaFileBtn && mediaFileInput) {
+    mediaFileBtn.addEventListener("click", function () {
+      mediaFileInput.click();
+    });
+    mediaFileInput.addEventListener("change", function () {
+      const file = mediaFileInput.files && mediaFileInput.files[0];
+      mediaFileInput.value = "";
+      if (file) handleLocalMediaFile(file);
+    });
+  }
+
+  if (clipVideo) {
+    clipVideo.addEventListener("timeupdate", updateClipControlsUi);
+    clipVideo.addEventListener("play", updateClipControlsUi);
+    clipVideo.addEventListener("pause", updateClipControlsUi);
+    clipVideo.addEventListener("ended", updateClipControlsUi);
+    clipVideo.addEventListener("seeked", function () {
+      updateClipControlsUi();
+      if (clipActive) pushClipFrame(true);
+    });
+  }
+  if (clipPlayBtn && clipVideo) {
+    clipPlayBtn.addEventListener("click", function () {
+      if (!clipActive) return;
+      if (clipVideo.paused) {
+        if (clipVideo.ended) clipVideo.currentTime = 0;
+        clipVideo.play().then(function () {
+          updateClipControlsUi();
+        }).catch(function (err) {
+          showBanner("Clip play failed: " + err.message, false);
+        });
+      } else {
+        clipVideo.pause();
+        updateClipControlsUi();
+      }
+    });
+  }
+  if (clipLoopToggle && clipVideo) {
+    clipLoopToggle.addEventListener("change", function () {
+      clipVideo.loop = Boolean(clipLoopToggle.checked);
+    });
+  }
+  if (clipStopBtn) {
+    clipStopBtn.addEventListener("click", function () {
+      stopLocalClip();
+      showBanner("Clip stopped.", false);
+    });
+  }
+
+  if (refreshChaptersBtn) {
+    refreshChaptersBtn.addEventListener("click", function () {
+      refreshChapters(true);
+    });
+  }
+  if (copyChaptersBtn) {
+    copyChaptersBtn.addEventListener("click", function () {
+      if (!chaptersData.chaptersText) {
+        showBanner("No chapters to copy yet.", false);
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(chaptersData.chaptersText).then(function () {
+          copyChaptersBtn.textContent = "Copied";
+          copyChaptersBtn.classList.add("btn-cyan");
+          window.setTimeout(function () {
+            copyChaptersBtn.textContent = "Copy YouTube Chapters";
+            copyChaptersBtn.classList.remove("btn-cyan");
+          }, 1400);
+        }).catch(function () {
+          showBanner("Copy failed; select the chapters text manually.", false);
+        });
+      } else {
+        showBanner("Clipboard API unavailable; select the chapters text manually.", false);
+      }
+    });
+  }
+  if (downloadChaptersBtn) {
+    downloadChaptersBtn.addEventListener("click", function () {
+      refreshChapters(true).then(function (doc) {
+        const safeGame = (doc.game || "session").replace(/[^a-z0-9_-]/gi, "-").toLowerCase() || "session";
+        const blob = new Blob([JSON.stringify(doc, null, 2) + "\\n"], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "tabletopcv-chapters-" + safeGame + ".json";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        window.setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+      });
+    });
+  }
+  if (resetChaptersBtn) {
+    resetChaptersBtn.addEventListener("click", function () {
+      resetChaptersRequest()
+        .then(function () {
+          showBanner("Session chapters reset.", true);
+        })
+        .catch(function (err) {
+          showBanner("Chapters reset failed: " + err.message, false);
+        });
+    });
+  }
 
   for (let i = 0; i < layoutButtons.length; i += 1) {
     (function (btn) {
@@ -2093,14 +2614,50 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
         showBanner("Table ROI selection cancelled.", false);
       }
     });
+    function hasDraggedFiles(ev) {
+      return Boolean(
+        ev.dataTransfer &&
+        ev.dataTransfer.types &&
+        Array.prototype.indexOf.call(ev.dataTransfer.types, "Files") !== -1
+      );
+    }
+    tableStage.addEventListener("dragenter", function (ev) {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      tableStage.classList.add("is-drag-over");
+    });
+    tableStage.addEventListener("dragover", function (ev) {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+    });
+    tableStage.addEventListener("dragleave", function (ev) {
+      if (!hasDraggedFiles(ev)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) tableStage.classList.remove("is-drag-over");
+    });
+    tableStage.addEventListener("drop", function (ev) {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth = 0;
+      tableStage.classList.remove("is-drag-over");
+      const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (file) handleLocalMediaFile(file);
+    });
   }
   if (camRate) {
     camRate.addEventListener("change", function () {
-      if (!camStream) return;
-      if (camTimer !== null) window.clearInterval(camTimer);
-      const hz = Math.min(2.0, Math.max(0.5, Number.parseFloat(camRate.value) || 1.5));
-      camTimer = window.setInterval(pushCameraFrame, Math.round(1000 / hz));
-      showBanner("Streaming browser camera at " + hz.toFixed(1) + " Hz", true);
+      const hz = currentPushHz();
+      if (camStream) {
+        if (camTimer !== null) window.clearInterval(camTimer);
+        camTimer = window.setInterval(pushCameraFrame, Math.round(1000 / hz));
+        showBanner("Streaming browser camera at " + hz.toFixed(1) + " Hz", true);
+      } else if (clipActive) {
+        if (clipTimer !== null) window.clearInterval(clipTimer);
+        clipTimer = window.setInterval(function () { pushClipFrame(false); }, Math.round(1000 / hz));
+        showBanner("Rehearsing clip " + clipName + " at " + hz.toFixed(1) + " Hz", true);
+      }
     });
   }
 
@@ -2203,6 +2760,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       reconnectDelayMs = 1000;
       if (connDot) connDot.classList.add("is-online");
       if (connLabel) connLabel.textContent = "Live SSE";
+      refreshChapters(false);
     });
     source.addEventListener("table.snapshot", function (e) {
       try {
@@ -2225,7 +2783,12 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   window.addEventListener("pagehide", function () {
     closedByPage = true;
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    if (chaptersRefreshTimer !== null) {
+      window.clearTimeout(chaptersRefreshTimer);
+      chaptersRefreshTimer = null;
+    }
     stopBrowserCamera();
+    stopLocalClip();
     if (activeSource) {
       activeSource.close();
       activeSource = null;
@@ -2306,6 +2869,8 @@ def render_desk_html(display_name: str) -> str:
         '          <option value="2">2.0 Hz</option>\n'
         "        </select>\n"
         '        <button id="cam-btn" class="btn-cyan" type="button">Start Browser Camera</button>\n'
+        '        <input id="media-file-input" class="is-hidden" type="file" accept="video/*,image/*" aria-label="Load local video clip or photo">\n'
+        '        <button id="media-file-btn" type="button">Load Clip / Photo</button>\n'
         "      </div>\n"
         "    </header>\n"
         '    <div id="cam-status" class="cam-banner" role="status" aria-live="polite"></div>\n'
@@ -2333,6 +2898,17 @@ def render_desk_html(display_name: str) -> str:
         '          <button id="apply-suggestion-btn" class="btn-primary btn-sm" type="button">Apply suggested layout</button>\n'
         "        </div>\n"
         '        <div id="table-stage" class="table-stage"></div>\n'
+        '        <div id="clip-controls" class="clip-bar is-hidden" role="group" aria-label="Clip playback controls">\n'
+        '          <div class="clip-meta">\n'
+        '            <span id="clip-name" class="clip-name">Clip</span>\n'
+        '            <span id="clip-time" class="mono panel-hint">0:00 / 0:00</span>\n'
+        "          </div>\n"
+        '          <div class="row">\n'
+        '            <button id="clip-play-btn" class="btn-sm" type="button">Pause</button>\n'
+        '            <label class="toggle"><input id="clip-loop-toggle" type="checkbox"> Loop</label>\n'
+        '            <button id="clip-stop-btn" class="btn-rose btn-sm" type="button">Stop Clip</button>\n'
+        "          </div>\n"
+        "        </div>\n"
         '        <div class="legend">\n'
         '          <span class="legend-item"><span class="swatch swatch-violet"></span>Locked / On Air</span>\n'
         '          <span class="legend-item"><span class="swatch swatch-cyan"></span>Tapped / Rotated</span>\n'
@@ -2386,8 +2962,24 @@ def render_desk_html(display_name: str) -> str:
         "        </div>\n"
         "      </div>\n"
         "    </section>\n"
+        '    <section class="panel" aria-label="Session Chapters">\n'
+        '      <div class="panel-header">\n'
+        '        <div class="row">\n'
+        '          <h2 class="panel-title">Session Chapters</h2>\n'
+        '          <span id="chapters-count" class="pill mono">0 cards</span>\n'
+        "        </div>\n"
+        '        <div class="row">\n'
+        '          <button id="refresh-chapters-btn" class="btn-sm" type="button">Refresh</button>\n'
+        '          <button id="copy-chapters-btn" class="btn-primary btn-sm" type="button">Copy YouTube Chapters</button>\n'
+        '          <button id="download-chapters-btn" class="btn-sm" type="button">Download JSON</button>\n'
+        '          <button id="reset-chapters-btn" class="btn-rose btn-sm" type="button">Reset Chapters</button>\n'
+        "        </div>\n"
+        "      </div>\n"
+        '      <pre id="chapters-preview" class="chapters-preview mono is-empty">No cards recorded yet.</pre>\n'
+        "    </section>\n"
         "  </div>\n"
         '  <video id="cam-video" class="hidden-media" muted playsinline></video>\n'
+        '  <video id="clip-video" class="hidden-media" muted playsinline preload="auto"></video>\n'
         '  <canvas id="cam-canvas" class="hidden-media"></canvas>\n'
         '  <script src="/assets/desk.js" defer></script>\n'
         "</body>\n"

@@ -109,6 +109,18 @@ Example: `http://127.0.0.1:8788/overlay?corner=br&scale=1.15`
   and **Exclude Regions** editor (including a top-right facecam preset `[0.78, 0.0, 0.22, 0.28]`).
 - **Start Browser Camera**: Captures frames from `getUserMedia` and posts JPEG frames to
   `POST /v1/frame` at `0.5`, `1.0`, `1.5`, or `2.0` Hz with an in-flight guard.
+- **Load Clip / Photo (Rehearsal)**: Click **Load Clip / Photo** beside **Start Browser Camera**
+  or drag and drop a local video clip (`MP4`, `WebM`, `MOV`) or still photo (`PNG`, `JPEG`, `WebP`)
+  onto the 16:9 table stage. Photos are downscaled to at most `1280px` wide and analyzed once via
+  `POST /v1/frame` (JPEG `0.85`). Loading a video clip automatically stops any active camera or
+  prior clip, resets session chapters (`POST /v1/operator/chapters/reset`), exposes compact
+  Play/Pause, Loop, and Stop Clip controls, and posts frames with `?tSec=<clipTime>` at the
+  selected Hz while playing (and once on load or seek). Starting the browser camera stops any
+  active clip.
+- **Session Chapters**: Live preview of recorded session cards and YouTube-ready chapter lines
+  (`0:00 Match start` first, folding cards rounded to `0:00` onto the opening line, merging
+  same-second cards with `, `, excluding card-wide suppressed cards). Provides **Refresh**,
+  **Copy YouTube Chapters**, **Download JSON**, and **Reset Chapters**.
 
 ## Security and dual-PC LAN usage
 
@@ -117,8 +129,10 @@ Example: `http://127.0.0.1:8788/overlay?corner=br&scale=1.15`
   for dual-PC OBS setups, and never expose port `8788` to the public internet.
 - Cross-origin browser `POST` requests to `/v1/frame` and `/v1/operator/*` are rejected (`403`).
 - Built-in HTML pages ship with strict Content-Security-Policy (`script-src 'self'`,
-  `style-src 'self'`, `img-src 'self' data:` plus the loaded pack's exact art origin when template
-  art is configured) and render all card data via `textContent` and DOM nodes without `innerHTML`.
+  `style-src 'self'`, `img-src 'self' data:` on `/overlay` and `img-src 'self' data: blob:` plus
+  `media-src 'self' blob: mediastream:` on `/desk` for local previews, along with the loaded pack's
+  exact art origin when template art is configured) and render all card data via `textContent` and
+  DOM nodes without `innerHTML`.
 - Requests using `Transfer-Encoding` or malformed/duplicate `Content-Length` headers are rejected.
 
 ## Pack template art support
@@ -139,6 +153,14 @@ spotlights, and are `null` for `namesOnly` packs or missing external IDs.
   and payload containing `cards`, `layout`, `tableRoi`, `excludeRects`, `layoutSuggestion`,
   `suspectOverlays`, `suppressedCardIds`, and `suppressedInstanceIds`) without consuming a
   published SSE sequence number.
+- `GET /v1/chapters`: Recorded per-session card appearances (capped at 500 unique cards) and
+  strictly ascending YouTube-ready `chaptersText`. Uses explicit `tSec` values when supplied (for
+  example dropped clip playback or `--video`) and elapsed seconds from session start or last reset
+  for live frames without `tSec`. Card-wide suppressed cards are excluded from `count`,
+  `appearances`, and `chaptersText`, and reappear if unsuppressed.
+- `POST /v1/operator/chapters/reset`: Same-origin POST that clears recorded session chapters and
+  resets the live chapter clock without disturbing live table tracks. Returns
+  `{"schemaVersion": 1, "reset": true, "count": 0, "chaptersText": "", "appearances": []}`.
 - `GET /events`: Server-Sent Events stream (`text/event-stream`). Sends an immediate
   `table.snapshot` event on connect, live updates as they occur, and periodic `: keepalive`
   comments.
