@@ -1393,11 +1393,14 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   let clipInFlight = false;
   let clipSeekPushPending = false;
   let clipSession = 0;
+  let clipLoadGen = 0;
+  let cancelPendingClipLoad = null;
   let clipName = "";
   let photoGen = 0;
   let dragDepth = 0;
   let chaptersData = { schemaVersion: 1, game: "", count: 0, chaptersText: "", appearances: [] };
-  let chaptersFetchInFlight = false;
+  let chaptersActiveFetches = 0;
+  let chaptersGen = 0;
   let chaptersRefreshTimer = null;
   let lastChaptersSig = "";
   let lastSeq = 0;
@@ -1948,7 +1951,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     renderRail(snap);
     renderSpotlightPreview(snap);
 
-    const suppressedSig = Array.isArray(snap.suppressed) ? snap.suppressed.join(",") : "";
+    const suppressedSig = JSON.stringify(Array.isArray(snap.suppressed) ? snap.suppressed : []);
     const nextSig = String(snap.frameCount || 0) + "|" + suppressedSig;
     if (nextSig !== lastChaptersSig) {
       lastChaptersSig = nextSig;
@@ -2026,19 +2029,23 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   }
 
   async function refreshChapters(force) {
-    if (chaptersFetchInFlight && !force) return chaptersData;
-    chaptersFetchInFlight = true;
+    if (chaptersActiveFetches > 0 && !force) return chaptersData;
+    const gen = ++chaptersGen;
+    chaptersActiveFetches += 1;
     try {
       const res = await fetch("/v1/chapters", { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const doc = await res.json();
-      renderChapters(doc);
+      if (gen === chaptersGen) {
+        renderChapters(doc);
+      }
+      return doc;
     } catch (err) {
       showBanner("Chapters refresh failed: " + err.message, false);
+      return null;
     } finally {
-      chaptersFetchInFlight = false;
+      chaptersActiveFetches = Math.max(0, chaptersActiveFetches - 1);
     }
-    return chaptersData;
   }
 
   function scheduleChaptersRefresh() {
@@ -2050,10 +2057,26 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   }
 
   function resetChaptersRequest() {
+    const gen = ++chaptersGen;
+    if (chaptersRefreshTimer !== null) {
+      window.clearTimeout(chaptersRefreshTimer);
+      chaptersRefreshTimer = null;
+    }
     return postJson("/v1/operator/chapters/reset", {}).then(function (doc) {
-      renderChapters(doc);
+      if (gen === chaptersGen) {
+        renderChapters(doc);
+      }
       return doc;
     });
+  }
+
+  function abortPendingClipLoad() {
+    clipLoadGen += 1;
+    if (typeof cancelPendingClipLoad === "function") {
+      const cancel = cancelPendingClipLoad;
+      cancelPendingClipLoad = null;
+      cancel();
+    }
   }
 
   function stopBrowserCamera() {
@@ -2078,6 +2101,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   }
 
   function stopLocalClip() {
+    abortPendingClipLoad();
     clipSession += 1;
     photoGen += 1;
     clipActive = false;
@@ -2239,12 +2263,83 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
     img.src = objectUrl;
   }
 
+  function waitForVideoLoad(videoEl, url) {
+    return new Promise(function (resolve) {
+      let settled = false;
+      function finish(ok) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (cancelPendingClipLoad === abortWait) {
+          cancelPendingClipLoad = null;
+        }
+        resolve(ok);
+      }
+      function onReady() {
+        finish(true);
+      }
+      function onErr() {
+        finish(false);
+      }
+      function abortWait() {
+        try { videoEl.pause(); } catch (_) {}
+        videoEl.removeAttribute("src");
+        try { videoEl.load(); } catch (_) {}
+        finish(false);
+      }
+      function cleanup() {
+        videoEl.removeEventListener("loadeddata", onReady);
+        videoEl.removeEventListener("error", onErr);
+      }
+      cancelPendingClipLoad = abortWait;
+      videoEl.addEventListener("loadeddata", onReady, { once: true });
+      videoEl.addEventListener("error", onErr, { once: true });
+      videoEl.src = url;
+      videoEl.load();
+    });
+  }
+
   async function loadVideoClip(file) {
     if (!clipVideo) return;
+    abortPendingClipLoad();
+    const loadGen = clipLoadGen;
+    showBanner("Loading clip " + file.name + "...", true);
+
+    // Probe decode off-DOM first so corrupt or unsupported clips never kill live capture or wipe chapters.
+    const url = URL.createObjectURL(file);
+    const probeVideo = document.createElement("video");
+    probeVideo.muted = true;
+    probeVideo.playsInline = true;
+    const probeReady = await waitForVideoLoad(probeVideo, url);
+    try { probeVideo.pause(); } catch (_) {}
+    probeVideo.removeAttribute("src");
+    try { probeVideo.load(); } catch (_) {}
+
+    if (loadGen !== clipLoadGen) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    if (!probeReady) {
+      URL.revokeObjectURL(url);
+      showBanner("Could not decode video clip " + (file.name || ""), false);
+      return;
+    }
+
     stopBrowserCamera();
     stopLocalClip();
     const session = ++clipSession;
-    showBanner("Loading clip " + file.name + "...", true);
+    clipObjectUrl = url;
+    clipName = file.name || "clip";
+    clipVideo.loop = Boolean(clipLoopToggle && clipLoopToggle.checked);
+
+    const attached = await waitForVideoLoad(clipVideo, url);
+    if (session !== clipSession) return;
+    if (!attached) {
+      stopLocalClip();
+      showBanner("Could not decode video clip " + (file.name || ""), false);
+      return;
+    }
+
     try {
       await resetChaptersRequest();
     } catch (err) {
@@ -2252,37 +2347,6 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
       showBanner("Chapters reset failed before clip load: " + err.message, false);
     }
     if (session !== clipSession) return;
-
-    const url = URL.createObjectURL(file);
-    clipObjectUrl = url;
-    clipName = file.name || "clip";
-    clipVideo.loop = Boolean(clipLoopToggle && clipLoopToggle.checked);
-
-    const ready = await new Promise(function (resolve) {
-      function onReady() {
-        cleanup();
-        resolve(true);
-      }
-      function onErr() {
-        cleanup();
-        resolve(false);
-      }
-      function cleanup() {
-        clipVideo.removeEventListener("loadeddata", onReady);
-        clipVideo.removeEventListener("error", onErr);
-      }
-      clipVideo.addEventListener("loadeddata", onReady, { once: true });
-      clipVideo.addEventListener("error", onErr, { once: true });
-      clipVideo.src = url;
-      clipVideo.load();
-    });
-
-    if (session !== clipSession) return;
-    if (!ready) {
-      stopLocalClip();
-      showBanner("Could not decode video clip " + (file.name || ""), false);
-      return;
-    }
 
     clipActive = true;
     const hz = currentPushHz();
@@ -2508,6 +2572,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
   if (downloadChaptersBtn) {
     downloadChaptersBtn.addEventListener("click", function () {
       refreshChapters(true).then(function (doc) {
+        if (!doc) return;
         const safeGame = (doc.game || "session").replace(/[^a-z0-9_-]/gi, "-").toLowerCase() || "session";
         const blob = new Blob([JSON.stringify(doc, null, 2) + "\\n"], { type: "application/json" });
         const url = URL.createObjectURL(blob);
@@ -2517,7 +2582,7 @@ DESK_JS = """// SPDX-License-Identifier: Apache-2.0
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        window.setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+        window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
       });
     });
   }

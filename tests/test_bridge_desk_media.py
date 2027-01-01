@@ -252,6 +252,64 @@ def test_chapters_live_clock_baseline_and_entry_cap() -> None:
     assert "OVERFLOW-1" not in state._chapter_entries
 
 
+def test_chapters_backward_seek_updates_t_first_sec_and_preserves_t_last_sec() -> None:
+    pipe = _ScriptedPipeline()
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    rgb = _sharp_frame()
+
+    pipe.next_cards = (_make_card(0, "C-001", "Alpha Blade", box=(80.0, 60.0, 110.0, 150.0)),)
+    state.process_frame(rgb, t_sec=10.0)
+    # Loop / backward seek to an earlier timestamp should lower tFirstSec while keeping tLastSec.
+    state.process_frame(rgb, t_sec=2.0)
+
+    doc = state.chapters_payload()
+    assert doc["count"] == 1
+    app = doc["appearances"][0]
+    assert app["tFirstSec"] == 2.0
+    assert app["tLastSec"] == 10.0
+    assert app["sightings"] == 2
+
+
+def test_reset_chapters_ignores_inflight_pre_reset_frame() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowPipeline(_ScriptedPipeline):
+        def analyze(self, *args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return super().analyze(*args, **kwargs)
+
+    pipe = _SlowPipeline()
+    pipe.next_cards = (_make_card(0, "OLD-001", "Old Card", box=(80.0, 60.0, 110.0, 150.0)),)
+    state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))
+    rgb = _sharp_frame()
+
+    errors: list[BaseException] = []
+
+    def _run_frame() -> None:
+        try:
+            state.process_frame(rgb, t_sec=42.5)
+        except BaseException as exc:  # pragma: no cover - test diagnostic
+            errors.append(exc)
+
+    worker = threading.Thread(target=_run_frame, daemon=True)
+    worker.start()
+    assert entered.wait(timeout=5.0)
+
+    reset_doc = state.reset_chapters()
+    assert reset_doc["count"] == 0
+
+    release.set()
+    worker.join(timeout=5.0)
+    assert not errors
+
+    after = state.chapters_payload()
+    assert after["count"] == 0
+    assert after["appearances"] == []
+    assert after["chaptersText"] == ""
+
+
 def test_desk_media_drop_and_chapters_markup_and_csp() -> None:
     pipe = _ScriptedPipeline()
     state = BridgeState(_make_slot(pipe), config=BridgeConfig(fps=2.0))

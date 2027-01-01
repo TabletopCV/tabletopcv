@@ -112,11 +112,14 @@ Example: `http://127.0.0.1:8788/overlay?corner=br&scale=1.15`
 - **Load Clip / Photo (Rehearsal)**: Click **Load Clip / Photo** beside **Start Browser Camera**
   or drag and drop a local video clip (`MP4`, `WebM`, `MOV`) or still photo (`PNG`, `JPEG`, `WebP`)
   onto the 16:9 table stage. Photos are downscaled to at most `1280px` wide and analyzed once via
-  `POST /v1/frame` (JPEG `0.85`). Loading a video clip automatically stops any active camera or
-  prior clip, resets session chapters (`POST /v1/operator/chapters/reset`), exposes compact
-  Play/Pause, Loop, and Stop Clip controls, and posts frames with `?tSec=<clipTime>` at the
-  selected Hz while playing (and once on load or seek). Starting the browser camera stops any
-  active clip.
+  `POST /v1/frame` (JPEG `0.85`). Video clips are decoded first before replacing active media so
+  unreadable files never interrupt live capture or wipe chapters; once decoded, loading a clip
+  stops any active camera or prior clip, resets session chapters
+  (`POST /v1/operator/chapters/reset`), exposes compact Play/Pause, Loop, and Stop Clip controls,
+  and posts frames with `?tSec=<clipTime>` at the selected Hz while playing (and once on load or
+  seek). Starting the browser camera stops any active clip; click **Reset Chapters** if switching
+  from a stopped clip back to live camera or photos so the live elapsed clock starts fresh at
+  `0:00`.
 - **Session Chapters**: Live preview of recorded session cards and YouTube-ready chapter lines
   (`0:00 Match start` first, folding cards rounded to `0:00` onto the opening line, merging
   same-second cards with `, `, excluding card-wide suppressed cards). Provides **Refresh**,

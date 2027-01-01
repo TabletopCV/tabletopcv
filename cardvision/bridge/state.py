@@ -409,6 +409,7 @@ class BridgeState:
         self._seq = 0
         self._started_mono = time.monotonic()
         self._chapter_start_mono: float | None = None
+        self._chapter_generation: int = 0
         self._chapter_entries: dict[str, ChapterAppearance] = {}
         self._last_t_sec: float | None = None
         self._frame_count = 0
@@ -861,6 +862,7 @@ class BridgeState:
                     if self._chapter_start_mono is None:
                         self._chapter_start_mono = frame_started_mono
                     chapter_t = max(0.0, frame_started_mono - self._chapter_start_mono)
+                chapter_gen = self._chapter_generation
                 deck_prior = tuple(self._deck_prior) if self._deck_prior else None
                 allowlist_boost = self._allowlist_boost
                 exclude_rects = self._exclude_rects or None
@@ -1173,33 +1175,34 @@ class BridgeState:
                 self._cards = cards_out
                 self._hands = hands_out
 
-                seen_chapter_ids: set[str] = set()
-                for cid, cname, cscore in chapter_hits:
-                    existing = self._chapter_entries.get(cid)
-                    if existing is None:
-                        if len(self._chapter_entries) >= MAX_CHAPTER_ENTRIES:
-                            continue
-                        self._chapter_entries[cid] = ChapterAppearance(
-                            card_id=cid,
-                            name=cname,
-                            t_first_sec=chapter_t,
-                            t_last_sec=chapter_t,
-                            sightings=1,
-                            best_score=cscore,
-                        )
-                        seen_chapter_ids.add(cid)
-                    else:
-                        if chapter_t < existing.t_first_sec:
-                            existing.t_first_sec = chapter_t
-                        if chapter_t > existing.t_last_sec:
-                            existing.t_last_sec = chapter_t
-                        if cscore > existing.best_score:
-                            existing.best_score = cscore
-                        if cname and existing.name == existing.card_id and cname != cid:
-                            existing.name = cname
-                        if cid not in seen_chapter_ids:
-                            existing.sightings += 1
+                if self._chapter_generation == chapter_gen:
+                    seen_chapter_ids: set[str] = set()
+                    for cid, cname, cscore in chapter_hits:
+                        existing = self._chapter_entries.get(cid)
+                        if existing is None:
+                            if len(self._chapter_entries) >= MAX_CHAPTER_ENTRIES:
+                                continue
+                            self._chapter_entries[cid] = ChapterAppearance(
+                                card_id=cid,
+                                name=cname,
+                                t_first_sec=chapter_t,
+                                t_last_sec=chapter_t,
+                                sightings=1,
+                                best_score=cscore,
+                            )
                             seen_chapter_ids.add(cid)
+                        else:
+                            if chapter_t < existing.t_first_sec:
+                                existing.t_first_sec = chapter_t
+                            if chapter_t > existing.t_last_sec:
+                                existing.t_last_sec = chapter_t
+                            if cscore > existing.best_score:
+                                existing.best_score = cscore
+                            if cname and existing.name == existing.card_id and cname != cid:
+                                existing.name = cname
+                            if cid not in seen_chapter_ids:
+                                existing.sightings += 1
+                                seen_chapter_ids.add(cid)
 
                 if self._auto_spotlight and newly_entered_for_spotlight:
                     eligible = [
@@ -1314,6 +1317,7 @@ class BridgeState:
     def reset_chapters(self) -> dict[str, Any]:
         """Clear recorded session chapters and reset the live chapter elapsed clock."""
         with self._lock:
+            self._chapter_generation += 1
             self._chapter_entries.clear()
             self._chapter_start_mono = None
             return {
