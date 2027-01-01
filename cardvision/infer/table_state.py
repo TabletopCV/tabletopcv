@@ -37,6 +37,8 @@ DEFAULT_HAND_PROXIMITY_MARGIN = 0.06
 DEFAULT_HAND_PROXIMITY_WINDOW_SEC = 2.0
 DEFAULT_DISCARD_SPOT_RADIUS_SHORT_EDGES = 0.75
 DEFAULT_DISCARD_MIN_REPLACEMENTS = 2
+DEFAULT_DISCARD_CONFIRM_WINDOW_SEC = 90.0
+DEFAULT_DISCARD_STALE_SEC = 300.0
 _REID_ELIGIBLE_REASONS: frozenset[str] = frozenset({"clear", "timeout"})
 _REID_DISAMBIG_RATIO = 0.5
 _REID_DISAMBIG_MIN_MARGIN_NORM = 0.05
@@ -423,6 +425,8 @@ class TableStateConfig:
     hand_proximity_window_sec: float = DEFAULT_HAND_PROXIMITY_WINDOW_SEC
     discard_spot_radius_short_edges: float = DEFAULT_DISCARD_SPOT_RADIUS_SHORT_EDGES
     discard_min_replacements: int = DEFAULT_DISCARD_MIN_REPLACEMENTS
+    discard_confirm_window_sec: float = DEFAULT_DISCARD_CONFIRM_WINDOW_SEC
+    discard_stale_sec: float = DEFAULT_DISCARD_STALE_SEC
     emit_snapshots: bool = True
 
     def __post_init__(self) -> None:
@@ -441,6 +445,8 @@ class TableStateConfig:
             "hand_proximity_margin",
             "hand_proximity_window_sec",
             "discard_spot_radius_short_edges",
+            "discard_confirm_window_sec",
+            "discard_stale_sec",
         ):
             val = getattr(self, fname)
             if isinstance(val, bool) or not math.isfinite(float(val)):
@@ -485,6 +491,12 @@ class TableStateConfig:
             or self.discard_min_replacements < 2
         ):
             raise ValueError(f"discard_min_replacements must be an int >= 2, got {self.discard_min_replacements!r}")
+        if self.discard_confirm_window_sec <= 0.0:
+            raise ValueError(
+                f"discard_confirm_window_sec must be > 0, got {self.discard_confirm_window_sec}"
+            )
+        if self.discard_stale_sec <= 0.0:
+            raise ValueError(f"discard_stale_sec must be > 0, got {self.discard_stale_sec}")
 
 
 @dataclass(frozen=True)
@@ -746,14 +758,11 @@ class _RetiredTrackRecord:
     instance_id: str
     track_id: str
     card_id: str
-    identity: str
     seat: str | None
     box: NormalizedRect
     center: tuple[float, float]
     short_edge_px: float
     removed_at_ms: int
-    reason: str
-    hand_near_departure: bool
 
 
 @dataclass
@@ -766,7 +775,11 @@ class _DiscardSpot:
 
 
 class TableStateV2:
-    """Deterministic causal reducer producing ``TableEventV2`` from ``BoardStepResult``."""
+    """Deterministic causal reducer producing ``TableEventV2`` from ``BoardStepResult``.
+
+    Cross-track re-ID runs once when a newly confirmed track first enters, matching
+    unambiguously against eligible retired records within ``reid_max_age_sec``.
+    """
 
     def __init__(
         self,
@@ -929,6 +942,17 @@ class TableStateV2:
         if len(self._retired) > self.config.reid_max_retired:
             self._retired.sort(key=lambda r: (r.removed_at_ms, _instance_sort_key(r.instance_id)))
             self._retired = self._retired[-self.config.reid_max_retired :]
+
+    def _prune_discard_spots(self, t_ms: int) -> None:
+        confirm_window_ms = int(round(self.config.discard_confirm_window_sec * 1000.0))
+        stale_ms = int(round(self.config.discard_stale_sec * 1000.0))
+        kept: list[_DiscardSpot] = []
+        for spot in self._discard_spots:
+            age_ms = t_ms - spot.last_t_ms
+            limit_ms = stale_ms if spot.confirmed else confirm_window_ms
+            if 0 <= age_ms <= limit_ms:
+                kept.append(spot)
+        self._discard_spots = kept
 
     def _record_discard_replacement(
         self,
@@ -1241,8 +1265,9 @@ class TableStateV2:
         all_by_tid = {s.track_id: s for s in board_step.tracks}
         overlay_flags = self._compute_overlay_flags(admitted_snaps, fw, fh)
 
-        # Prune expired retired records before processing this frame's departures and arrivals.
+        # Prune expired retired records and stale discard spots before processing departures/arrivals.
         self._prune_retired(t_ms)
+        self._prune_discard_spots(t_ms)
         hand_margin = self.config.hand_proximity_margin
         hand_window_ms = int(round(self.config.hand_proximity_window_sec * 1000.0))
         max_age_ms = int(round(self.config.reid_max_age_sec * 1000.0))
@@ -1306,14 +1331,11 @@ class TableStateV2:
                                 instance_id=inst.instance_id,
                                 track_id=inst.track_id,
                                 card_id=inst.card_id,
-                                identity=inst.identity,
                                 seat=dep_seat,
                                 box=last_state.box,
                                 center=last_state.center,
                                 short_edge_px=short_px,
                                 removed_at_ms=t_ms,
-                                reason=reason,
-                                hand_near_departure=hand_near_dep,
                             )
                         )
                         if len(self._retired) > self.config.reid_max_retired:
@@ -1578,15 +1600,20 @@ class TableStateV2:
                     dist_short = _pixel_dist_short(
                         card_state.center, relink_rec.center, fw, fh, relink_rec.short_edge_px
                     )
+                    # Relink card.moved.toSeat uses the instantaneous geometric seat because
+                    # card.entered is emitted before angle/seat settling completes.
                     to_seat_spec = self._layout.seat_for(card_state.center[0], card_state.center[1])
                     to_seat = to_seat_spec.seat_id if to_seat_spec is not None else None
+                    from_discard_spot = self._is_discard_spot(
+                        relink_rec.center, relink_rec.short_edge_px, fw, fh
+                    )
                     relink_transition: str | None
-                    if on_discard_spot:
-                        relink_transition = "board_to_discard"
-                    elif dist_short >= self.config.move_dist_short_edges:
-                        relink_transition = "board_to_board"
-                    else:
+                    if dist_short < self.config.move_dist_short_edges:
                         relink_transition = None
+                    elif on_discard_spot and not from_discard_spot:
+                        relink_transition = "board_to_discard"
+                    else:
+                        relink_transition = "board_to_board"
                     entered_payload["relinked"] = True
                     entered_payload["fromTrackId"] = relink_rec.track_id
                     entered_payload["previousInstanceId"] = relink_rec.instance_id
