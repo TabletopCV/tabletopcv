@@ -15,15 +15,24 @@ import { hoverAt, Pipeline } from "../src/pipeline.js";
 import { SessionCore } from "../src/session-core.js";
 import {
   decodeSpatialCard,
+  DEFAULT_DINOV2_Q2_THRESHOLD,
+  encodeSpatialV1,
+  encodeSpatialV2,
   isSpatialIndex,
+  MAX_SPATIAL_CHANNELS,
+  MAX_SPATIAL_GRID_SIDE,
+  MAX_SPATIAL_SCALES,
+  MAX_SPATIAL_STRIDE,
   normalizeSpatialChw,
   parseSpatialHeader,
   parseSpatialIndex,
   poolSpatialCells,
+  quantizeSpatialCards,
   SPATIAL_FORMAT_VERSION,
   SPATIAL_FORMAT_VERSION_V2,
   SPATIAL_KIND,
   SPATIAL_MAGIC_PREFIX,
+  SPATIAL_PRESETS,
   spatialCardByteRange,
   type SpatialBits,
 } from "../src/spatial/index.js";
@@ -1291,5 +1300,249 @@ describe("spatial.bin format v2 (multi-scale CVSPAT\\0\\x02)", () => {
     pNow += 3000;
     pointerCore.tick();
     expect(pointerCaptures).toEqual([]);
+  });
+});
+
+describe("spatial.bin writer (CVSPAT v1 & v2)", () => {
+  it("defines exact multi-scale presets matching Python SPATIAL_PRESETS", () => {
+    expect(DEFAULT_DINOV2_Q2_THRESHOLD).toBe(0.05);
+    expect(SPATIAL_PRESETS.dinov2).toEqual([
+      { gridH: 4, gridW: 4, bits: 2, threshold: 0.05, weight: 0.5 },
+      { gridH: 8, gridW: 8, bits: 1, threshold: 0.05, weight: 0.5 },
+    ]);
+    expect(SPATIAL_PRESETS["dinov2-hq"]).toEqual([
+      { gridH: 4, gridW: 4, bits: 2, threshold: 0.05, weight: 0.5 },
+      { gridH: 16, gridW: 16, bits: 1, threshold: 0.05, weight: 0.5 },
+    ]);
+    expect(SPATIAL_PRESETS["dinov2-compact"]).toEqual([
+      { gridH: 8, gridW: 8, bits: 1, threshold: 0.05, weight: 1.0 },
+    ]);
+
+    const strideFor = (preset: keyof typeof SPATIAL_PRESETS, channels: number) =>
+      SPATIAL_PRESETS[preset].reduce((sum, s) => sum + (s.gridH * s.gridW * channels * s.bits) / 8, 0);
+    expect(strideFor("dinov2", 384)).toBe(4608);
+    expect(strideFor("dinov2-hq", 384)).toBe(13824);
+    expect(strideFor("dinov2-compact", 384)).toBe(3072);
+  });
+
+  it("quantizes 2-bit boundaries, 1-bit even/odd float32 medians, and 8-bit round-half-even signed int8", () => {
+    // 2-bit LSB-first packing around threshold = 0.05: -0.06->0, -0.05->1, 0->2, 0.05->3.
+    const q2 = quantizeSpatialCards(new Float32Array([-0.06, -0.05, 0.0, 0.05]), {
+      cardCount: 1,
+      cellsPerCard: 1,
+      channels: 4,
+      bits: 2,
+      threshold: 0.05,
+    });
+    expect(q2.channelMedian).toBeNull();
+    expect(Array.from(q2.payload)).toEqual([0 | (1 << 2) | (2 << 4) | (3 << 6)]);
+
+    // 1-bit even cell count: median of [0.1, 0.2, 0.3, 0.4] is float32((0.2 + 0.3) * 0.5) = 0.25.
+    const valsEven = new Float32Array(4 * 8);
+    const col0 = [0.4, 0.1, 0.3, 0.2];
+    for (let r = 0; r < 4; r++) {
+      valsEven[r * 8] = col0[r]!;
+      // channel 1 ties exactly with median 0.0 -> strict > yields 0.
+      valsEven[r * 8 + 1] = 0.0;
+    }
+    const q1Even = quantizeSpatialCards(valsEven, {
+      cardCount: 2,
+      cellsPerCard: 2,
+      channels: 8,
+      bits: 1,
+    });
+    expect(q1Even.channelMedian![0]).toBeCloseTo(0.25, 6);
+    // Rows 0 (0.4 > 0.25) and 2 (0.3 > 0.25) have MSB bit 7 set (0x80).
+    expect(Array.from(q1Even.payload)).toEqual([0x80, 0x00, 0x80, 0x00]);
+
+    // 1-bit odd cell count with caller-supplied median override.
+    const valsOdd = new Float32Array(3 * 8);
+    valsOdd[0] = 0.1;
+    valsOdd[8] = 0.5;
+    valsOdd[16] = 0.9;
+    const q1Odd = quantizeSpatialCards(valsOdd, {
+      cardCount: 1,
+      cellsPerCard: 3,
+      channels: 8,
+      bits: 1,
+    });
+    expect(q1Odd.channelMedian![0]).toBeCloseTo(0.5, 6);
+    expect(Array.from(q1Odd.payload)).toEqual([0x00, 0x00, 0x80]);
+
+    const overrideMed = new Float32Array(8).fill(0.0);
+    const q1Override = quantizeSpatialCards(valsOdd, {
+      cardCount: 1,
+      cellsPerCard: 3,
+      channels: 8,
+      bits: 1,
+      channelMedian: overrideMed,
+    });
+    expect(Array.from(q1Override.payload)).toEqual([0x80, 0x80, 0x80]);
+
+    // 8-bit banker's rounding (half to even) and clamping to [-127, 127].
+    const xHalfEven = 2.5 / 127;
+    const xHalfOdd = 3.5 / 127;
+    const xNegHalfEven = -2.5 / 127;
+    const xNegHalfOdd = -3.5 / 127;
+    const q8 = quantizeSpatialCards(
+      new Float32Array([xHalfEven, xHalfOdd, xNegHalfEven, xNegHalfOdd, 2.0, -2.0]),
+      { cardCount: 1, cellsPerCard: 1, channels: 6, bits: 8 },
+    );
+    expect(Array.from(new Int8Array(q8.payload.buffer))).toEqual([2, 4, -2, -4, 127, -127]);
+  });
+
+  it("round-trips encodeSpatialV1 and encodeSpatialV2 for bits 1, 2, 8 with exact header fields", () => {
+    const ids = ["C-0", "C-1", "C-2"];
+    const channels = 16;
+    const gridH = 8;
+    const gridW = 8;
+    const flat = new Float32Array(ids.length * gridH * gridW * channels);
+    for (let i = 0; i < ids.length; i++) {
+      const cells = normalizeSpatialChw(makeFeatureMap(700 + i * 31, channels, gridH, gridW), channels, gridH, gridW);
+      flat.set(cells, i * gridH * gridW * channels);
+    }
+    const bankSha = "d".repeat(64);
+    for (const bits of [1, 2, 8] as const) {
+      const encoded = encodeSpatialV1({
+        cardIds: ids,
+        cells: flat,
+        gridH,
+        gridW,
+        channels,
+        layer: "mid8",
+        model: "test-model",
+        preprocessing: "dinov2_224",
+        bankSha256: bankSha,
+        bits,
+        threshold: 0.05,
+        artVs: ["0123456789abcdef", null, "fedcba9876543210"],
+      });
+      const parsed = parseSpatialIndex(encoded);
+      expect(parsed.formatVersion).toBe(SPATIAL_FORMAT_VERSION);
+      expect(parsed.bits).toBe(bits);
+      expect(parsed.bankSha256).toBe(bankSha);
+      expect(parsed.header.kind).toBe(SPATIAL_KIND);
+      expect(parsed.header.layer).toBe("mid8");
+      expect(parsed.header.model).toBe("test-model");
+      expect(parsed.header.preprocessing).toBe("dinov2_224");
+      expect(parsed.header.cardCount).toBe(3);
+      expect(parsed.header.cardIds).toEqual(ids);
+      expect(parsed.header.artVs).toEqual(["0123456789abcdef", null, "fedcba9876543210"]);
+      if (bits === 1) expect(parsed.channelMedian).toHaveLength(channels);
+      else expect("channelMedian" in parsed.header).toBe(false);
+      const q = quantizeSpatialCards(flat, { cardCount: 3, cellsPerCard: 64, channels, bits, threshold: 0.05 });
+      expect(parsed.payload).toEqual(q.payload);
+      expect(decodeSpatialCard(parsed.payload, parsed.stride, gridH, gridW, channels, bits)).toHaveLength(64 * channels);
+    }
+
+    // All-null artVs is omitted from the header.
+    const noArtV1 = encodeSpatialV1({
+      cardIds: ["A"],
+      cells: flat.subarray(0, 64 * channels),
+      gridH,
+      gridW,
+      channels,
+      layer: "mid8",
+      artVs: [null],
+    });
+    expect("artVs" in parseSpatialIndex(noArtV1).header).toBe(false);
+
+    // Multi-scale CVSPAT v2 with "dinov2" preset (4x4 @ 2b + 8x8 @ 1b) interleaves per-card payloads.
+    const flat4 = new Float32Array(ids.length * 16 * channels);
+    for (let i = 0; i < ids.length; i++) {
+      const cells8 = flat.subarray(i * 64 * channels, (i + 1) * 64 * channels);
+      flat4.set(poolSpatialCells(cells8, 8, 8, 4, 4, channels), i * 16 * channels);
+    }
+    const v2 = encodeSpatialV2({
+      cardIds: ids,
+      scales: [
+        { spec: SPATIAL_PRESETS.dinov2[0]!, cells: flat4, channels },
+        { spec: SPATIAL_PRESETS.dinov2[1]!, cells: flat, channels },
+      ],
+      layer: "patch_tokens",
+      model: "dinov2-s",
+      preprocessing: "dinov2_224",
+      bankSha256: bankSha,
+    });
+    const parsedV2 = parseSpatialIndex(v2);
+    expect(parsedV2.formatVersion).toBe(SPATIAL_FORMAT_VERSION_V2);
+    expect(parsedV2.scales).toHaveLength(2);
+    expect(parsedV2.scales[0]!.offset).toBe(0);
+    expect(parsedV2.scales[0]!.stride).toBe((16 * channels * 2) / 8);
+    expect(parsedV2.scales[1]!.offset).toBe(parsedV2.scales[0]!.stride);
+    expect(parsedV2.scales[1]!.stride).toBe((64 * channels) / 8);
+    expect(parsedV2.stride).toBe(parsedV2.scales[0]!.stride + parsedV2.scales[1]!.stride);
+    expect(parsedV2.scales[1]!.channelMedian).toHaveLength(channels);
+    const q4 = quantizeSpatialCards(flat4, { cardCount: 3, cellsPerCard: 16, channels, bits: 2, threshold: 0.05 });
+    const q8s = quantizeSpatialCards(flat, { cardCount: 3, cellsPerCard: 64, channels, bits: 1, threshold: 0.05 });
+    for (let i = 0; i < ids.length; i++) {
+      const cardSlice = parsedV2.payload.subarray(i * parsedV2.stride, (i + 1) * parsedV2.stride);
+      expect(cardSlice.subarray(0, parsedV2.scales[0]!.stride)).toEqual(
+        q4.payload.subarray(i * parsedV2.scales[0]!.stride, (i + 1) * parsedV2.scales[0]!.stride),
+      );
+      expect(cardSlice.subarray(parsedV2.scales[0]!.stride)).toEqual(
+        q8s.payload.subarray(i * parsedV2.scales[1]!.stride, (i + 1) * parsedV2.scales[1]!.stride),
+      );
+    }
+  });
+
+  it("enforces all pre-allocation and validation bounds", () => {
+    const oneCell = new Float32Array(8);
+    expect(() => encodeSpatialV1({ cardIds: [], cells: new Float32Array(0), gridH: 1, gridW: 1, channels: 8, layer: "l" })).toThrow(/card count/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: oneCell, gridH: 1, gridW: 1, channels: 8, layer: "" })).toThrow(/layer/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: oneCell, gridH: MAX_SPATIAL_GRID_SIDE + 1, gridW: 1, channels: 8, layer: "l" })).toThrow(/gridH/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: oneCell, gridH: 1, gridW: 1, channels: MAX_SPATIAL_CHANNELS + 1, layer: "l" })).toThrow(/channels/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: new Float32Array(24), gridH: 2, gridW: 2, channels: 6, layer: "l", bits: 2 })).toThrow(/divisible by 4/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: new Float32Array(24), gridH: 2, gridW: 1, channels: 12, layer: "l", bits: 1 })).toThrow(/divisible by 8/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: oneCell, gridH: 1, gridW: 1, channels: 8, layer: "l", threshold: 0 })).toThrow(/threshold/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: oneCell, gridH: 1, gridW: 1, channels: 8, layer: "l", artVs: ["a", "b"] })).toThrow(/artVs/);
+    expect(() => encodeSpatialV1({ cardIds: ["A"], cells: new Float32Array(4), gridH: 1, gridW: 1, channels: 8, layer: "l" })).toThrow(/cells length/);
+    expect(() => encodeSpatialV2({ cardIds: ["A"], scales: [], layer: "l" })).toThrow(/scale count/);
+    expect(() =>
+      encodeSpatialV2({
+        cardIds: ["A"],
+        scales: Array.from({ length: MAX_SPATIAL_SCALES + 1 }, () => ({
+          spec: { gridH: 1, gridW: 1, bits: 2 as const },
+          cells: oneCell,
+          channels: 8,
+        })),
+        layer: "l",
+      }),
+    ).toThrow(/scale count/);
+    expect(() =>
+      encodeSpatialV2({
+        cardIds: ["A"],
+        scales: [{ spec: { gridH: 1, gridW: 1, bits: 2, weight: -1 }, cells: oneCell, channels: 8 }],
+        layer: "l",
+      }),
+    ).toThrow(/weight/);
+    expect(() =>
+      encodeSpatialV2({
+        cardIds: ["A"],
+        scales: [{ spec: { gridH: 1, gridW: 1, bits: 2, weight: Number.NaN }, cells: oneCell, channels: 8 }],
+        layer: "l",
+      }),
+    ).toThrow(/weight/);
+    expect(() =>
+      quantizeSpatialCards(new Float32Array(0), {
+        cardCount: 1,
+        cellsPerCard: 64 * 64,
+        channels: MAX_SPATIAL_CHANNELS,
+        bits: 8,
+      }),
+    ).toThrow(/cells length|stride/);
+    // Stride bound triggered even with matching length when computed stride exceeds MAX_SPATIAL_STRIDE.
+    expect(() =>
+      encodeSpatialV1({
+        cardIds: ["A"],
+        cells: new Float32Array(0),
+        gridH: 64,
+        gridW: 64,
+        channels: 1024,
+        layer: "l",
+        bits: 8,
+      }),
+    ).toThrow(/cells length/);
+    expect(MAX_SPATIAL_STRIDE).toBe(1024 * 1024);
   });
 });

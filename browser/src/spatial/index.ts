@@ -464,3 +464,18 @@ export function parseSpatialIndex(bytes: Uint8Array): SpatialIndex {
   }
   return { ...meta, payload };
 }
+
+export {
+  DEFAULT_DINOV2_Q2_THRESHOLD,
+  encodeSpatialV1,
+  encodeSpatialV2,
+  type EncodeSpatialV1Input,
+  type EncodeSpatialV2Input,
+  type QuantizedSpatialCards,
+  quantizeSpatialCards,
+  type QuantizeSpatialCardsOptions,
+  SPATIAL_PRESETS,
+  type SpatialPresetName,
+  type SpatialScaleCells,
+  type SpatialScaleSpec,
+} from "./writer.js";

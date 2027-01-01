@@ -19,6 +19,8 @@ export interface SpatialBatchResult {
   channels: number;
   gridH: number;
   gridW: number;
+  /** Source ONNX output tensor name (e.g. `"spatial"` or `"patch_tokens"`). */
+  layer?: string;
 }
 
 /** What the frame recognition needs from an embedding model. Tests supply their own. */
@@ -135,7 +137,7 @@ export class Embedder implements BatchEmbedder {
       embeddings.set(part.embeddings, start * this.settings.dim);
       spatial.set(part.spatial, start * spatialStride);
     }
-    return { embeddings, spatial, channels, gridH, gridW };
+    return { embeddings, spatial, channels, gridH, gridW, layer: this.spatialLayout!.name };
   }
 
   private async run(data: Float32Array, n: number): Promise<Float32Array> {
@@ -163,7 +165,7 @@ export class Embedder implements BatchEmbedder {
     const expected = n * channels * cells;
     if (raw.length !== expected) throw new Error(`unexpected spatial size ${raw.length} for ${n} crops`);
     if (layout.layout === "nchw") {
-      return { embeddings, spatial: raw, channels, gridH, gridW };
+      return { embeddings, spatial: raw, channels, gridH, gridW, layer: layout.name };
     }
     // Transpose ViT patch_tokens [n, cells, channels] -> [n, channels, gridH, gridW].
     const spatial = new Float32Array(expected);
@@ -178,7 +180,7 @@ export class Embedder implements BatchEmbedder {
         }
       }
     }
-    return { embeddings, spatial, channels, gridH, gridW };
+    return { embeddings, spatial, channels, gridH, gridW, layer: layout.name };
   }
 
   async release(): Promise<void> {

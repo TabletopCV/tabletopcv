@@ -230,6 +230,7 @@ export { type EmbeddingBank, parseBank, parseBankBinary } from "./bank.js";
 export {
   buildBrowserPack,
   type BrowserPackItem,
+  type BrowserPackSpatialOptions,
   type BuildBrowserPackInput,
   type BuiltBrowserPack,
   buildZipBytes,
@@ -276,17 +277,26 @@ export {
 } from "./embedder.js";
 export {
   decodeSpatialCard,
+  DEFAULT_DINOV2_Q2_THRESHOLD,
   DEFAULT_Q2_THRESHOLD,
   eagerSpatialStore,
+  encodeSpatialV1,
+  encodeSpatialV2,
+  type EncodeSpatialV1Input,
+  type EncodeSpatialV2Input,
   isSpatialIndex,
   normalizeSpatialChw,
   parseSpatialHeader,
   parseSpatialIndex,
   poolSpatialCells,
+  type QuantizedSpatialCards,
+  quantizeSpatialCards,
+  type QuantizeSpatialCardsOptions,
   SPATIAL_FORMAT_VERSION,
   SPATIAL_FORMAT_VERSION_V2,
   SPATIAL_KIND,
   SPATIAL_MAGIC_PREFIX,
+  SPATIAL_PRESETS,
   spatialBankMismatch,
   spatialBytesPerCard,
   spatialCardByteRange,
@@ -295,7 +305,10 @@ export {
   type SpatialCardStore,
   type SpatialHeader,
   type SpatialIndex,
+  type SpatialPresetName,
   type SpatialScale,
+  type SpatialScaleCells,
+  type SpatialScaleSpec,
 } from "./spatial/index.js";
 export { LazyRangeSpatialIndex, type LazySpatialOptions } from "./spatial/range-index.js";
 export {

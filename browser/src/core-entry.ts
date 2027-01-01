@@ -113,6 +113,7 @@ export { type EmbeddingBank, parseBankBinary } from "./bank.js";
 export {
   buildBrowserPack,
   type BrowserPackItem,
+  type BrowserPackSpatialOptions,
   type BuildBrowserPackInput,
   type BuiltBrowserPack,
   buildZipBytes,

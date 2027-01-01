@@ -13,8 +13,32 @@ import {
 } from "./bank.js";
 import type { BatchEmbedder } from "./embedder.js";
 import {
+  DEFAULT_Q2_THRESHOLD,
+  MAX_SPATIAL_CHANNELS,
+  MAX_SPATIAL_GRID_SIDE,
+  MAX_SPATIAL_SCALES,
+  MAX_SPATIAL_STRIDE,
+  normalizeSpatialChw,
+  poolSpatialCells,
+  type SpatialBits,
+  spatialBytesPerCard,
+} from "./spatial/index.js";
+import {
+  assembleSpatialV1,
+  assembleSpatialV2,
+  DEFAULT_DINOV2_Q2_THRESHOLD,
+  quantizeSpatialCards,
+  quantizeSpatialDirectInto,
+  type QuantizedSpatialScale,
+  SPATIAL_PRESETS,
+  type SpatialPresetName,
+  type SpatialScaleSpec,
+  validateScaleSpec,
+} from "./spatial/writer.js";
+import {
   PACK_LIMITS,
   PACK_SCHEMA_VERSION,
+  type PackBankEntry,
   type PackCardFormat,
   type PackIssue,
   type PackManifestV1,
@@ -23,6 +47,7 @@ import {
   validatePackBankBytes,
   validatePackCatalog,
   validatePackManifest,
+  validatePackSpatialBytes,
 } from "./pack.js";
 import { PREPROCESSING, type PreprocessingId, toContractTensor } from "./preprocess.js";
 import { externalIdsError, sha256HexWebCrypto } from "./release.js";
@@ -33,6 +58,9 @@ const DEFAULT_RECOGNIZER_ID = "univ-occ-v4b-soup50-dinov2-s";
 const DEFAULT_PREPROCESSING: PreprocessingId = "dinov2_224";
 const DEFAULT_DIM = 256;
 const DEFAULT_BATCH_SIZE = 8;
+/** Cap on retained float32 pooled patch buffers for 1-bit global median computation (256 MiB). */
+const MAX_SPATIAL_FLOAT32_RETENTION_BYTES = 256 * 1024 * 1024;
+const NO_SPATIAL_ERROR_RE = /has no "?(?:spatial|patch_tokens)"? output|does not expose a spatial output/i;
 
 // Reusable scratch buffers for IEEE 754 float32 -> binary16 conversion.
 const FLOAT_SCRATCH = new Float32Array(1);
@@ -402,6 +430,13 @@ export interface BrowserPackItem {
   readonly extra?: Readonly<Record<string, unknown>>;
 }
 
+export interface BrowserPackSpatialOptions {
+  readonly preset?: SpatialPresetName;
+  readonly scales?: readonly SpatialScaleSpec[];
+  readonly layer?: string;
+  readonly required?: boolean;
+}
+
 export interface BuildBrowserPackInput {
   readonly embedder: BatchEmbedder;
   readonly items: readonly BrowserPackItem[];
@@ -422,6 +457,8 @@ export interface BuildBrowserPackInput {
   readonly rotationRetry?: boolean;
   readonly streamMatchers?: PackStreamMatchers;
   readonly batchSize?: number;
+  /** Optional `spatial.bin` generation mode (default `"auto"`). */
+  readonly spatial?: "auto" | "off" | BrowserPackSpatialOptions;
   readonly onProgress?: (done: number, total: number, elapsedMs: number) => void;
   readonly signal?: AbortSignal;
   readonly digestSha256Hex?: (buf: ArrayBuffer) => Promise<string>;
@@ -432,8 +469,240 @@ export interface BuiltBrowserPack {
   readonly manifestBytes: Uint8Array;
   readonly catalogBytes: Uint8Array;
   readonly bankBytes: Uint8Array;
+  readonly spatialBytes: Uint8Array | null;
   readonly zipBytes: Uint8Array;
   readonly issues: readonly PackIssue[];
+}
+
+interface NormalizedSpatialOption {
+  readonly enabled: boolean;
+  readonly required: boolean;
+  readonly explicitScales: readonly { gridH: number; gridW: number; bits: SpatialBits; threshold: number; weight: number }[] | null;
+  readonly layer?: string;
+}
+
+interface SpatialScaleAccumulator {
+  readonly gridH: number;
+  readonly gridW: number;
+  readonly bits: SpatialBits;
+  readonly threshold: number;
+  readonly weight: number;
+  readonly stride: number;
+  packed: Uint8Array | null;
+  float32: Float32Array | null;
+}
+
+interface SpatialCapturePlan {
+  readonly mode: "v1" | "v2";
+  readonly channels: number;
+  readonly gridH: number;
+  readonly gridW: number;
+  readonly layer: string;
+  readonly scales: SpatialScaleAccumulator[];
+}
+
+function normalizeSpatialOption(raw: BuildBrowserPackInput["spatial"]): NormalizedSpatialOption {
+  if (raw === undefined || raw === "auto") {
+    return { enabled: true, required: false, explicitScales: null };
+  }
+  if (raw === "off") {
+    return { enabled: false, required: false, explicitScales: null };
+  }
+  if (raw.preset !== undefined && raw.scales !== undefined) {
+    throw new TypeError("spatial option accepts either preset or scales, not both");
+  }
+  let explicitScales: NormalizedSpatialOption["explicitScales"] = null;
+  if (raw.preset !== undefined) {
+    if (!Object.hasOwn(SPATIAL_PRESETS, raw.preset)) {
+      throw new RangeError(`unknown spatial preset ${JSON.stringify(raw.preset)}`);
+    }
+    explicitScales = SPATIAL_PRESETS[raw.preset].map((sc) => validateScaleSpec(sc));
+  } else if (raw.scales !== undefined) {
+    if (raw.scales.length === 0 || raw.scales.length > MAX_SPATIAL_SCALES) {
+      throw new RangeError(`spatial scales count ${raw.scales.length} must be in 1..${MAX_SPATIAL_SCALES}`);
+    }
+    explicitScales = raw.scales.map((sc) => validateScaleSpec(sc));
+  }
+  if (raw.layer !== undefined && (typeof raw.layer !== "string" || raw.layer.length === 0)) {
+    throw new TypeError("spatial.layer must be a non-empty string when provided");
+  }
+  return {
+    enabled: true,
+    required: raw.required === true,
+    explicitScales,
+    ...(raw.layer !== undefined ? { layer: raw.layer } : {}),
+  };
+}
+
+function estimateSpatialHeaderBytes(
+  cardIds: readonly string[],
+  scales: readonly { bits: SpatialBits; channels: number }[],
+  artVs: readonly (string | null)[],
+): number {
+  const enc = new TextEncoder();
+  let bytes = 512;
+  for (let i = 0; i < cardIds.length; i += 1) {
+    bytes += enc.encode(cardIds[i]!).byteLength + 3;
+    if (artVs[i] !== null) bytes += enc.encode(artVs[i]!).byteLength + 3;
+  }
+  for (const sc of scales) {
+    bytes += 128;
+    if (sc.bits === 1) bytes += sc.channels * 12;
+  }
+  return bytes;
+}
+
+function planSpatialCapture(
+  shape: readonly [number, number, number],
+  cardIds: readonly string[],
+  artVs: readonly (string | null)[],
+  layer: string,
+  opt: NormalizedSpatialOption,
+  preprocessing: PreprocessingId,
+): SpatialCapturePlan | null {
+  const [channels, gridH, gridW] = shape;
+  const failOrSkip = (err: Error): null => {
+    if (opt.required) throw err;
+    return null;
+  };
+  if (
+    !Number.isInteger(channels) ||
+    channels <= 0 ||
+    channels > MAX_SPATIAL_CHANNELS ||
+    !Number.isInteger(gridH) ||
+    gridH <= 0 ||
+    gridH > MAX_SPATIAL_GRID_SIDE ||
+    !Number.isInteger(gridW) ||
+    gridW <= 0 ||
+    gridW > MAX_SPATIAL_GRID_SIDE
+  ) {
+    return failOrSkip(new RangeError(`invalid recognizer spatial shape [${shape.join(", ")}]`));
+  }
+
+  let mode: "v1" | "v2";
+  let specs: { gridH: number; gridW: number; bits: SpatialBits; threshold: number; weight: number }[];
+  if (opt.explicitScales !== null) {
+    mode = "v2";
+    specs = [];
+    for (const sc of opt.explicitScales) {
+      if (gridH % sc.gridH !== 0 || gridW % sc.gridW !== 0) {
+        return failOrSkip(
+          new RangeError(`spatial scale ${sc.gridH}x${sc.gridW} does not evenly divide recognizer grid ${gridH}x${gridW}`),
+        );
+      }
+      if (sc.bits === 2 && channels % 4 !== 0) {
+        return failOrSkip(new RangeError(`2-bit spatial scale requires channels divisible by 4, got ${channels}`));
+      }
+      if (sc.bits === 1 && channels % 8 !== 0) {
+        return failOrSkip(new RangeError(`1-bit spatial scale requires channels divisible by 8, got ${channels}`));
+      }
+      specs.push({ ...sc });
+    }
+  } else if (gridH % 8 === 0 && gridW % 8 === 0 && channels % 8 === 0) {
+    mode = "v2";
+    specs = SPATIAL_PRESETS.dinov2.map((sc) => validateScaleSpec(sc));
+  } else if (channels % 4 === 0) {
+    mode = "v1";
+    const threshold =
+      layer === "patch_tokens" || preprocessing === "dinov2_224"
+        ? DEFAULT_DINOV2_Q2_THRESHOLD
+        : DEFAULT_Q2_THRESHOLD;
+    specs = [{ gridH, gridW, bits: 2, threshold, weight: 1 }];
+  } else {
+    return failOrSkip(
+      new RangeError(`recognizer spatial shape [${shape.join(", ")}] is incompatible with 1-bit or 2-bit spatial packing`),
+    );
+  }
+
+  const total = cardIds.length;
+  let cardStride = 0;
+  let float32Bytes = 0;
+  const strides: number[] = [];
+  for (const sc of specs) {
+    const stride = spatialBytesPerCard(sc.gridH, sc.gridW, channels, sc.bits);
+    if (stride > MAX_SPATIAL_STRIDE) {
+      return failOrSkip(new RangeError(`spatial scale stride ${stride} exceeds maximum ${MAX_SPATIAL_STRIDE}`));
+    }
+    cardStride += stride;
+    if (cardStride > MAX_SPATIAL_STRIDE) {
+      return failOrSkip(new RangeError(`spatial card stride ${cardStride} exceeds maximum ${MAX_SPATIAL_STRIDE}`));
+    }
+    strides.push(stride);
+    if (sc.bits === 1) {
+      float32Bytes += total * sc.gridH * sc.gridW * channels * 4;
+    }
+  }
+
+  const headerEst = estimateSpatialHeaderBytes(
+    cardIds,
+    specs.map((sc) => ({ bits: sc.bits, channels })),
+    artVs,
+  );
+  const totalBytesEst = total * cardStride + headerEst;
+  if (totalBytesEst > PACK_LIMITS.spatialBytes) {
+    return failOrSkip(
+      new RangeError(`estimated spatial.bin size ${totalBytesEst} bytes exceeds Pack v1 cap ${PACK_LIMITS.spatialBytes}`),
+    );
+  }
+  if (float32Bytes > MAX_SPATIAL_FLOAT32_RETENTION_BYTES) {
+    return failOrSkip(
+      new RangeError(`1-bit spatial median buffer ${float32Bytes} bytes exceeds safe cap ${MAX_SPATIAL_FLOAT32_RETENTION_BYTES}`),
+    );
+  }
+
+  const scales: SpatialScaleAccumulator[] = specs.map((sc, i) => {
+    const stride = strides[i]!;
+    if (sc.bits === 1) {
+      return {
+        ...sc,
+        stride,
+        packed: null,
+        float32: new Float32Array(total * sc.gridH * sc.gridW * channels),
+      };
+    }
+    return {
+      ...sc,
+      stride,
+      packed: new Uint8Array(total * stride),
+      float32: null,
+    };
+  });
+
+  return { mode, channels, gridH, gridW, layer, scales };
+}
+
+function recordSpatialBatch(
+  plan: SpatialCapturePlan,
+  spatialData: Float32Array,
+  count: number,
+  startIdx: number,
+): void {
+  const { channels, gridH, gridW } = plan;
+  const cropStride = channels * gridH * gridW;
+  if (spatialData.length !== count * cropStride) {
+    throw new Error(`embedder returned ${spatialData.length} spatial floats for ${count} cards (expected ${count * cropStride})`);
+  }
+  for (let j = 0; j < count; j += 1) {
+    const cells = normalizeSpatialChw(spatialData, channels, gridH, gridW, j * cropStride);
+    const cardIdx = startIdx + j;
+    for (const slot of plan.scales) {
+      const pooled = poolSpatialCells(cells, gridH, gridW, slot.gridH, slot.gridW, channels);
+      if (slot.bits === 1) {
+        const cellVals = slot.gridH * slot.gridW * channels;
+        slot.float32!.set(pooled, cardIdx * cellVals);
+      } else {
+        quantizeSpatialDirectInto(
+          pooled,
+          slot.gridH * slot.gridW,
+          channels,
+          slot.bits,
+          slot.threshold,
+          slot.packed!,
+          cardIdx * slot.stride,
+        );
+      }
+    }
+  }
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -491,6 +760,7 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     twitchCategories: [],
     youtubeTitlePatterns: [],
   };
+  const spatialOpt = normalizeSpatialOption(input.spatial);
 
   // Pre-flight manifest validation before running expensive GPU/WASM embedding batches.
   const preflightSha = "0".repeat(64);
@@ -573,6 +843,32 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
   const ids = catalogCards.map((c) => c.id);
   const artVs = input.items.map((it) => it.artV ?? null);
 
+  let spatialActive = spatialOpt.enabled;
+  let spatialPlan: SpatialCapturePlan | null = null;
+  if (spatialActive) {
+    const hasSpatialFn = typeof input.embedder.embedBatchWithSpatial === "function";
+    const declaredShape =
+      "spatialShape" in input.embedder
+        ? (input.embedder as { spatialShape?: readonly [number, number, number] | null }).spatialShape
+        : undefined;
+    if (!hasSpatialFn || declaredShape === null) {
+      if (spatialOpt.required) {
+        throw new Error("recognizer model does not expose a spatial output");
+      }
+      spatialActive = false;
+    } else if (declaredShape !== undefined) {
+      spatialPlan = planSpatialCapture(
+        declaredShape,
+        ids,
+        artVs,
+        spatialOpt.layer ?? "spatial",
+        spatialOpt,
+        preprocessing,
+      );
+      if (spatialPlan === null) spatialActive = false;
+    }
+  }
+
   for (let start = 0; start < total; start += batchSize) {
     if (input.signal?.aborted) {
       throw new DOMException("Pack build cancelled", "AbortError");
@@ -592,7 +888,71 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     if (input.signal?.aborted) {
       throw new DOMException("Pack build cancelled", "AbortError");
     }
-    const embedded = await input.embedder.embedBatch(batchTensor, count);
+    let embedded: Float32Array;
+    if (spatialActive && typeof input.embedder.embedBatchWithSpatial === "function") {
+      try {
+        const sp = await input.embedder.embedBatchWithSpatial(batchTensor, count);
+        embedded = sp.embeddings;
+        if (embedded.length !== count * dim) {
+          throw new Error(`embedder returned ${embedded.length} floats for ${count} cards (expected ${count * dim})`);
+        }
+        const batchLayer = spatialOpt.layer ?? sp.layer ?? "spatial";
+        if (spatialPlan === null) {
+          spatialPlan = planSpatialCapture(
+            [sp.channels, sp.gridH, sp.gridW],
+            ids,
+            artVs,
+            batchLayer,
+            spatialOpt,
+            preprocessing,
+          );
+          if (spatialPlan === null) {
+            spatialActive = false;
+          }
+        } else {
+          if (
+            sp.channels !== spatialPlan.channels ||
+            sp.gridH !== spatialPlan.gridH ||
+            sp.gridW !== spatialPlan.gridW
+          ) {
+            throw new Error(
+              `spatial output shape [${sp.channels}, ${sp.gridH}, ${sp.gridW}] changed from [${spatialPlan.channels}, ${spatialPlan.gridH}, ${spatialPlan.gridW}]`,
+            );
+          }
+          if (spatialOpt.layer === undefined && sp.layer !== undefined && spatialPlan.layer !== sp.layer) {
+            if (
+              start === 0 &&
+              spatialPlan.mode === "v1" &&
+              spatialOpt.explicitScales === null &&
+              sp.layer === "patch_tokens" &&
+              preprocessing !== "dinov2_224"
+            ) {
+              const s0 = spatialPlan.scales[0]!;
+              spatialPlan = {
+                ...spatialPlan,
+                layer: sp.layer,
+                scales: [{ ...s0, threshold: DEFAULT_DINOV2_Q2_THRESHOLD }],
+              };
+            } else {
+              spatialPlan = { ...spatialPlan, layer: sp.layer };
+            }
+          }
+        }
+        if (spatialPlan !== null) {
+          recordSpatialBatch(spatialPlan, sp.spatial, count, start);
+        }
+      } catch (err) {
+        if (!spatialOpt.required && start === 0 && err instanceof Error && NO_SPATIAL_ERROR_RE.test(err.message)) {
+          spatialActive = false;
+          spatialPlan = null;
+          embedded = await input.embedder.embedBatch(batchTensor, count);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      embedded = await input.embedder.embedBatch(batchTensor, count);
+    }
     if (embedded.length !== count * dim) {
       throw new Error(`embedder returned ${embedded.length} floats for ${count} cards (expected ${count * dim})`);
     }
@@ -634,6 +994,88 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     digest(toArrayBuffer(bankBytes)),
   ]);
 
+  let spatialBytes: Uint8Array | null = null;
+  let spatialSha256: string | null = null;
+  if (spatialPlan !== null) {
+    const quantizedScales: QuantizedSpatialScale[] = [];
+    for (const slot of spatialPlan.scales) {
+      if (slot.bits === 1) {
+        const buf = slot.float32!;
+        const q = quantizeSpatialCards(buf, {
+          cardCount: total,
+          cellsPerCard: slot.gridH * slot.gridW,
+          channels: spatialPlan.channels,
+          bits: 1,
+          threshold: slot.threshold,
+        });
+        slot.float32 = null;
+        quantizedScales.push({
+          gridH: slot.gridH,
+          gridW: slot.gridW,
+          channels: spatialPlan.channels,
+          bits: 1,
+          threshold: slot.threshold,
+          weight: slot.weight,
+          stride: slot.stride,
+          payload: q.payload,
+          channelMedian: q.channelMedian,
+        });
+      } else {
+        const packed = slot.packed!;
+        slot.packed = null;
+        quantizedScales.push({
+          gridH: slot.gridH,
+          gridW: slot.gridW,
+          channels: spatialPlan.channels,
+          bits: slot.bits,
+          threshold: slot.threshold,
+          weight: slot.weight,
+          stride: slot.stride,
+          payload: packed,
+          channelMedian: null,
+        });
+      }
+    }
+    const spatialMeta = {
+      layer: spatialPlan.layer,
+      model: recognizerId,
+      preprocessing: contract,
+      bankSha256,
+      artVs,
+    };
+    const encoded =
+      spatialPlan.mode === "v1"
+        ? assembleSpatialV1(ids, quantizedScales[0]!, spatialMeta)
+        : assembleSpatialV2(ids, quantizedScales, spatialMeta);
+    if (encoded.byteLength > PACK_LIMITS.spatialBytes) {
+      if (spatialOpt.required) {
+        throw new RangeError(`spatial.bin ${encoded.byteLength} bytes exceeds Pack v1 cap ${PACK_LIMITS.spatialBytes}`);
+      }
+    } else {
+      spatialBytes = encoded;
+      spatialSha256 = await digest(toArrayBuffer(encoded));
+    }
+  }
+
+  const bankEntry: PackBankEntry = {
+    modelProfile,
+    recognizerId,
+    dim,
+    path: "bank.bin",
+    sha256: bankSha256,
+    bytes: bankBytes.byteLength,
+    ...(spatialBytes !== null && spatialSha256 !== null
+      ? {
+          spatialPath: "spatial.bin",
+          spatialSha256,
+          spatialBytes: spatialBytes.byteLength,
+        }
+      : {}),
+    acceptTau,
+    acceptDelta,
+    rotationRetry,
+  };
+
   const version = input.version ?? `1.0.0+${bankSha256.slice(0, 8)}`;
   const rawManifest: PackManifestV1 = {
     schemaVersion: PACK_SCHEMA_VERSION,
@@ -649,19 +1091,7 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
       bytes: catalogBytes.byteLength,
       cardCount: catalogCards.length,
     },
-    banks: [
-      {
-        modelProfile,
-        recognizerId,
-        dim,
-        path: "bank.bin",
-        sha256: bankSha256,
-        bytes: bankBytes.byteLength,
-        acceptTau,
-        acceptDelta,
-        rotationRetry,
-      },
-    ],
+    banks: [bankEntry],
     art: { mode: "namesOnly" },
     streamMatchers,
     homepage,
@@ -682,6 +1112,9 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
         digestSha256Hex: digest,
       })),
     );
+    if (spatialBytes !== null) {
+      issues.push(...(await validatePackSpatialBytes(spatialBytes, manifestCheck.manifest.banks[0]!, digest)));
+    }
   }
 
   if (issues.length > 0 || !manifestCheck.manifest) {
@@ -694,17 +1127,22 @@ export async function buildBrowserPack(input: BuildBrowserPackInput): Promise<Bu
     throw new RangeError(`manifest ${manifestBytes.byteLength} bytes exceeds cap ${PACK_LIMITS.manifestBytes}`);
   }
 
-  const zipBytes = buildZipBytes([
+  const zipEntries: ZipEntryInput[] = [
     { name: "tabletopcv-pack.json", bytes: manifestBytes },
     { name: "catalog.json", bytes: catalogBytes },
     { name: "bank.bin", bytes: bankBytes },
-  ]);
+  ];
+  if (spatialBytes !== null) {
+    zipEntries.push({ name: "spatial.bin", bytes: spatialBytes });
+  }
+  const zipBytes = buildZipBytes(zipEntries);
 
   return {
     manifest: manifestCheck.manifest,
     manifestBytes,
     catalogBytes,
     bankBytes,
+    spatialBytes,
     zipBytes,
     issues: [],
   };
