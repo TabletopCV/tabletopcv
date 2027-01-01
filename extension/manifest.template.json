@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TabletopCV",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local card hover overlay for trading card videos. Bring your own game pack; ships with an offline Toy Game demo.",
   "minimum_chrome_version": "120",
   "icons": {
