@@ -5,6 +5,14 @@
 All notable changes to the TabletopCV Chrome Mode A extension (`extension/`) are documented in
 this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.1] - 2027-01-02
+
+### Changed
+
+- Publishes the Chrome Mode A `0.3.x` release (direct `.zip` pack import and serialized MV3 Pack
+  Manager tab deduplication) through the automated Chrome Web Store release workflow after
+  configuring the TabletopCV publisher ID (`b5aaca26-41f1-483e-880c-b42692cb050e`).
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
